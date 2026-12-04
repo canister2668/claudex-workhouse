@@ -9,7 +9,7 @@ import { claudeContextUsageFromStreamEvent, claudeContextWindow, claudeOutputUsa
 import { delegationDeveloperInstructions, normalizeDelegationSettings } from "./delegation-settings.js";
 import {automationLevel,executionPolicyTurnInstructions} from "./automation-level.js";
 import {beginWorkerEmotion,claudeEmotionForTool,updateWorkerEmotion} from "./worker-emotion.js";
-import { sanitizeSensitiveValue } from "./sensitive-data.js";
+import { sanitizeSensitiveText, sanitizeSensitiveValue } from "./sensitive-data.js";
 import {appendClaudeCreditLedger} from "./claude-billing.js";
 import {claudeCallCostUsd,type ClaudeCallUsage} from "./claude-pricing.js";
 import {createTextDeltaBatcher} from "./text-delta-batcher.js";
@@ -35,7 +35,11 @@ const hasWorkModeArg = hasEffortArg && WORK_MODES.has(workerArgs[1] ?? "");
 // the rolling-restart compatibility layout.
 const workMode = hasWorkModeArg ? workerArgs[1] : permissionProfile === ":read-only" ? "plan" : "default";
 const sessionIndex = hasWorkModeArg ? 2 : hasEffortArg ? 1 : 0;
-const sessionId = workerArgs[sessionIndex] ?? "";
+// "rewind" resumes the same session truncated at a kept chain entry, so an
+// earlier user input can be replaced in place; "fork" may branch from such an
+// entry too. The session argument then carries "<sessionId>#<resumeAt>".
+const [sessionId = "", resumeAt = ""] = mode === "rewind" || mode === "fork" ? String(workerArgs[sessionIndex] ?? "").split("#") : [workerArgs[sessionIndex] ?? ""];
+if (mode === "rewind" && (!sessionId || !resumeAt)) process.exit(2);
 const promptParts = workerArgs.slice(sessionIndex + 1);
 const prompt = promptParts.join(" ");
 const compactOperation = prompt.trim().split(/\s+/,1)[0] === "/compact";
@@ -95,6 +99,7 @@ let compatibleTextBlockId:string|null=null;
 let compatibleProgressReported=false;
 let postResultFinalization:Promise<void>|null=null;
 let pendingResult:string|null=null,pendingResultError=false;
+let stderrTail="";
 const outputUsageByCall=new Map<string,ProviderOutputUsage>();
 function recordOutputUsage(callId:string|null,usage:ProviderOutputUsage){
   const key=callId||"legacy-current",previous=outputUsageByCall.get(key);
@@ -150,10 +155,12 @@ args.push("--append-system-prompt",systemPrompt);
 if (permissionProfile === ":danger-full-access") args.push("--dangerously-skip-permissions");
 if (model && model !== "default") args.push("--model", model);
 if (effort && effort !== "default") args.push("--effort", effort);
-if (mode === "resume" || mode === "fork") args.push("--resume", sessionId);
+if (mode === "resume" || mode === "fork" || mode === "rewind") args.push("--resume", sessionId);
+if ((mode === "rewind" || mode === "fork") && resumeAt) args.push("--resume-session-at", resumeAt);
 if (mode === "fork") args.push("--fork-session");
 if ((mode === "new" || mode === "fork") && requestedSessionId) args.push("--session-id", requestedSessionId);
-args.push(prompt);
+// Keep leading hyphens and CLI-looking prompt text positional.
+args.push("--",prompt);
 
 const EDIT_TOOLS = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit"]);
 function toolSummary(name: string, input: any): string {
@@ -291,7 +298,8 @@ lines.on("line", (line) => {
       const eventResult=typeof event.result==="string"&&event.result.trim()?event.result:null;
       // Claude can emit result records for child turns before the parent has
       // finished. The CLI process closing is the authoritative task boundary.
-      pendingResult=compactOperation&&!event.is_error?"Context compacted.":eventResult;
+      const resultErrors=Array.isArray(event.errors)?event.errors.filter((value:unknown)=>typeof value==="string").join("\n"):null;
+      pendingResult=compactOperation&&!event.is_error?"Context compacted.":eventResult??(event.is_error?resultErrors:null);
       pendingResultError=Boolean(event.is_error);
     }
     state.updatedAt = new Date().toISOString();
@@ -301,7 +309,7 @@ lines.on("line", (line) => {
     spool.append({ type:"unknown", content:line, threadId:state.sessionId, metadata:{nativeType:"unparsed_stdout"} });
   }
 });
-child.stderr.on("data", (chunk) => { const content=chunk.toString("utf8");state.log += content; state.updatedAt = new Date().toISOString(); scheduleStateWrite();spool.append({type:"unknown",content,threadId:state.sessionId,metadata:{nativeType:"stderr"}}); });
+child.stderr.on("data", (chunk) => { const content=chunk.toString("utf8");stderrTail=`${stderrTail}${content}`.slice(-16000);state.log += content; state.updatedAt = new Date().toISOString(); scheduleStateWrite();spool.append({type:"unknown",content,threadId:state.sessionId,metadata:{nativeType:"stderr"}}); });
 child.once("error", (error) => { textDeltas.flush();state.status = "failed"; state.error = error.message; state.updatedAt = new Date().toISOString(); spool.append({type:"task_failed",content:error.message,threadId:state.sessionId,terminal:true});stateWritePending=true;flushStateWrite(); });
 child.once("close", async(code, signal) => {
   textDeltas.flush();
@@ -314,7 +322,8 @@ child.once("close", async(code, signal) => {
   if (transitioned) {
     state.status = signal||stopRequested ? "stopped" : code === 0&&!pendingResultError ? "completed" : "failed";
     state.result=pendingResult;
-    state.error=state.status==="failed"?(code!==0?`${providerLabel} exited with code ${code}`:pendingResult??`${providerLabel} task failed.`):null;
+    const failureDetail=sanitizeSensitiveText((pendingResultError?pendingResult:null)||stderrTail.trim()).slice(-2000);
+    state.error=state.status==="failed"?`${code!==0?`${providerLabel} exited with code ${code}`:`${providerLabel} task failed.`}${failureDetail?`: ${failureDetail}`:""}`:null;
     updateWorkerEmotion(root,providerId,state.status==="completed"?"done":state.status==="failed"?"disappointed":"neutral",state.sessionId);
   }
   state.updatedAt = new Date().toISOString();

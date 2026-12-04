@@ -1,32 +1,39 @@
 <script lang="ts">
-  import { Activity, Bot, Check, ChevronDown, ChevronUp, ChevronsDown, ChevronsUp, CircleAlert, Clock3, Copy, ExternalLink, Eye, EyeOff, FileDiff, FileText, Image as ImageIcon, LoaderCircle, Pencil, Sparkles, SquareTerminal, Wrench, X } from "@lucide/svelte";
+  import { Activity, Bot, Check, ChevronDown, ChevronUp, ChevronsDown, ChevronsUp, CircleAlert, Clock3, Copy, ExternalLink, Eye, EyeOff, FileDiff, FileText, GitBranch, Image as ImageIcon, LoaderCircle, Pencil, Send, Sparkles, SquareTerminal, Wrench, X } from "@lucide/svelte";
   import { afterUpdate, beforeUpdate, onDestroy, onMount, tick } from "svelte";
+  import CardMarkdown from "./CardMarkdown.svelte";
+  import {latestUpdate} from "./latest-update";
+  import {collectChangedFiles} from "./session-panel";
+  import ProgressClock from "./ProgressClock.svelte";
+  import AgentElapsed from "./AgentElapsed.svelte";
   import BuildProgressCard from "./BuildProgressCard.svelte";
   import { activeBuilds, BUILD_HISTORY_VISIBLE, buildDurationLabel, buildEventSet, buildHistory, buildProgressRows } from "./build-progress";
   import HeartbeatBar from "./HeartbeatBar.svelte";
   import { presentEvent, type AgentEvent } from "./events";
   import { finalAssistantOutputResolver, groupProcessEvents, isParallelAgentEvent, isRootThreadEvent, organizeConversation, processEventSummary, restoreLatestTurnOutputUsage, type DisplayEvent, type ProcessEventGroup } from "./conversation";
   import { parallelAgentCards, parallelAgentTally, parallelAgentsActive, sortAgentsByAttention, type ParallelAgentCard } from "./parallel-agents";
-  import { isMarkdownEvent, renderMarkdown, workspaceViewTarget } from "./markdown";
+  import { isMarkdownEvent, workspaceViewTarget } from "./markdown";
   import { followLatestAfterScroll, intentionalTopReach, readingRestoreNeedsMoreHeight, readingScrollRestoreTarget, scrollButtonMode, scrollPosition, shouldAutoFoldSessionChrome, shouldRestoreAutoFoldedPanel, topClampNeedsRestore } from "./scroll-navigation";
   import { earlierHistoryActionVisible, RUNNING_HISTORY_OUTPUT_LIMIT } from "./running-history";
   import { formatContextTokens } from "./context-usage";
   import TurnUsageDetails from "./TurnUsageDetails.svelte";
-  import { formatCardDateTime, locale, t } from "./i18n";
+  import { formatCardDateTime, formatFileSize, locale, t } from "./i18n";
   import { taskOutcomeSummary } from "./task-outcome";
   import { fileEventCanOpen, fileEventEditTarget, taskImageOutputHref, workspaceFilePreviewHref } from "./workspace-viewer-state";
   import { deriveTaskLiveness } from "./liveness";
-  import { activeTurnStartedAt, taskProgressHeartbeat } from "./task-progress";
+  import { activeTurnStartedAt } from "./task-progress";
   import { IMMERSIVE_TOP_REVEAL, shouldRevealOnTap } from "./immersive-chrome";
   import { providerDisplayName } from "./provider-display";
   import { relativeTime } from "./session-ui";
   import { quotaForProviderModel, type WebProviderQuota } from "./quota-retry";
+  import { inputRewindAnchor, type InputRewindAnchor, type InputRewindMode } from "./input-rewind";
 
   export let events: AgentEvent[] = [];
   export let provider:"codex"|"claude"|"deepseek"|"ollama"|"antigravity"|"grok"="codex";
   export let request = "";
   export let requestTimestamp:string|null=null;
   export let responseTimestamp:string|null=null;
+  export let taskFailed=false;
   export let busy = false;   // task is actively running
   export let liveMode:"Live"|"Delayed"|"History"="History";
   export let rootThreadId:string|null=null;
@@ -53,9 +60,22 @@
   // Set by the session view once the finished task has a result to show; the
   // work-status card then offers the full result next to its summary.
   export let onviewoutcome:(()=>void)|null=null;
+  export let onloadoutput:((outputRef:string)=>Promise<string|null>)|null=null;
   export let onopenfile:((file:{path:string;pathBase:"workspace"|"task-cwd";sourceTaskId?:string;workspaceId?:string;line?:number;initialEdit?:boolean})=>void)|null=null;
+  // Editing an earlier input: "replace" rewinds this session to before it,
+  // "branch" sends the edited text in a new session forked at that point.
+  export let oneditinput:((anchor:InputRewindAnchor,prompt:string,mode:InputRewindMode)=>Promise<boolean>)|null=null;
+  let editingInputId:string|null=null,editInputDraft="",editInputSubmitting:InputRewindMode|null=null;
+  function startInputEdit(cardId:string,content:string){editingInputId=cardId;editInputDraft=content;editInputSubmitting=null;}
+  function cancelInputEdit(){if(editInputSubmitting)return;editingInputId=null;editInputDraft="";}
+  async function submitInputEdit(anchor:InputRewindAnchor,mode:InputRewindMode){
+    if(!oneditinput||editInputSubmitting||!editInputDraft.trim())return;
+    editInputSubmitting=mode;
+    try{if(await oneditinput(anchor,editInputDraft.trim(),mode)){editingInputId=null;editInputDraft="";}}
+    finally{editInputSubmitting=null;}
+  }
+  function focusInputEditor(node:HTMLTextAreaElement){node.focus();node.setSelectionRange(node.value.length,node.value.length);}
   let changedFilesCollapsed=true;
-  let changedFileEntries:Array<[string,{add:number;del:number;pathBase:"workspace"|"task-cwd"|"unresolved"}]>=[];
   let finalRevealReady=false;
   let finalRevealSessionKey=`${sourceTaskId??""}:${requestTimestamp??""}:${request}`;
   let finalRevealTaskWasBusy=busy;
@@ -94,15 +114,6 @@
       transport:state.transport
     };
   };
-  // The elapsed clock has to advance while the model is still round-tripping
-  // with its tools, so it is driven by a timer instead of by event arrival.
-  // It only runs while the task is actually busy.
-  let progressNow=Date.now(),progressTimer:ReturnType<typeof setInterval>|null=null;
-  function stopProgressTimer(){if(progressTimer){clearInterval(progressTimer);progressTimer=null;}}
-  $: if(busy&&!progressTimer){progressNow=Date.now();progressTimer=setInterval(()=>progressNow=Date.now(),1_000);}
-  $: if(!busy)stopProgressTimer();
-  onDestroy(stopProgressTimer);
-
   let logElement: HTMLElement;
   let contentElement: HTMLElement;
   let topSentinel: HTMLElement;
@@ -134,8 +145,7 @@
   let lastScrollTop = 0;
   let scrollDirection: "down"|"up"|null = null;
   let scrollDistance = 0;
-  const defaultStatusPanelOpen=()=>typeof window!=="undefined"&&window.matchMedia("(min-width:761px)").matches;
-  let statusPanelOpen=defaultStatusPanelOpen();
+  let statusPanelOpen=false;
   // Scrolling may temporarily fold an open work panel, but it must not erase
   // the reader's explicit choice. Only an automatically folded panel is
   // restored when the conversation reaches its absolute end.
@@ -160,7 +170,7 @@
     :$t("quota.usage",{label:$t("quota.weekly"),value:Math.round(quotaPercent)});
   $: quotaTone=quotaPercent!==null&&quotaPercent>=90?"critical":quotaPercent!==null&&quotaPercent>=75?"warning":"normal";
   let renderedRequest=request;
-  $: if(request!==renderedRequest){renderedRequest=request;statusPanelOpen=defaultStatusPanelOpen();restoreStatusPanelAtBottom=false;}
+  $: if(request!==renderedRequest){renderedRequest=request;statusPanelOpen=false;restoreStatusPanelAtBottom=false;}
   // Auto-stick must never fight the user's finger: snap to the bottom only
   // when the log was ALREADY at the bottom right before this update. (The old
   // "within 100px → snap on any reactive tick" kept yanking touch scrolls back
@@ -213,6 +223,8 @@
     followLatest=false;scrollingToLatest=false;scrollingToTop=false;
     commitReadingAtTop();clearUserScrollIntent();
   }
+  let anchorFrame=0;
+  onDestroy(()=>cancelAnimationFrame(anchorFrame));
   function captureReadingAnchor(){
     // A terminal snapshot can temporarily be too short to represent the saved
     // reading coordinate. Keep that coordinate until a later resize restores
@@ -220,16 +232,30 @@
     // reader's new position and permanently jumps to the top.
     if(readingRestorePending)return;
     if(!logElement||!contentElement||followLatest){readingAnchor=null;return;}
-    const bounds=logElement.getBoundingClientRect();
-    const stableCandidates=[...contentElement.querySelectorAll<HTMLElement>("[data-scroll-anchor]")];
-    const fallbackCandidates=[...contentElement.querySelectorAll<HTMLElement>(".running-history-control,.conversation-turn details,.conversation-turn")];
-    const candidates=[...stableCandidates,...fallbackCandidates];
-    const visibleStable=stableCandidates.filter(element=>{const rect=element.getBoundingClientRect();return rect.bottom>bounds.top+1&&rect.top<bounds.bottom-1;});
-    const center=bounds.top+bounds.height/2;
-    const centerAnchor=visibleStable.sort((left,right)=>{const leftRect=left.getBoundingClientRect(),rightRect=right.getBoundingClientRect();return Math.abs(leftRect.top+leftRect.height/2-center)-Math.abs(rightRect.top+rightRect.height/2-center);})[0];
-    readingAnchor=centerAnchor??candidates.find(element=>{const rect=element.getBoundingClientRect();return rect.bottom>bounds.top+1&&rect.top<bounds.bottom-1;})??null;
+    if(anchorFrame){
+      // A second wheel event can move the same anchor within this frame.
+      const scrollTop=logElement.scrollTop;
+      readingAnchorTop-=scrollTop-readingScrollTop;
+      readingScrollTop=scrollTop;
+      readingAtTop=scrollTop<=IMMERSIVE_TOP_REVEAL;
+      return;
+    }
+    anchorFrame=requestAnimationFrame(()=>anchorFrame=0);
+    const bounds=logElement.getBoundingClientRect(), center=bounds.top+bounds.height/2;
+    let closest=Infinity;
+    readingAnchor=null;
+    for(const element of contentElement.querySelectorAll<HTMLElement>("[data-scroll-anchor],.running-history-control,.conversation-turn details,.conversation-turn")){
+      const stable=element.hasAttribute("data-scroll-anchor");
+      if(!stable&&readingAnchor)continue;
+      const rect=element.getBoundingClientRect();
+      if(rect.bottom<=bounds.top+1||rect.top>=bounds.bottom-1)continue;
+      const distance=Math.abs(rect.top+rect.height/2-center);
+      if(stable&&distance>=closest)continue;
+      if(stable)closest=distance;
+      readingAnchor=element;
+      readingAnchorTop=rect.top;
+    }
     readingAnchorKey=readingAnchor?.dataset.scrollAnchor??"";
-    readingAnchorTop=readingAnchor?.getBoundingClientRect().top??0;
     readingScrollTop=logElement.scrollTop;
     readingAtTop=readingScrollTop<=IMMERSIVE_TOP_REVEAL;
   }
@@ -316,6 +342,8 @@
   const isDiffEvent = (e: AgentEvent) => e.type === "file_change_started" || e.type === "file_change_completed";
   const isCommandEvent = (e: AgentEvent) => e.type === "command_started" || e.type === "command_completed";
   const lineClass = (l: string) => (l[0] === "+" ? "l-add" : l[0] === "-" ? "l-del" : "l-ctx");
+  $: markdownLinks={workspaceId,workspacePath,executionHostId,workspaces:workspaceTargets};
+  $: agentMarkdownLinks={...markdownLinks,inlineImages:true};
   $: turns = restoreLatestTurnOutputUsage(organizeConversation(events, request, busy, rootThreadId, requestTimestamp),persistedOutputUsage);
   $: rows = turns.flatMap((turn) => [...turn.request,...turn.timeline.flatMap((block)=>block.kind==="process"?block.events:[block.event])]);
   $: processRows = turns.flatMap((turn)=>turn.process).filter((event)=>!isParallelAgentEvent(event)&&isRootThreadEvent(event,rootThreadId));
@@ -323,11 +351,20 @@
   $: buildEvents=buildEventSet(builds);
   $: runningBuilds=activeBuilds(builds);
   $: finishedBuilds=buildHistory(builds);
-  $: panelOutcome=taskOutcomeSummary({status:busy?"running":"completed"},events);
-  $: completedValidationCount=panelOutcome.checks.filter(check=>check.status==="passed").length;
-  $: failedValidationCount=panelOutcome.checks.filter(check=>check.status==="failed").length;
+  $: panelOutcome=busy?null:taskOutcomeSummary({status:"completed"},events);
+  $: completedValidationCount=panelOutcome?.checks.filter(check=>check.status==="passed").length??0;
+  $: failedValidationCount=panelOutcome?.checks.filter(check=>check.status==="failed").length??0;
   $: detailedProcessRows=groupProcessEvents(processRows.filter(event=>event.type!=="message_delta"&&event.type!=="message_completed"&&!buildEvents.has(event)) as DisplayEvent[]);
-  $: statusVisibility=processVisibility(processRows,provider,sourceTaskId,liveMode);
+  let statusVisibility=processVisibility([],provider,sourceTaskId,liveMode);
+  const livenessUpdates=latestUpdate(500);
+  let livenessKey="";
+  function updateLiveness(rows:AgentEvent[],p:typeof provider,id:typeof sourceTaskId,mode:typeof liveMode,active:boolean){
+    const key=JSON.stringify([p,id,mode,active]);
+    livenessUpdates.schedule(()=>statusVisibility=processVisibility(rows,p,id,mode),!active||key!==livenessKey);
+    livenessKey=key;
+  }
+  $: updateLiveness(processRows,provider,sourceTaskId,liveMode,busy);
+  onDestroy(livenessUpdates.cancel);
   // A zero carries no news but reads as heavily as a real count. The category
   // stays listed — a reader still needs to know nothing was written — but it
   // recedes so "tools 10" is what the eye lands on.
@@ -342,44 +379,13 @@
   // is already handled by afterUpdate below, so no extra rAF loop here.
   $: busyText = busy ? busyLabel(rows) : "";
   $: progressStartedAt=activeTurnStartedAt(events,requestTimestamp);
-  $: progress=taskProgressHeartbeat({
-    status:busy?"running":"completed",
-    phase:statusVisibility.phase,
-    activity:statusVisibility.activityType,
-    startedAt:progressStartedAt,
-    now:progressNow,
-    lastEventAt:statusVisibility.lastEventAtMs,
-    eventCount:statusVisibility.eventCount,
-    commandCount:statusVisibility.commandCount,
-    fileCount:statusVisibility.fileCount,
-    toolCount:statusVisibility.toolCount
-  });
-  $: progressElapsedText=$t(progress.elapsedLabel.key,progress.elapsedLabel.params);
-  $: progressHeartbeatLabel=$t("progress.heartbeatLabel",{stage:$t(progress.stageKey),elapsed:$t("progress.elapsed",{time:progressElapsedText})})+(progress.quiet?` · ${$t("progress.quiet")}`:"");
-  $: statusWarnings=[
-    liveMode==="Delayed"?$t("conversation.connectionDelayed"):"",
-    progress.quiet?$t("progress.quiet"):"",
-    quotaTone!=="normal"?quotaBadge:""
-  ].filter(Boolean).join(" · ");
+  let quiet=false;
   $: completionEvidence=[
-    panelOutcome.files.length?$t("conversation.completedFileCount",{count:panelOutcome.files.length}):"",
+    panelOutcome?.files.length?$t("conversation.completedFileCount",{count:panelOutcome.files.length}):"",
     completedValidationCount?$t("conversation.validationPassedCount",{count:completedValidationCount}):"",
     failedValidationCount?$t("conversation.validationFailedCount",{count:failedValidationCount}):""
   ].filter(Boolean).join(" · ");
-  const changedFiles = () => {
-    const m = new Map<string, { add: number; del: number; pathBase:"workspace"|"task-cwd"|"unresolved" }>();
-    for (const e of events) {
-      if (!isDiffEvent(e)) continue;
-      const p = String((e.metadata as any)?.path ?? ""); if (!p) continue;
-      const rawBase=(e.metadata as any)?.pathBase,pathBase=rawBase==="workspace"||rawBase==="task-cwd"?rawBase:"unresolved",c = m.get(p) ?? { add: 0, del: 0, pathBase };
-      c.add += Number((e.metadata as any)?.additions ?? 0);
-      c.del += Number((e.metadata as any)?.deletions ?? 0);
-      if(c.pathBase!==pathBase)c.pathBase="unresolved";
-      m.set(p, c);
-    }
-    return [...m.entries()];
-  };
-  $: changedFileEntries=changedFiles();
+  $: changedFileEntries=collectChangedFiles(events);
 
   function onScroll() {
     if (!logElement) return;
@@ -545,15 +551,27 @@
   $: liveAgentTally=parallelAgentTally(liveAgents);
   $: fanoutBarVisible=parallelAgentsActive(liveAgents);
   $: if(!fanoutBarVisible&&lanesOpen)lanesOpen=false;
-  const agentElapsed=(agent:ParallelAgentCard)=>{
-    const seconds=Math.max(0,Math.floor(((busy?progressNow:Date.now())-(agent.startedAt??progressNow))/1_000));
-    return seconds<60?$t("liveness.durationSeconds",{seconds}):$t("liveness.durationMinutes",{minutes:Math.floor(seconds/60),seconds:seconds%60});
-  };
   const agentSteps=(agent:ParallelAgentCard)=>agent.events.filter(event=>!isParallelAgentEvent(event)).slice(-4).map(event=>processEventSummary(event));
   async function focusAgent(id:string){
     setAgentOpen(id,true);
     await tick();
     document.getElementById(agentRowId(id))?.scrollIntoView({block:"center",behavior:"smooth"});
+  }
+  // Long tool output arrives as a head/tail preview; the full text is fetched
+  // only when someone expands or copies that card.
+  let fullOutputs=new Map<string,string>(),loadingOutputs=new Set<string>();
+  const outputRefOf=(event:AgentEvent)=>event.metadata?.outputPreview===true&&typeof event.metadata?.outputRef==="string"?event.metadata.outputRef:null;
+  const shownContent=(event:AgentEvent,loaded:Map<string,string>)=>{const ref=outputRefOf(event);return ref?loaded.get(ref)??event.content:event.content;};
+  async function loadFullOutput(ref:string){
+    if(fullOutputs.has(ref))return fullOutputs.get(ref)!;
+    if(!onloadoutput||loadingOutputs.has(ref))return null;
+    loadingOutputs=new Set([...loadingOutputs,ref]);
+    try{const content=await onloadoutput(ref);if(content!==null)fullOutputs=new Map(fullOutputs).set(ref,content);return content;}
+    finally{const next=new Set(loadingOutputs);next.delete(ref);loadingOutputs=next;}
+  }
+  async function copyEventContent(event:AgentEvent,index:string){
+    const ref=outputRefOf(event);
+    copyCard(ref?(await loadFullOutput(ref))??shownContent(event,fullOutputs):String(event.content),index);
   }
   async function copyCard(text: string, index: string) {
     try { await navigator.clipboard.writeText(text); } catch { return; }
@@ -621,6 +639,13 @@
 
 <svelte:window onkeydown={imagePreviewKeydown}/>
 
+{#snippet fullOutputButton(event: AgentEvent)}
+  {@const ref=outputRefOf(event)}
+  {#if ref&&onloadoutput&&!fullOutputs.has(ref)}
+    <button type="button" class="full-output-toggle" disabled={loadingOutputs.has(ref)} onclick={()=>loadFullOutput(ref)}>{loadingOutputs.has(ref)?$t("conversation.loadingFullOutput"):$t("conversation.loadFullOutput",{size:formatFileSize(Number(event.metadata?.outputBytes)||0,$locale)})}</button>
+  {/if}
+{/snippet}
+
 {#snippet eventCard(event: DisplayEvent, cardId: string, fallbackTimestamp:string|null=null)}
   {#if event.type === "context_compaction"}
     <div class="context-boundary" role="status" data-event-type={event.type} data-scroll-anchor={eventAnchorIdentity(event)}><span></span><strong><Sparkles size={14}/>{event.metadata?.trigger==="auto"?$t("conversation.contextAutoCompacted"):$t("conversation.contextCompacted")}</strong><span></span></div>
@@ -634,8 +659,9 @@
     </article>
   {:else if isCommandEvent(event)}
     <article class="bubble cmd-card" data-event-type={event.type} data-scroll-anchor={eventAnchorIdentity(event)}>
-      <span class="cmd-head"><SquareTerminal size={14}/>{(event.metadata as any)?.description || $t("conversation.command")}<button class="copy-btn push" class:copied={copiedIndex===cardId} aria-label={$t("conversation.copyCommand")} title={$t("common.copy")} onclick={()=>copyCard(String(event.content),cardId)}>{#if copiedIndex===cardId}<Check size={15}/>{:else}<Copy size={15}/>{/if}</button></span>
-      <pre class="term">$ {event.content}</pre>
+      <span class="cmd-head"><SquareTerminal size={14}/>{(event.metadata as any)?.description || $t("conversation.command")}<button class="copy-btn push" class:copied={copiedIndex===cardId} aria-label={$t("conversation.copyCommand")} title={$t("common.copy")} onclick={()=>copyEventContent(event,cardId)}>{#if copiedIndex===cardId}<Check size={15}/>{:else}<Copy size={15}/>{/if}</button></span>
+      <pre class="term">$ {shownContent(event,fullOutputs)}</pre>
+      {@render fullOutputButton(event)}
     </article>
   {:else}
     {@const presentation = presentEvent(event)}
@@ -644,16 +670,28 @@
     {@const grounding=googleGrounding(event)}
     {@const finalOutput=finalOutputResolver(event as DisplayEvent)}
     {@const liveWriting=liveWritingEventKey===eventAnchorIdentity(event)}
+    {@const editAnchor=oneditinput&&presentation.className==="user"?inputRewindAnchor(event,provider):null}
+    {@const editingInput=Boolean(editAnchor&&editingInputId===cardId)}
     {#if preview}
       <button type="button" class="conversation-image-card" aria-haspopup="dialog" aria-label={$t("outcome.openImage",{file:preview.path})} title={$t("outcome.openImage",{file:preview.path})} data-event-type={event.type} data-scroll-anchor={eventAnchorIdentity(event)} onclick={()=>openImagePreview=preview}><span><ImageIcon size={15}/><strong>{$t("conversation.image")}</strong><code>{preview.path.split(/[\\/]/).at(-1)}</code><Eye size={14}/></span><img src={preview.href} alt={preview.path} loading="lazy"/></button>
     {:else}
     <article class="bubble {presentation.className}" class:has-card-copy={Boolean(event.content)} class:final-output-card={finalOutput} class:final-output-reveal={revealingFinalEventKeys.has(eventAnchorIdentity(event))} class:live-writing-card={liveWriting} data-event-type={event.type} data-scroll-anchor={eventAnchorIdentity(event)}>
-      {#if event.content}<span class="bubble-copy-anchor"><button class="copy-btn" class:copied={copiedIndex===cardId} aria-label={$t("a11y.copyContent")} title={$t("common.copy")} onclick={()=>copyCard(String(event.content),cardId)}>{#if copiedIndex===cardId}<Check size={15}/>{:else}<Copy size={15}/>{/if}</button></span>{/if}
-      <span class="bubble-card-head"><span class:final-output-badge={finalOutput}>{#if finalOutput}<Sparkles size={12}/>{$t("conversation.finalAnswer")}{:else}{presentation.label}{/if}</span>{#if timestamp&&(presentation.className==="user"||presentation.className==="agent")}<time class="bubble-card-time" datetime={timestamp}>{formatCardDateTime(timestamp,$locale)}</time>{/if}</span>
+      {#if event.content}<span class="bubble-copy-anchor"><button class="copy-btn" class:copied={copiedIndex===cardId} aria-label={$t("a11y.copyContent")} title={$t("common.copy")} onclick={()=>copyEventContent(event,cardId)}>{#if copiedIndex===cardId}<Check size={15}/>{:else}<Copy size={15}/>{/if}</button></span>{/if}
+      <span class="bubble-card-head"><span class:final-output-badge={finalOutput}>{#if finalOutput}<Sparkles size={12}/>{$t("conversation.finalAnswer")}{:else}{presentation.label}{/if}</span>{#if editAnchor&&!editingInput&&!busy}<button type="button" class="copy-btn input-edit-btn" aria-label={$t("conversation.editInput")} title={$t("conversation.editInput")} onclick={()=>startInputEdit(cardId,event.content)}><Pencil size={14}/></button>{/if}{#if timestamp&&(presentation.className==="user"||presentation.className==="agent")}<time class="bubble-card-time" datetime={timestamp}>{formatCardDateTime(timestamp,$locale)}</time>{/if}</span>
       {#if event.serverName || event.toolName}<small>{[event.serverName, event.toolName].filter(Boolean).join(" · ")}</small>{/if}
-      {#if event.content}
-        {#if isMarkdownEvent(event)}<div class="markdown-body" class:user-input-content={presentation.className==="user"} class:folded={presentation.className==="user"&&!expandedInputs.has(cardId)} use:measureInputFold={{id:cardId,enabled:presentation.className==="user",expanded:expandedInputs.has(cardId)}} use:markdownInteractions>{@html renderMarkdown(event.content,{workspaceId,workspacePath,executionHostId,workspaces:workspaceTargets,inlineImages:presentation.className==="agent"&&event.type!=="message_delta"})}</div>
-        {:else}<pre class:user-input-content={presentation.className==="user"} class:folded={presentation.className==="user"&&!expandedInputs.has(cardId)} use:measureInputFold={{id:cardId,enabled:presentation.className==="user",expanded:expandedInputs.has(cardId)}}>{event.content}</pre>{/if}
+      {#if editingInput&&editAnchor}
+        <div class="input-editor">
+          <textarea aria-label={$t("conversation.editInputLabel")} bind:value={editInputDraft} rows="4" disabled={Boolean(editInputSubmitting)} use:focusInputEditor onkeydown={(keyEvent)=>{if(keyEvent.key==="Escape"){keyEvent.preventDefault();cancelInputEdit();}else if(keyEvent.key==="Enter"&&(keyEvent.metaKey||keyEvent.ctrlKey)&&!keyEvent.isComposing){keyEvent.preventDefault();void submitInputEdit(editAnchor,"replace");}}}></textarea>
+          <p class="input-editor-notice">{$t("conversation.editInputNotice")}</p>
+          <div class="input-editor-actions">
+            <button type="button" class="input-editor-cancel" disabled={Boolean(editInputSubmitting)} onclick={cancelInputEdit}><X size={14}/>{$t("common.cancel")}</button>
+            <button type="button" disabled={Boolean(editInputSubmitting)||!editInputDraft.trim()||busy} onclick={()=>submitInputEdit(editAnchor,"branch")}>{#if editInputSubmitting==="branch"}<LoaderCircle size={14} class="spin"/>{:else}<GitBranch size={14}/>{/if}{$t("conversation.editInputBranch")}</button>
+            <button type="button" class="input-editor-primary" disabled={Boolean(editInputSubmitting)||!editInputDraft.trim()||busy} onclick={()=>submitInputEdit(editAnchor,"replace")}>{#if editInputSubmitting==="replace"}<LoaderCircle size={14} class="spin"/>{:else}<Send size={14}/>{/if}{$t("conversation.editInputReplace")}</button>
+          </div>
+        </div>
+      {:else if event.content}
+        {#if isMarkdownEvent(event)}<div class="markdown-body" class:user-input-content={presentation.className==="user"} class:folded={presentation.className==="user"&&!expandedInputs.has(cardId)} use:measureInputFold={{id:cardId,enabled:presentation.className==="user",expanded:expandedInputs.has(cardId)}} use:markdownInteractions><CardMarkdown source={event.content} streaming={busy&&event===rows.at(-1)&&Boolean(event._stream)} context={presentation.className==="agent"&&event.type!=="message_delta"?agentMarkdownLinks:markdownLinks}/></div>
+        {:else}<pre class:user-input-content={presentation.className==="user"} class:folded={presentation.className==="user"&&!expandedInputs.has(cardId)} use:measureInputFold={{id:cardId,enabled:presentation.className==="user",expanded:expandedInputs.has(cardId)}}>{shownContent(event,fullOutputs)}</pre>{@render fullOutputButton(event)}{/if}
         {#if presentation.className==="user"&&foldableInputs.has(cardId)}
           {@const inputFoldLabel=$t(expandedInputs.has(cardId)?"conversation.collapseInput":"conversation.expandInput")}
           <button type="button" class="input-fold-toggle" aria-label={inputFoldLabel} title={inputFoldLabel} aria-expanded={expandedInputs.has(cardId)} onclick={()=>toggleInputFold(cardId)}>{#if expandedInputs.has(cardId)}<ChevronUp size={16}/>{:else}<ChevronDown size={16}/>{/if}</button>
@@ -687,24 +725,20 @@
 {/snippet}
 
 {#if processRows.length||busy}
-  <section class="work-status-drawer" class:open={statusPanelOpen}>
+  <section class="work-status-drawer" class:open={statusPanelOpen} class:delayed={busy&&(liveMode==="Delayed"||quiet)}>
     <div class="work-status-head">
     <button type="button" class="work-status-badge" aria-expanded={statusPanelOpen} onclick={()=>{restoreStatusPanelAtBottom=false;statusPanelOpen=!statusPanelOpen}}>
-      <span class="process-state" class:running={busy}>{#if busy}<i class="process-pulse"></i>{:else}<Check size={15}/>{/if}</span>
-      <span class="work-status-copy"><strong>{busy?busyText:$t("conversation.workFinished")}</strong>{#if busy&&statusWarnings}<small>{statusWarnings}</small>{:else if !busy&&completionEvidence}<small>{completionEvidence}</small>{/if}</span>
-      {#if progress.visible}
-        <span class="work-progress-heartbeat" class:quiet={progress.quiet} title={progressHeartbeatLabel} aria-label={progressHeartbeatLabel}>
-          <i aria-hidden="true"></i>
-          {#if progress.elapsedKnown}<b>{progressElapsedText}</b>{/if}
-        </span>
-      {/if}
-      <ChevronDown size={16}/>
+      <span class="process-state" class:running={busy}>{#if busy}<i class="process-pulse"></i>{:else if taskFailed}<CircleAlert size={14}/>{:else}<Check size={14}/>{/if}</span>
+      <span class="work-status-copy"><strong>{busy?busyText:taskFailed?$t("task.status.failed"):$t("conversation.workFinished")}</strong>{#if !busy&&completionEvidence}<small>{completionEvidence}</small>{/if}</span>
+      <ProgressClock {busy} {statusVisibility} {progressStartedAt} {liveMode} {quotaTone} {quotaBadge} bind:quiet/>
+      {#if busy&&quotaPercent!==null}<span class="live-quota {quotaTone}" title={quotaBadge}>{$t("polishDetail.quota",{value:Math.round(quotaPercent)})}</span>{/if}
+      <span class="live-details">{$t("polishDetail.details")}</span><ChevronDown size={14}/>
     </button>
     {#if !busy&&onviewoutcome}<button type="button" class="ui-btn ui-btn-sm work-status-outcome" onclick={()=>onviewoutcome?.()}><FileText size={14}/>{$t("outcome.viewDetails")}</button>{/if}
     </div>
     {#if statusPanelOpen}
       <div class="work-status-panel">
-        <code>{busy?(statusVisibility.summary||busyText):$t("conversation.workComplete")}</code>
+        <code>{busy?(statusVisibility.summary||busyText):taskFailed?$t("task.status.failed"):$t("conversation.workComplete")}</code>
         {#each runningBuilds as build (build.id)}<BuildProgressCard {build}/>{/each}
         {#if finishedBuilds.length}
           <ul class="build-history">
@@ -759,7 +793,7 @@
 {#if changedFileEntries.length}
   <section class="changed-files" class:collapsed={changedFilesCollapsed} aria-label={$t("conversation.changedFiles")}>
     <button class="changed-files-toggle" aria-expanded={!changedFilesCollapsed} onclick={()=>changedFilesCollapsed=!changedFilesCollapsed}><FileDiff size={15}/><strong>{$t("conversation.changedFiles")}</strong><em>{changedFileEntries.length}</em><span class="changed-files-chevron" class:open={!changedFilesCollapsed}><ChevronDown size={15}/></span></button>
-    {#if !changedFilesCollapsed}<div class="changed-file-chips">{#each changedFileEntries as [file, stat]}{@const canOpen=Boolean(workspaceId&&onopenfile&&fileEventCanOpen({path:file,pathBase:stat.pathBase})&&(stat.pathBase==="workspace"||sourceTaskId))}<button class="cf-chip" class:disabled={!canOpen} disabled={!canOpen} title={canOpen?$t("workspace.openFile"):$t("workspace.filePathUnresolved")} onclick={()=>canOpen&&onopenfile?.({path:file,pathBase:stat.pathBase as "workspace"|"task-cwd",...(sourceTaskId?{sourceTaskId}:{})})}><code class="path-tail-ellipsis" title={file} dir="rtl"><bdi dir="ltr">{file}</bdi></code><em class="add">+{stat.add}</em><em class="del">-{stat.del}</em></button>{/each}</div>{/if}
+    {#if !changedFilesCollapsed}<div class="changed-file-chips">{#each changedFileEntries as stat}{@const file=stat.path}{@const canOpen=Boolean(workspaceId&&onopenfile&&fileEventCanOpen({path:file,pathBase:stat.pathBase})&&(stat.pathBase==="workspace"||sourceTaskId))}<button class="cf-chip" class:disabled={!canOpen} disabled={!canOpen} title={canOpen?$t("workspace.openFile"):$t("workspace.filePathUnresolved")} onclick={()=>canOpen&&onopenfile?.({path:file,pathBase:stat.pathBase as "workspace"|"task-cwd",...(sourceTaskId?{sourceTaskId}:{})})}><code class="path-tail-ellipsis" title={file} dir="rtl"><bdi dir="ltr">{file}</bdi></code><em class="add">+{stat.add}</em><em class="del">-{stat.del}</em></button>{/each}</div>{/if}
   </section>
 {/if}
 <div class="conv-wrap">
@@ -788,7 +822,7 @@
       <div class="fanout-lanes">
         {#each liveAgents as agent (agent.id)}
           <article class="fanout-lane {agent.status}">
-            <header><i></i><strong>{agent.name}</strong><b>{agentElapsed(agent)}</b></header>
+            <header><i></i><strong>{agent.name}</strong><b><AgentElapsed startedAt={agent.startedAt} {busy}/></b></header>
             <div class="fanout-lane-steps">
               {#each agentSteps(agent) as step, index}<p class:now={index===agentSteps(agent).length-1&&agent.status==="running"} class:hold={index===agentSteps(agent).length-1&&agent.status==="waiting"}>{step}</p>{/each}
               {#if agent.status==="waiting"}<p class="hold">{agent.waitingReason||$t("fanout.waitingTag")}</p>{/if}
@@ -822,7 +856,7 @@
                   <span class="parallel-agent-icon">{#if agent.status==="running"}<LoaderCircle size={14}/>{:else if agent.status==="completed"}<Check size={14}/>{:else if agent.status==="waiting"}<Clock3 size={14}/>{:else}<CircleAlert size={14}/>{/if}</span>
                   <span class="parallel-agent-copy"><strong>{agent.name}</strong><small>{agent.waitingReason||agent.activity||agent.prompt||$t("conversation.waitingForActivity")}</small></span>
                   {#if activityEvents.length}<span class="parallel-agent-count">{activityEvents.length}</span>{/if}
-                  <b class="parallel-agent-elapsed">{agentElapsed(agent)}</b>
+                  <b class="parallel-agent-elapsed"><AgentElapsed startedAt={agent.startedAt} {busy}/></b>
                   <em>{$t(agent.status==="waiting"?"fanout.waitingTag":`task.status.${agent.status}`)}</em><ChevronDown class="parallel-agent-chevron" size={15}/>
                 </summary>
                 {#if expandedAgents.has(agent.id)}

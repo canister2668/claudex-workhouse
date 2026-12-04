@@ -85,4 +85,3 @@ export function markWorkerStateStopped(stateFile:string){
     fs.writeFileSync(temporary,`${JSON.stringify({...state,status:"stopped",updatedAt,error:null})}\n`,"utf8");fs.renameSync(temporary,stateFile);
   }catch{/* the DB row still records the stop */}
 }
-

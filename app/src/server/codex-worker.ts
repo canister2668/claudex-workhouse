@@ -10,7 +10,7 @@ import { normalizeCodexChange, relativePathInfo } from "./diff.js";
 import { claudexWorkhouseCollaborationInstructions, turnLifecycleEvent } from "./codex-collaboration.js";
 import { cleanupApprovalFiles, codexApprovalRecord, persistPendingApproval, waitForApprovalDecision } from "./approval-bridge.js";
 import { cleanupUserInputFiles, persistUserInput, userInputRecord, waitForUserInput } from "./user-input-bridge.js";
-import { codexContextUsage, codexTaskOutputUsage, compactedContext, type CodexOutputUsageBaseline, type ProviderContextUsage } from "./provider-context.js";
+import { codexContextUsage, codexTaskOutputUsage, compactedContext, type CodexOutputUsageBaseline, type ProviderContextUsage, type ProviderOutputUsage } from "./provider-context.js";
 import {ApprovalLoopError,approvalRequestDisposition,assertCodexPolicy,sandboxBootstrapErrorCategory,type ExecutionPolicy} from "./execution-policy.js";
 import {executionPolicyTurnInstructions} from "./automation-level.js";
 import {beginWorkerEmotion,codexEmotionForItem,updateWorkerEmotion} from "./worker-emotion.js";
@@ -19,6 +19,7 @@ import {mergePersistedImageOutputs} from "./image-outputs.js";
 import {conversationAttachmentInstruction,parseConversationAttachments} from "./conversation-attachments.js";
 import{CONVERSATION_EMOTION_INSTRUCTION}from"./emotion-mcp-policy.js";
 import {captureTaskImageOutput} from "./task-image-output.js";
+import {CODEX_API_KEY_ENV,CODEX_CREDIT_LEDGER_ENV,CODEX_CREDIT_RATES_ENV,appendCodexCreditLedger,codexRunCostUsd,parseCodexCreditRates} from "./codex-billing.js";
 import{holdWorkerLiveness,watchStopRequest}from"./worker-liveness.js";
 
 const [stateFile, taskId, mode, cwd, marker, sourceThreadId, prompt, settingsJson] = process.argv.slice(2);
@@ -40,6 +41,17 @@ const executionPolicy=settings.executionPolicy as ExecutionPolicy;
 let policyContract:{sandbox:"read-only"|"workspace-write"|"danger-full-access";approvalPolicy:"never"|"on-request"}|null=null;
 let approvalCircuitBroken=false;
 let codexOutputBaseline:CodexOutputUsageBaseline|null=null;
+// API-credit mode: the root thread's task-cumulative usage, priced at the
+// configured rates and appended to the credit ledger once when the run ends.
+const creditLedgerFile=process.env[CODEX_API_KEY_ENV]?.trim()?process.env[CODEX_CREDIT_LEDGER_ENV]?.trim()||null:null;
+let creditRunUsage:ProviderOutputUsage|null=null,creditRecorded=false;
+function recordCreditRun(){
+  if(!creditLedgerFile||creditRecorded||!creditRunUsage)return;
+  creditRecorded=true;
+  const rates=parseCodexCreditRates(process.env[CODEX_CREDIT_RATES_ENV]),usage={inputTokens:creditRunUsage.inputTokens,cachedInputTokens:creditRunUsage.cachedInputTokens,outputTokens:creditRunUsage.outputTokens};
+  const costUsd=codexRunCostUsd(usage,rates,typeof settings.serviceTier==="string"?settings.serviceTier:null);
+  try{appendCodexCreditLedger(creditLedgerFile,{at:new Date().toISOString(),taskId,costUsd:Math.round(costUsd*1e6)/1e6,model:typeof settings.model==="string"?settings.model:null,...usage,billing:"api"});}catch{}
+}
 
 // Child-thread roll-up for the session list, which reads task metadata instead
 // of subscribing to the event stream.
@@ -176,6 +188,7 @@ function appendNotification(message: {method:string;params?:any}) {
     if(!isRoot)return spool.append({...base,type:"agent_progress",content:"Codex subagent usage updated.",metadata:{...base.metadata,agentThreadId:eventThreadId,kind:"token_usage"}});
     const contextUsage=codexContextUsage(p.tokenUsage),taskUsage=codexTaskOutputUsage(p.tokenUsage,codexOutputBaseline),outputUsage=taskUsage.usage;
     codexOutputBaseline=taskUsage.baseline;
+    if(outputUsage)creditRunUsage=outputUsage;
     if(contextUsage||outputUsage)write({...(contextUsage?{contextUsage}:{}),...(outputUsage?{outputUsage}:{})});
     return spool.append({...base,type:"unknown",content:"Codex context usage updated.",metadata:{...base.metadata,nativeMethod:message.method,usageScope:"task-cumulative-delta",outputCallId:taskId,contextUsage,outputUsage}});
   }
@@ -204,6 +217,7 @@ async function stop() {
   if (finished) return;
   if (client && threadId && turnId) await client.request("turn/interrupt", { threadId, turnId }, 5000).catch(() => {});
   approvalAbort.abort();
+  recordCreditRun();
   write({ status: "stopped", error: null, completedAt: new Date().toISOString() });
   spool.append({ type:"task_stopped", content:"Claudex Workhouse stopped the Codex task.", threadId, turnId, terminal:true });
   await client?.close().catch(() => {});
@@ -272,11 +286,19 @@ try {
   // app-server returns the whole history on one JSON line, and a thread that
   // accumulated generated images exceeds the maximum JS string length, which
   // killed the worker before the turn could start.
-  const response = mode === "resume" || mode === "compact"
+  // An edited earlier input either forks the source thread just before the
+  // edited turn, or reverts the source thread in place to that point. The
+  // app-server persists the shortened history; workspace files are untouched.
+  const rewind=mode==="resume"&&typeof settings.rewind?.beforeTurnId==="string"&&settings.rewind.beforeTurnId?{beforeTurnId:String(settings.rewind.beforeTurnId),branch:settings.rewind.branch===true}:null;
+  const response = rewind?.branch
+    ? await client.request("thread/fork", { threadId: sourceThreadId, beforeTurnId: rewind.beforeTurnId, ...common, excludeTurns: true }, 30000)
+    : mode === "resume" || mode === "compact"
     ? await client.request("thread/resume", { threadId: sourceThreadId, ...common, excludeTurns: true }, 30000)
     : await client.request("thread/start", { ...common, serviceTier: settings.serviceTier ?? null, ephemeral: false, experimentalRawEvents: false }, 30000);
   threadId = response.thread?.id;
   if (!threadId) throw new Error("Codex app-server returned no thread ID.");
+  if(rewind&&!rewind.branch)await client.request("thread/revert",{threadId,beforeTurnId:rewind.beforeTurnId},60000);
+  if(rewind){write({rewindApplied:true});spool.append({type:"tool_progress",content:rewind.branch?"Codex thread branched before the edited input.":"Codex thread history rewound to before the edited input.",threadId,metadata:{operation:"history_rewind",beforeTurnId:rewind.beforeTurnId,branch:rewind.branch}});}
   beginWorkerEmotion(root,"codex",prompt,threadId);
   write({ status: "running", threadId, activity:"model_starting", log: "Codex thread ready.",requestedAutomation:executionPolicy.requestedAutomation,effectiveSandbox:executionPolicy.effectiveSandbox,effectiveApprovalPolicy:approvalPolicy,executionBackend:executionPolicy.executionBackend });
   const completion = new Promise<any>((resolve, reject) => {
@@ -339,6 +361,7 @@ try {
     write({status:"failed",activity:errorCategory?"sandbox-bootstrap-failed":"failed",completedAt:new Date().toISOString(),error:message,errorCategory,...(providerError?{providerError}:{})});
   }
 } finally {
+  recordCreditRun();
   approvalAbort.abort();
   cleanupApprovalFiles(stateFile);
   cleanupUserInputFiles(stateFile);

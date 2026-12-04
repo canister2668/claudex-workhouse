@@ -4,7 +4,8 @@ export function parseGrokModels(output:string):GrokModel[]{
   const seen=new Set<string>(),models:GrokModel[]=[];
   for(const raw of output.split(/\r?\n/)){
     const line=raw.replace(/^\s*[-*>•]\s*/,"").trim();
-    if(!line||/^available models/i.test(line))continue;
+    // `grok models` opens with an account banner ("You are logged in with grok.com.").
+    if(!line||/^available models/i.test(line)||/\blogged in\b|\bnot logged\b/i.test(line))continue;
     let id=line;
     try{const value=JSON.parse(line);id=String(value?.id??value?.model??value?.name??"").trim();}catch{id=line.replace(/^default model:\s*/i,"").replace(/\s+\(default\)\s*$/i,"").split(/\s{2,}|\t/)[0]?.trim()??"";}
     if(!id||id.length>120||seen.has(id))continue;

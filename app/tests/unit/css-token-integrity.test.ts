@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe,expect,it } from "vitest";
 
+import { DEFAULT_CHARACTERS } from "../../src/web/character-settings";
+
 const webRoot=path.join(process.cwd(),"src","web");
 
 function files(directory:string):string[]{
@@ -22,7 +24,15 @@ function variableCalls(source:string){
       else if(character===","&&depth===1)comma=true;
       cursor++;
     }
-    const name=source.slice(cursorStart,cursor).match(/^\s*(--[A-Za-z0-9_-]+)/)?.[1];
+    const argument=source.slice(cursorStart,cursor);
+    // Svelte assembles provider colors with template interpolation or string concatenation.
+    if (/^--provider-(?:\$\{provider\}|'\s*\+\s*(?:provider|value|option\.id|task\.provider)\s*\+\s*')\)$/.test(argument)){
+      for(const provider of Object.keys(DEFAULT_CHARACTERS.providers)){
+        calls.push({name:"--provider-"+provider,fallback:false,offset:start});
+      }
+      continue;
+    }
+    const name=argument.match(/^\s*(--[A-Za-z0-9_-]+)/)?.[1];
     if(name)calls.push({name,fallback:comma,offset:start});
   }
   return calls;

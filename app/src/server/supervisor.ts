@@ -14,6 +14,8 @@ const logFile=path.join(logDir,"claudex-workhouse.log");
 const serverEntry = path.join(appRoot, "app", "dist-server", "index.js");
 let child: ChildProcess | null = null;
 let stopping = false;
+let startedAt=0;
+let restartDelayMs=1000;
 for(const name of["CLAUDEX_WORKHOUSE_CURRENT_TASK_ID","CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_MCP_URL","CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_TOKEN"])delete process.env[name];
 
 fs.mkdirSync(runDir, { recursive: true });
@@ -42,6 +44,7 @@ function log(chunk: Buffer | string) {
 }
 function startServer() {
   if (stopping) return;
+  startedAt=Date.now();
   log(`[${new Date().toISOString()}] starting Claudex Workhouse server\n`);
   child = spawn(process.execPath, [serverEntry], {
     cwd: path.dirname(serverEntry),
@@ -70,7 +73,12 @@ function startServer() {
   child.once("exit", (code, signal) => {
     log(`[${new Date().toISOString()}] server exited code=${code} signal=${signal}\n`);
     child = null;
-    if (!stopping) setTimeout(startServer, 2000);
+    // Back off a crash loop: each restart spawns two SQLite workers and a
+    // startup scan, which is exactly the load that kept the 2026-11-06 loop
+    // going. A server that stayed up for a minute restarts after 2s again.
+    const uptimeMs=Date.now()-startedAt;
+    restartDelayMs=uptimeMs>=60_000?2000:Math.min(60_000,restartDelayMs*2);
+    if (!stopping) setTimeout(startServer, restartDelayMs);
   });
 }
 async function shutdown(signal: string) {

@@ -56,6 +56,18 @@ describe("casualPrompt compact mode",()=>{
     expect(prompt).not.toContain("Respond in Korean");
   });
 
+  it("lets an explicit stop request outrank the style rules while roleplay is still active",()=>{
+    // Keyword detection missed "Rp 끝내고" and kept the locked-style wrapper on for several turns;
+    // the model itself has to be allowed to yield.
+    for(const prompt of [casualPrompt(session(),1,false),casualPrompt(session(),2,true)]){
+      expect(prompt).toContain("Stop override (controlling)");
+      expect(prompt).toContain("outranks every expression-style, character, emotion-scene length, and continuation rule");
+      expect(prompt).toContain("Never claim the style is locked");
+    }
+    expect(casualPrompt(session(),1,false)).toContain("The stop override below is the one exception.");
+    expect(casualPrompt(session({roleplayActive:false}),2,true)).not.toContain("Stop override");
+  });
+
   it("includes a transition notice only in the round whose roleplay state changed",()=>{
     const changed=casualPrompt(session({roleplayActive:false,roleplayTransition:{round:2,from:true,to:false}}),2,true);
     const later=casualPrompt(session({roleplayActive:false,roleplayTransition:{round:2,from:true,to:false}}),3,true);

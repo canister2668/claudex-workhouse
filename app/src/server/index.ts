@@ -20,6 +20,7 @@ import fastifyCompress from "@fastify/compress";
 import{consumeShareTargetPayload,nativeShareTargetNavigation}from"./share-target.js";
 import rateLimit from "@fastify/rate-limit";
 import { bypassGlobalRateLimit, globalRateLimitKey } from "./rate-limit-policy.js";
+import { EMBEDDED_APP_CSP, EMBEDDED_APP_PREFIX, registerEmbeddedApps } from "./embedded-apps.js";
 import fastifyWebsocket from "@fastify/websocket";
 import { z } from "zod";
 import { applyManagedTempEnvironment, ensureRuntimeDirectories, loadConfig } from "./config.js";
@@ -35,11 +36,12 @@ import {normalizeAntigravityOutputEvents} from "./antigravity-runtime.js";
 import { readClaudeRuntime } from "./claude-runtime.js";
 import { registerAccessActivity } from "./security/access-activity.js";
 import { authorizeLocalOwnerRequest, createAuthenticator, isLoopbackAddress, LocalEntryAuth, localEntryPublicRequest, registerLocalEntryRoutes } from "./security/auth.js";
-import { codexTurnEvents, collaborationPublicEvents, completedThreadTurnEvents, mergeActiveClaudeThreadEvents, mergeHistoricalFileChanges, normalizeAgentEvent, providerThreadEvents, taskEvents, withTaskRequestIdentity } from "./events.js";
-import { claudeTranscriptEvents, resolveTranscriptFile } from "./claude-transcript.js";
+import { codexTurnEvents, collaborationPublicEvents, completedThreadTurnEvents, mergeActiveClaudeThreadEvents, mergeHistoricalFileChanges, normalizeAgentEvent, providerThreadEvents, rewoundThreadMember, supersededByRewind, taskEvents, withTaskRequestIdentity } from "./events.js";
+import { claudeRewindPoint, claudeTranscriptEvents, claudeTranscriptOutput, previewTranscriptOutputs, resolveTranscriptFile } from "./claude-transcript.js";
 import { EmotionWatcher, PROVIDER_EMOTION_OUTFITS } from "./emotion.js";
 import { ProviderAvatarSettings } from "./provider-avatar-settings.js";
 import { resetCodexAppServerPool, setCodexAppServerDelegate, withCodexAppServer } from "./codex/app-server.js";
+import { GEMINI_CLI_RUNTIME_ID, geminiCliRuntimeStatus } from "./gemini-cli-update.js";
 import { applyRuntimeUpdate, installRuntime, localRuntimeStatuses, managedRuntimeBinary, updateAvailable, UPDATABLE_RUNTIME_PROVIDERS, type UpdatableRuntimeProvider } from "./runtime-updates.js";
 import { ProviderStatusCache } from "./provider-status-cache.js";
 import { setupProviderReadiness } from "./setup-readiness.js";
@@ -49,9 +51,9 @@ import { registerEmotionMcp } from "./mcp-emotion.js";
 import {MCP_REGISTRY_SETTING_KEY,externalMcpProviderSupport,mcpRegistryPutSchema,normalizeMcpRegistrySettings,publicMcpRegistrySettings} from "./mcp-registry.js";
 import {McpSecretStore} from "./mcp-secrets.js";
 import {registerExternalMcpProxy} from "./external-mcp-proxy.js";
-import { cleanupStreamEvents, mergeStreamAgentLifecycle, readStreamAgentLifecycle, readStreamEvents, readStreamFileChanges, sseResumeSequence, staleClaudeTerminalSequences, STREAM_REPLAY_LIMIT } from "./stream-events.js";
+import { createStreamEndCheck, cleanupStreamEvents, mergeStreamAgentLifecycle, readStreamAgentLifecycle, readStreamEvents, readStreamFileChanges, sseResumeSequence, staleClaudeTerminalSequences, STREAM_REPLAY_LIMIT } from "./stream-events.js";
 import {mergePersistedImageOutputs,persistedImageOutputEvents,persistedImageOutputsFromEvents} from "./image-outputs.js";
-import { codexQuotaForModel, mapAntigravityQuotaError, mapClaudeQuota, mapCodexQuota, mapDeepseekBalance, mapGrokQuota, mapOllamaPlan, mapOllamaQuota, quotaCacheDuration, readFreshCodexRateLimits, restorableClaudeQuota, type ProviderBalance, type ProviderQuota } from "./quota.js";
+import { observedTokenUsage, codexQuotaForModel, mapAntigravityQuotaError, mapClaudeQuota, mapCodexQuota, mapDeepseekBalance, mapGrokQuota, mapOllamaPlan, mapOllamaQuota, quotaCacheDuration, readFreshCodexRateLimits, restorableClaudeQuota, CLAUDE_QUOTA_RESTORE_MAX_AGE_MS, QUOTA_CACHE_OK_MS, type ProviderBalance, type ProviderQuota } from "./quota.js";
 import { createClaudeResetCreditsReader } from "./claude-reset-credits.js";
 import { ProviderAuthManager, type AuthProvider, type LoginMethod } from "./provider-auth.js";
 import { HostWorkspaceManager, LOCAL_HOST_ID } from "./host-workspaces.js";
@@ -96,7 +98,10 @@ import {globalModelIdSchema,globalModelSettingsSchema,modelCandidates,normalizeG
 import {createSharedLoader} from "./shared-loader.js";
 import {ModelCatalogAnnouncementCoordinator} from "./model-catalog-announcements.js";
 import{antigravityExecutionSettingsSchema,DEFAULT_ANTIGRAVITY_EXECUTION,normalizeAntigravityExecutionSettings,parseGoogleCredentialJson,usesVertexCredentials}from"./antigravity-execution-settings.js";
-import{antigravityHome}from"./antigravity-environment.js";
+import{antigravityBinary,antigravityEnvironment,antigravityHome}from"./antigravity-environment.js";
+import{antigravityInstalledVersion}from"./antigravity-cli-update.js";
+import{antigravityCredentialsFresh,fetchAntigravityAccountQuota,readAntigravityCredentials}from"./antigravity-quota.js";
+import{runCommand as runAntigravityCommand}from"./process.js";
 import { gitOperationSchema,pullRequestInputSchema } from "./git-core.js";
 import { GitHubLoginManager } from "./github-login.js";
 import { persistConfiguredWorkspacePath } from "./project-config-file.js";
@@ -104,14 +109,14 @@ import { assertWorkspaceManagementAllowed } from "./workspace-protection.js";
 import { creditUsageSettingsSchema, DEFAULT_CREDIT_USAGE_SETTINGS, isPaidCreditConsentRequired, normalizeCreditUsageSettings, PaidCreditConsentRequiredError, providerQuotaState, quotaStateBlocksPaidCredits } from "./credit-usage-settings.js";
 import { MAX_EDITABLE_WORKSPACE_FILE_BYTES } from "./workspace-file-edit.js";
 import { MAX_WORKSPACE_IMAGE_PREVIEW_BYTES, workspaceImageMime } from "./workspace-image-preview.js";
-import { MAX_WORKSPACE_DOWNLOAD_BYTES } from "./workspace-limits.js";
-import { addBrowserUploadBytes, MAX_BROWSER_UPLOAD_BYTES } from "./upload-limits.js";
+import { addBrowserUploadBytes } from "./upload-limits.js";
 import {captureTaskImageOutput,resolveTaskImageOutput} from "./task-image-output.js";
 import { renameSessionTitle } from "./session-title.js";
 import {createThreadTurnGate} from "./session-turn.js";
 import {createWorkspaceInstructionSnapshot,MAX_WORKSPACE_INSTRUCTION_FILE_BYTES,normalizeWorkspaceInstructionProfile,ownerEditedWorkspaceInstructionProfile,promptWithWorkspaceInstructions,repositoryWorkspaceInstructions,workspaceInstructionCompactionMetadata,workspaceInstructionFollowUpMetadata,workspaceInstructionRecoveryMetadata,workspaceInstructionSettingKey,workspaceInstructionSnapshotFromMetadata,workspaceInstructionTaskTitle} from "./workspace-instructions.js";
 import {claudeExecutionSettingsSchema,DEFAULT_CLAUDE_EXECUTION_SETTINGS,normalizeClaudeExecutionSettings} from "./claude-execution-settings.js";
 import {claudeBillingPublicSettings,claudeBillingUpdateSchema,claudeCreditStatus,claudeUsesApiCredits,saveClaudeBillingSettings,type ClaudeCreditStatus} from "./claude-billing.js";
+import {codexBillingPublicSettings,codexBillingUpdateSchema,codexCreditStatus,codexUsesApiCredits,saveCodexBillingSettings} from "./codex-billing.js";
 import {ProtonDriveCli,ProtonDriveLoginManager} from "./proton-drive-cli.js";
 import {protonDriveSettingsSchema,normalizeProtonDriveSettings} from "./proton-drive-settings.js";
 import {ProtonDriveUploadService} from "./proton-drive-upload.js";
@@ -303,7 +308,21 @@ const builtDbWorker=path.join(config.appRoot,"app","dist-server","db","sqlite-wo
 const dbWorker = fs.existsSync(builtDbWorker)?builtDbWorker:path.join(config.appRoot, "app", "src", "server", "db", "sqlite-worker.py");
 const nodeDbWorker=path.join(config.appRoot,"app","dist-server","db","sqlite-worker.mjs");
 const databasePreexisted=fs.existsSync(config.dbPath)&&fs.statSync(config.dbPath).size>0;
-const db = new DeckDatabase(dbWorker,config.dbPath,{nodeWorkerPath:nodeDbWorker});
+// A transient database error must not take the whole server down. On
+// 2026-11-06 an error handler that itself read the database rejected with
+// "Database worker is unavailable." and nobody caught it; the process exited
+// and every restart then timed out its startup listing again, so the site
+// returned 502 for six minutes. Other unhandled rejections still crash.
+process.on("unhandledRejection",(reason)=>{
+  if(reason instanceof DatabaseRequestError){try{process.stdout.write(`${JSON.stringify({level:40,time:Date.now(),pid:process.pid,msg:"unhandled database rejection",kind:reason.kind,operation:reason.operation,error:sanitizeSensitiveText(reason.message)})}\n`);}catch{}return;}
+  setImmediate(()=>{throw reason;});
+});
+// Fastify's logger does not exist yet; write the same JSON line shape so a
+// worker restart is in the log even when no request was waiting to fail.
+const logDatabaseRecovery=(event:{label:string;reason:string;restartCount:number;consecutiveRestarts:number;nextRetryAt:string|null;workerStderr:string|null})=>{try{process.stdout.write(`${JSON.stringify({level:40,time:Date.now(),pid:process.pid,msg:"database worker recovery",...event})}\n`);}catch{}};
+const logDatabaseWorkerDiagnostic=(event:Record<string,unknown>)=>{try{process.stdout.write(`${JSON.stringify({level:40,time:Date.now(),pid:process.pid,msg:"database worker hang diagnostic",...event})}\n`);}catch{}};
+let logSlowOperation=(event:Record<string,unknown>)=>{process.stdout.write(JSON.stringify({level:40,time:Date.now(),msg:"slow db operation",...event})+"\n");};
+const db = new DeckDatabase(dbWorker,config.dbPath,{nodeWorkerPath:nodeDbWorker,label:"primary",onSlowOperation:event=>logSlowOperation(event),onRecoveryEvent:logDatabaseRecovery,onWorkerDiagnostic:logDatabaseWorkerDiagnostic});
 const mcpSecretStore=new McpSecretStore(config.dataRoot);
 let mcpSettingsSaveQueue:Promise<void>=Promise.resolve();
 function serializeMcpSettingsSave<T>(operation:()=>Promise<T>){const result=mcpSettingsSaveQueue.then(operation,operation);mcpSettingsSaveQueue=result.then(()=>{},()=>{});return result;}
@@ -332,7 +351,7 @@ await artifactRegistry.reconcile(await db.listTasks(),await db.listWorkspaces({i
 // History scans are CPU- and payload-heavy on NAS SQLite builds without FTS5.
 // Keep them on a separate worker so a slow or abandoned search cannot block
 // task state, workspace, collaboration, or quota writes on the primary worker.
-const historyDb=new DeckDatabase(dbWorker,config.dbPath,{nodeWorkerPath:nodeDbWorker,maxPending:8});
+const historyDb=new DeckDatabase(dbWorker,config.dbPath,{nodeWorkerPath:nodeDbWorker,maxPending:8,label:"history",onSlowOperation:event=>logSlowOperation(event),onRecoveryEvent:logDatabaseRecovery,onWorkerDiagnostic:logDatabaseWorkerDiagnostic});
 await historyDb.ping(60_000);
 const recoveryStartupAt=new Date().toISOString();
 for(const attempt of await db.recoverTaskRecoveryAttempts(recoveryStartupAt)){
@@ -354,7 +373,7 @@ const applicationInstallMetadata=normalizeApplicationInstallMetadata({
   updaterProtocolVersion:Number(process.env.CLAUDEX_WORKHOUSE_UPDATER_PROTOCOL_VERSION?.trim()||"1")
 });
 async function applicationUpdateBlockers():Promise<ApplicationUpdateBlocker[]>{
-  const [tasks,sessions,maintenance,activeUpdate]=await Promise.all([db.listTasks(),db.listCollaborationSessions(false),db.getSystemSetting("infrastructure.maintenance").catch(()=>null),db.getActiveApplicationUpdateAttempt()]);
+  const [{tasks,sessions},maintenance,activeUpdate]=await Promise.all([db.listUpdateBlockerRows(),db.getSystemSetting("infrastructure.maintenance").catch(()=>null),db.getActiveApplicationUpdateAttempt()]);
   return collectApplicationUpdateBlockers({tasks,sessions,maintenance:maintenance?.value,activeUpdate});
 }
 const applicationUpdates=new ApplicationUpdateCoordinator({
@@ -451,7 +470,9 @@ for(let index=0;index<startupTasks.length;index++){
 }
 const provenCodexTasks = new Set(await db.provenTaskIds());
 const startupImagesByThread=new Map<string,unknown[]>();
-for (const initialTask of await db.listProviderTasks("codex")) {
+// Paged: one full listing was ~72MB in a single worker response, and when it
+// passed its watchdog the server failed startup and restarted in a loop.
+for await (const initialTask of db.walkProviderTasks("codex")) {
   let task=initialTask;
   // Native workers have a server-generated marker that external Codex/cx
   // sessions never receive. Keep that proof across server restarts even when
@@ -555,6 +576,7 @@ function limited<T>(promise:Promise<T>,timeoutMs:number,label:string):Promise<T>
 }
 
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? "info", redact: ["req.headers.cookie", "req.headers.cf-access-jwt-assertion", "req.headers.x-claudex-proxy-auth", "req.headers.authorization", "req.body.token", "req.body.apiKey", "req.body.participantToken", "req.body.claimToken", "req.body.ownerCredential", "req.body.pairingCode"],serializers:{req(request:any){return{method:request.method,url:sanitizeSensitiveText(request.url),host:request.hostname,remoteAddress:request.ip,remotePort:request.socket?.remotePort};},err(error:any){return sanitizeSensitiveObject(error);}} }, bodyLimit: 65536, trustProxy: false });
+logSlowOperation=event=>app.log.warn(event,"slow db operation");
 const sweepTempStorage=async()=>{
   try{
     const {tasks,workspaces,knownRoots}=await loadTempStorageContext();
@@ -615,7 +637,7 @@ registerAccessActivity(app);
 // above that steady-state read traffic; sensitive mutations retain their lower
 // route-specific limits below.
 await app.register(rateLimit, { max: 180, timeWindow: "1 minute", allowList:bypassGlobalRateLimit, keyGenerator:globalRateLimitKey });
-await app.register(fastifyMultipart, { limits: { fileSize: MAX_BROWSER_UPLOAD_BYTES, files: 5, fields: 5, fieldSize:20_000 } });
+await app.register(fastifyMultipart, { limits: { fileSize: Infinity, files: Infinity, fields: 5, fieldSize:20_000 } });
 await app.register(fastifyWebsocket,{options:{maxPayload:1024*1024,perMessageDeflate:false}});
 const workerHub=new WorkerHub(db,config.dataRoot);
 // On Windows the managed local Worker owns the Codex runtime, so every Codex
@@ -710,8 +732,10 @@ app.addHook("onSend", async (request, reply, payload) => {
   reply.header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()");
   let frameAncestors="'none'";
   let scriptSrc="'self'";
-  reply.header("Content-Security-Policy", `default-src 'self'; script-src ${scriptSrc}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors ${frameAncestors}; form-action 'self'`);
-  if (request.url.startsWith("/api/")) reply.header("Cache-Control", "no-store");
+  // Embedded apps carry their own policy and cache headers (see embedded-apps.ts).
+  const embeddedApp=request.url.startsWith(EMBEDDED_APP_PREFIX);
+  reply.header("Content-Security-Policy", embeddedApp?EMBEDDED_APP_CSP:`default-src 'self'; script-src ${scriptSrc}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors ${frameAncestors}; form-action 'self'`);
+  if (request.url.startsWith("/api/")&&!(embeddedApp&&reply.getHeader("Cache-Control"))) reply.header("Cache-Control", "no-store");
   // Deployment artifacts are executable text generated from an operator's
   // explicit path choice. Applying display-only path masking would corrupt the
   // Compose files and Worker commands.
@@ -885,6 +909,8 @@ async function applyPendingTaskLocation(task:DeckTask){
   const {nextProjectId:_project,nextWorkspaceId:_workspace,nextCanonicalWorkspacePath:_path,nextWorkspaceChangedAt:_changed,...metadata}=withoutLegacyWorkspaceApprovalMetadata(task.metadata);
   return relocateTask({...task,metadata},projectId,workspaceId);
 }
+// A status probe whose answer carries no timestamp and no status change keeps
+// the stored updatedAt; stamping "now" made every poll a real row rewrite.
 async function remoteTaskCommand(task:DeckTask,command:"provider.task.status"|"provider.task.stop"|"provider.session.resume"|"provider.session.fork"|"provider.session.compact",payload:Record<string,unknown>={}){
   if(!task.executionHostId||!executionHostUsesWorker(task.executionHostId))throw new Error("Worker-backed task expected.");
   const executionCommand=["provider.session.resume","provider.session.fork","provider.session.compact"].includes(command);
@@ -896,7 +922,7 @@ async function remoteTaskCommand(task:DeckTask,command:"provider.task.status"|"p
     return await workerHub.request(task.executionHostId!,command,{taskId:task.hostTaskId??task.id,provider:task.provider,workspaceId:task.workspaceId,...executionSettings,...executionPayload,...(executionCommand?await claudeRemoteExecutionSettings(task.provider):{})}) as any;
   };
   const result=command==="provider.session.resume"&&typeof payload.prompt==="string"?await sessionTones.dispatch(task,payload.prompt,send):await send(typeof payload.prompt==="string"?payload.prompt:undefined);
-  return db.upsertTask({...task,status:result?.status??task.status,threadId:result?.threadId??task.threadId,providerSessionId:result?.threadId??task.providerSessionId,result:result?.result??task.result,error:result?.error??null,updatedAt:result?.updatedAt??new Date().toISOString(),metadata:{...(command==="provider.session.resume"?workspaceInstructionFollowUpMetadata(withoutLegacyWorkspaceApprovalMetadata(task.metadata),undefined):withoutLegacyWorkspaceApprovalMetadata(task.metadata)),...(result?.errorCategory!==undefined?{errorCategory:result.errorCategory}:{}),...(result?.contextUsage!==undefined?{contextUsage:result.contextUsage}:{}),contextCapabilities:result?.contextCapabilities??task.metadata?.contextCapabilities,...(result?.interruptionCause!==undefined?{interruptionCause:result.interruptionCause}:{}),...(result?.interruptionDetectedAt!==undefined?{interruptionDetectedAt:result.interruptionDetectedAt}:{}),...(result?.executionPolicy?{requestedAutomation:result.executionPolicy.requestedAutomation,effectiveSandbox:result.executionPolicy.effectiveSandbox,effectiveApprovalPolicy:result.executionPolicy.effectiveApprovalPolicy,executionBackend:result.executionPolicy.executionBackend,executionUiLabel:result.executionPolicy.uiLabel}:{})}});
+  return db.upsertTask({...task,status:result?.status??task.status,threadId:result?.threadId??task.threadId,providerSessionId:result?.threadId??task.providerSessionId,result:result?.result??task.result,error:result?.error??null,updatedAt:result?.updatedAt??(command==="provider.task.status"&&(result?.status??task.status)===task.status?task.updatedAt:new Date().toISOString()),metadata:{...(command==="provider.session.resume"?workspaceInstructionFollowUpMetadata(withoutLegacyWorkspaceApprovalMetadata(task.metadata),undefined):withoutLegacyWorkspaceApprovalMetadata(task.metadata)),...(result?.errorCategory!==undefined?{errorCategory:result.errorCategory}:{}),...(result?.contextUsage!==undefined?{contextUsage:result.contextUsage}:{}),contextCapabilities:result?.contextCapabilities??task.metadata?.contextCapabilities,...(result?.interruptionCause!==undefined?{interruptionCause:result.interruptionCause}:{}),...(result?.interruptionDetectedAt!==undefined?{interruptionDetectedAt:result.interruptionDetectedAt}:{}),...(result?.executionPolicy?{requestedAutomation:result.executionPolicy.requestedAutomation,effectiveSandbox:result.executionPolicy.effectiveSandbox,effectiveApprovalPolicy:result.executionPolicy.effectiveApprovalPolicy,executionBackend:result.executionPolicy.executionBackend,executionUiLabel:result.executionPolicy.uiLabel}:{})}});
 }
 async function latestQueuedThreadTask(providerId:ProviderId,threadId:string){
   let task=await db.latestThreadTask(providerId,threadId);if(!task)return null;
@@ -1026,6 +1052,7 @@ const providerAuth=new ProviderAuthManager(config,async(entry)=>{
 const externalAccess=new ExternalAccessCoordinator(config,db);
 await externalAccess.reconcile();
 registerExternalAccessRoutes(app,{coordinator:externalAccess,idempotent,audit:(request,action,outcome,detail)=>audit(request,action,outcome,undefined,detail)});
+registerEmbeddedApps(app,path.join(config.dataRoot,"config","embedded-apps.json"));
 const protonDriveCli=new ProtonDriveCli({appRoot:config.appRoot,dataRoot:config.dataRoot});
 const protonDriveLogin=new ProtonDriveLoginManager(protonDriveCli,{appRoot:config.appRoot,dataRoot:config.dataRoot});
 const protonDriveUploads=new ProtonDriveUploadService(config,db,hostWorkspaces,protonDriveCli);
@@ -1717,6 +1744,8 @@ app.post("/api/system-settings/antigravity-execution/credentials",{config:{rateL
 app.post("/api/system-settings/antigravity-execution/test",async()=>{const stored=await db.getSystemSetting("antigravity.execution"),settings=stored?normalizeAntigravityExecutionSettings(stored.value):DEFAULT_ANTIGRAVITY_EXECUTION;const readiness=settings.backend==="vertex-agent"?antigravity.geminiCliReadiness(settings):null;try{const models=await antigravity.getModels(true);return{ok:models.length>0&&(!readiness||readiness.installed),backend:settings.backend,models:models.length,...(readiness?{geminiCli:readiness,...(readiness.installed?{}:{error:"The Gemini CLI is not installed for this Workhouse runtime."})}:{})};}catch(error){return{ok:false,backend:settings.backend,models:0,...(readiness?{geminiCli:readiness}:{}),error:error instanceof Error?sanitizeSensitiveText(error.message):String(error)};}});
 app.get("/api/system-settings/claude-billing",async()=>({settings:await claudeBillingPublicSettings(config.dataRoot)}));
 app.put("/api/system-settings/claude-billing",{config:{rateLimit:{max:20,timeWindow:"10 minutes"}}},async(request)=>{const body=claudeBillingUpdateSchema.parse(request.body);return idempotent(request,"claude-billing-settings",{...body,apiKey:body.apiKey?"[set]":undefined,adminKey:body.adminKey?"[set]":undefined},async()=>{const settings=await saveClaudeBillingSettings(config.dataRoot,body),updatedAt=new Date().toISOString();await db.appendAudit({createdAt:updatedAt,actor:(request as any).actor,action:"claude-billing-settings",provider:"claude",taskId:null,projectId:null,outcome:"success",detail:`mode=${settings.mode} apiKeyConfigured=${settings.apiKeyConfigured} adminKeyConfigured=${settings.adminKeyConfigured}`});return{settings,updatedAt};});});
+app.get("/api/system-settings/codex-billing",async()=>({settings:await codexBillingPublicSettings(config.dataRoot)}));
+app.put("/api/system-settings/codex-billing",{config:{rateLimit:{max:20,timeWindow:"10 minutes"}}},async(request)=>{const body=codexBillingUpdateSchema.parse(request.body);return idempotent(request,"codex-billing-settings",{...body,apiKey:body.apiKey?"[set]":undefined,adminKey:body.adminKey?"[set]":undefined},async()=>{const settings=await saveCodexBillingSettings(config.dataRoot,body),updatedAt=new Date().toISOString();await db.appendAudit({createdAt:updatedAt,actor:(request as any).actor,action:"codex-billing-settings",provider:"codex",taskId:null,projectId:null,outcome:"success",detail:`mode=${settings.mode} apiKeyConfigured=${settings.apiKeyConfigured} adminKeyConfigured=${settings.adminKeyConfigured}`});return{settings,updatedAt};});});
 app.get("/api/system-settings/compatible-providers",async()=>({settings:{deepseek:compatibleProviderPublicSettings("deepseek",config.dataRoot),ollama:compatibleProviderPublicSettings("ollama",config.dataRoot)}}));
 app.put("/api/system-settings/compatible-providers/:provider",{config:{rateLimit:{max:10,timeWindow:"10 minutes"}}},async(request)=>{const{provider}=z.object({provider:z.enum(["deepseek","ollama"])}).parse(request.params),body=z.object({baseUrl:z.string().trim().min(1).max(2048),secret:z.string().max(4096).optional(),clearSecret:z.boolean().optional()}).parse(request.body);return idempotent(request,`compatible-provider-settings:${provider}`,body,async()=>{const settings=saveCompatibleProviderSettings(config.dataRoot,provider,body),updatedAt=new Date().toISOString();await db.appendAudit({createdAt:updatedAt,actor:(request as any).actor,action:"compatible-provider-settings",provider,taskId:null,projectId:null,outcome:"success",detail:`baseOrigin=${new URL(settings.baseUrl).origin};secretChanged=${Boolean(body.secret||body.clearSecret)}`});return{settings,updatedAt};});});
 app.get("/api/system-settings/models",async(request)=>{const query=z.object({snapshot:z.enum(["true","false"]).transform(value=>value==="true").optional()}).parse(request.query),stored=await db.getSystemSetting("models.global-catalog"),saved=globalModelSettingsSchema.safeParse(stored?.value);if(query.snapshot&&saved.success){const settings=saved.data,candidates=Object.fromEntries((["codex","claude","deepseek","ollama","antigravity","grok"] as ProviderId[]).map(provider=>[provider,settings[provider].models]));return{settings,candidates,catalogs:null,updatedAt:stored?.updatedAt??null,snapshot:true};}const{codexCatalog,claudeCatalog,deepseekModels,ollamaModels,antigravityModels,grokModels,candidates}=await currentModelCatalogs(),settings=normalizeGlobalModelSettings(stored?.value,candidates),antigravityExecution=normalizeAntigravityExecutionSettings((await db.getSystemSetting("antigravity.execution"))?.value);let updatedAt=stored?.updatedAt??null;if(!stored||JSON.stringify(stored.value)!==JSON.stringify(settings)){updatedAt=new Date().toISOString();await db.putSystemSetting("models.global-catalog",settings,updatedAt);}return{settings,candidates,catalogs:{codex:{fetchedAt:codexCatalog.fetchedAt,stale:codexCatalog.stale},claude:{fetchedAt:claudeCatalog.fetchedAt,stale:claudeCatalog.stale,source:claudeCatalog.source},deepseek:{count:deepseekModels.length,source:"deepseek-api"},ollama:{count:ollamaModels.length,source:"ollama"},antigravity:{count:antigravityModels.length,source:usesVertexCredentials(antigravityExecution.backend)?"vertex-api":"antigravity-cli"},grok:{count:grokModels.length,source:"grok-cli"}},updatedAt,snapshot:false};});
@@ -1735,8 +1764,8 @@ app.get("/api/proton-drive/auth/attempts/:attemptId",async(request)=>{const{atte
 app.post("/api/proton-drive/auth/attempts/:attemptId/cancel",async(request)=>{const{attemptId}=z.object({attemptId:z.string().uuid()}).parse(request.params),attempt=protonDriveLogin.cancel(attemptId);if(!attempt)throw Object.assign(new Error("Proton Drive login attempt not found."),{statusCode:404});return{attempt};});
 app.post("/api/proton-drive/logout",async(request)=>idempotent(request,"proton-drive-logout",{},async()=>{const result=await protonDriveCli.logout();await audit(request,"proton-drive-logout","success");return result;}));
 // A file already in the user's Drive does not need to travel through the
-// browser, so importing it server-side sidesteps the 90 MiB total multipart cap that is
-// right for a phone upload and wrong for a 58MB archive. Only a file the user
+// browser, so importing it server-side keeps large files off the browser's
+// upload path entirely. Only a file the user
 // picked below the configured root is ever fetched.
 app.get("/api/proton-drive/inbox",async(request)=>{
   const{path:subPath}=z.object({path:z.string().max(1024).default("")}).parse(request.query);
@@ -1883,11 +1912,11 @@ function withLatestCheck<T extends {provider:string;current:string|null}>(item:T
   const candidates=[lastRuntimeCheck,runtimeUpdates.lastChecked()].map(list=>list?.find(cached=>cached.provider===item.provider)).filter((value):value is NonNullable<typeof value>=>Boolean(value));
   const checked=candidates.sort((a,b)=>Date.parse(b.checkedAt??"")-Date.parse(a.checkedAt??""))[0];
   if(!checked)return item;
-  return{...item,latest:checked.latest,updateAvailable:updateAvailable(item.current,checked.latest)??checked.updateAvailable,checkedAt:checked.checkedAt,canUpdate:checked.canUpdate,source:checked.source};
+  return{...item,latest:checked.latest,updateAvailable:updateAvailable(item.current,checked.latest)??checked.updateAvailable,checkedAt:checked.checkedAt,canUpdate:checked.canUpdate,source:checked.source,...("fault" in checked?{fault:(checked as any).fault}:{})};
 }
 async function displayedRuntimeStatuses(){
   const local=await localRuntimeStatuses(config.appRoot,config.dataRoot);
-  const external=(await externalRuntimeStatuses(config.appRoot,config.dataRoot,local).catch(()=>[])).map(item=>item.provider==="grok"?withLatestCheck(item):item);
+  const external=[...(await externalRuntimeStatuses(config.appRoot,config.dataRoot,local).catch(()=>[])),geminiCliRuntimeStatus(config.dataRoot)].map(item=>item.provider==="grok"||item.provider===GEMINI_CLI_RUNTIME_ID||(item.provider==="antigravity"&&item.managed)?withLatestCheck(item):item);
   if(!managedLocalWorkerRequired)return[...local.map(item=>({...item,...lastRuntimeCheck?.find(cached=>cached.provider===item.provider)})),...external];
   const status=await workerProviderStatus().catch(()=>null) as any;
   // The Worker enforces one capability table at launch. Attaching the matching
@@ -1901,9 +1930,9 @@ async function displayedRuntimeStatuses(){
 app.get("/api/runtime-updates",async()=>({runtimes:await displayedRuntimeStatuses(),autoUpdate:runtimeUpdates.settings()}));
 app.post("/api/runtime-updates/check",{config:{rateLimit:{max:10,timeWindow:"10 minutes"}}},async()=>{lastRuntimeCheck=await runtimeUpdates.checkNow();return{runtimes:await displayedRuntimeStatuses(),autoUpdate:runtimeUpdates.settings()};});
 app.put("/api/runtime-updates/settings",async(request)=>{
-  const body=z.object({version:z.literal(1).default(1),providers:z.object({codex:z.boolean(),claude:z.boolean(),grok:z.boolean().optional()})}).parse(request.body);
+  const body=z.object({version:z.literal(1).default(1),providers:z.object({codex:z.boolean(),claude:z.boolean(),grok:z.boolean().optional(),"gemini-cli":z.boolean().optional(),antigravity:z.boolean().optional()})}).parse(request.body);
   const autoUpdate=await runtimeUpdates.setSettings(normalizeRuntimeAutoUpdate(body));
-  await audit(request,"runtime-auto-update-settings","success",undefined,`codex=${autoUpdate.providers.codex};claude=${autoUpdate.providers.claude};grok=${autoUpdate.providers.grok}`);
+  await audit(request,"runtime-auto-update-settings","success",undefined,`codex=${autoUpdate.providers.codex};claude=${autoUpdate.providers.claude};grok=${autoUpdate.providers.grok};gemini-cli=${autoUpdate.providers["gemini-cli"]};antigravity=${autoUpdate.providers.antigravity}`);
   return{autoUpdate};
 });
 let runtimeUpdateStreams=0;
@@ -1960,7 +1989,7 @@ try { for (const name of fs.readdirSync(uploadsDir)) { const file = path.join(up
 async function saveUploadPart(part:any){
   const safe=(path.basename(part.filename??"file").replace(/[^\w.\- ()가-힣]/g,"_").slice(0,80))||"file",dest=path.join(uploadsDir,`${crypto.randomUUID().slice(0,8)}-${safe}`);
   await pipeline(part.file,fs.createWriteStream(dest,{mode:0o600}));
-  if(part.file.truncated){fs.rmSync(dest,{force:true});throw Object.assign(new Error("File exceeds the 90 MiB browser upload limit."),{statusCode:413,code:"UPLOAD_TOO_LARGE"});}
+  if(part.file.truncated){fs.rmSync(dest,{force:true});throw Object.assign(new Error("Upload was truncated."),{statusCode:413,code:"UPLOAD_TOO_LARGE"});}
   return{path:dest,name:safe,size:fs.statSync(dest).size};
 }
 // The conversation timeline shows what the user attached, and an attachment is
@@ -2029,31 +2058,58 @@ let quotaPending: Promise<QuotaData> | null = null;
 const QUOTA_WAIT_MS=8000;
 const UNVERIFIED_QUOTA:QuotaResult={fiveHour:null,sevenDay:null,status:"partial",error:"unavailable",retryAt:null};
 const NO_ACCOUNT_LIMITS:QuotaResult={fiveHour:null,sevenDay:null,status:"partial",error:null,retryAt:null,limitsAvailable:false,usage:null};
-async function observedProviderUsage(providerId:Extract<ProviderId,"antigravity"|"deepseek"|"ollama">,modelBackend?:string):Promise<QuotaResult>{
-  const cutoff=Date.now()-7*24*60*60_000,rows=(await db.listProviderTasks(providerId)).filter(task=>Date.parse(task.updatedAt)>=cutoff&&(!modelBackend||task.metadata?.modelBackend===modelBackend)),number=(...values:unknown[])=>{for(const value of values){const parsed=Number(value);if(Number.isFinite(parsed)&&parsed>=0)return parsed;}return 0;};let inputTokens=0,outputTokens=0,taskCount=0,updatedAt:string|null=null;
-  // Gemini reports conversation-cumulative totals rather than per-turn ones, and
-  // one conversation spans many tasks here. Summing those would count every
-  // earlier turn again on each follow-up, so cumulative readings collapse to the
-  // largest snapshot per thread while per-turn readings still add up.
-  const cumulativeByThread=new Map<string,{input:number;output:number;tasks:number}>();
-  for(const task of rows){
-    const usage=task.metadata?.outputUsage as Record<string,unknown>|undefined,cumulativeOnly=!usage||usage.outputTokens===undefined;
-    const source=(cumulativeOnly?(task.metadata?.conversationUsage as Record<string,unknown>|undefined)??usage:usage) as Record<string,unknown>|undefined;
-    if(!source)continue;
-    const input=number(source.inputTokens,source.input_tokens,source.promptEvalCount,source.prompt_eval_count),output=number(source.outputTokens,source.output_tokens,source.evalCount,source.eval_count);
-    if(!input&&!output)continue;
-    if(!updatedAt||task.updatedAt>updatedAt)updatedAt=task.updatedAt;
-    if(!cumulativeOnly){inputTokens+=input;outputTokens+=output;taskCount++;continue;}
-    const key=task.threadId??task.id,previous=cumulativeByThread.get(key),tasks=(previous?.tasks??0)+1;
-    cumulativeByThread.set(key,previous&&previous.input+previous.output>=input+output?{...previous,tasks}:{input,output,tasks});
+// Only the last seven days count, so read just that window instead of the
+// provider's whole history (every prompt, result, log and metadata blob).
+const observedUsageRows=(providerId:ProviderId,includeSignals=false)=>db.listProviderQuotaRows(providerId,new Date(Date.now()-7*24*60*60_000).toISOString(),includeSignals);
+async function observedProviderUsage(providerId:Extract<ProviderId,"antigravity"|"deepseek"|"ollama">,modelBackend?:string,recentRows?:Awaited<ReturnType<typeof observedUsageRows>>):Promise<QuotaResult>{
+  return {...NO_ACCOUNT_LIMITS,usage:observedTokenUsage(recentRows??await observedUsageRows(providerId),modelBackend)};
+}
+// The CLI refreshes its own hourly OAuth token whenever it runs; when the stored
+// one is stale, a cheap `agy models` call renews it before the quota probe.
+let lastAntigravityAccountQuota:{quota:ProviderQuota;at:number}|null=null;
+let cachedAntigravityCliVersion:{binary:string;signature:string;version:string|null}|null=null;
+async function currentAntigravityCliVersion(){
+  const binary=antigravityBinary(config);
+  let signature="";
+  try{const stat=fs.statSync(binary);signature=`${stat.size}:${stat.mtimeMs}`;}catch{return null;}
+  if(cachedAntigravityCliVersion&&cachedAntigravityCliVersion.binary===binary&&cachedAntigravityCliVersion.signature===signature)return cachedAntigravityCliVersion.version;
+  const version=await antigravityInstalledVersion(binary).catch(()=>null);
+  cachedAntigravityCliVersion={binary,signature,version};
+  return version;
+}
+async function antigravityAccountQuota(execution:ReturnType<typeof normalizeAntigravityExecutionSettings>):Promise<ProviderQuota|null>{
+  const home=antigravityHome(config,execution.backend),cliVersion=await currentAntigravityCliVersion();
+  let credentials=readAntigravityCredentials(home),refreshed=false;
+  const refreshCredentials=async()=>{
+    await runAntigravityCommand(antigravityBinary(config),["models"],{cwd:config.root,timeoutMs:30_000,outputLimit:131072,env:antigravityEnvironment(config,execution)}).catch(()=>null);
+    refreshed=true;
+    return readAntigravityCredentials(home);
+  };
+  if(!antigravityCredentialsFresh(credentials))credentials=await refreshCredentials();
+  if(credentials&&antigravityCredentialsFresh(credentials))try{
+    const quota=await fetchAntigravityAccountQuota(credentials,fetch,{cliVersion});
+    lastAntigravityAccountQuota={quota,at:Date.now()};
+    return quota;
+  }catch(error){
+    if(!refreshed&&(error as {statusCode?:number})?.statusCode===401){
+      credentials=await refreshCredentials();
+      if(credentials&&antigravityCredentialsFresh(credentials))try{
+        const quota=await fetchAntigravityAccountQuota(credentials,fetch,{cliVersion});
+        lastAntigravityAccountQuota={quota,at:Date.now()};
+        return quota;
+      }catch{/* fall back to the last reading or the exhausted-bucket signal below */}
+    }
   }
-  for(const value of cumulativeByThread.values()){inputTokens+=value.input;outputTokens+=value.output;taskCount+=value.tasks;}
-  return{...NO_ACCOUNT_LIMITS,usage:{inputTokens,outputTokens,totalTokens:inputTokens+outputTokens,taskCount,periodDays:7,updatedAt}};
+  return lastAntigravityAccountQuota&&Date.now()-lastAntigravityAccountQuota.at<15*60_000?lastAntigravityAccountQuota.quota:null;
 }
 async function antigravityQuota():Promise<QuotaResult>{
   const execution=normalizeAntigravityExecutionSettings((await db.getSystemSetting("antigravity.execution"))?.value);
   if(usesVertexCredentials(execution.backend)){const observed=await observedProviderUsage("antigravity",execution.backend==="vertex-agent"?"gemini-cli-vertex":"vertex-api");return{...observed,plan:"Google Cloud",limitsAvailable:true,quotaMode:"vertex-credit",projectId:execution.vertex.projectId,location:execution.vertex.location,creditsUrl:execution.vertex.creditsUrl};}
-  const observed=await observedProviderUsage("antigravity"),tasks=(await db.listProviderTasks("antigravity")).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
+  // An exhausted-bucket signal older than the seven-day window cannot carry a
+  // reset that is still in the future, so the same recent rows serve both.
+  const recent=await observedUsageRows("antigravity",true),observed=await observedProviderUsage("antigravity",undefined,recent),tasks=[...recent].sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
+  const account=await antigravityAccountQuota(execution);
+  if(account)return{...account,error:null,retryAt:null,limitsAvailable:true,usage:observed.usage};
   for(const task of tasks){
     const observedAt=Date.parse(task.updatedAt),signal=`${task.error??""}\n${String(task.log??"").slice(-16_384)}`,mapped=mapAntigravityQuotaError(signal,Number.isFinite(observedAt)?observedAt:Date.now());
     if(mapped){
@@ -2129,15 +2185,20 @@ async function restoreClaudeQuota(){
   try{
     const stored=await db.getSystemSetting(CLAUDE_QUOTA_STORE_KEY);
     const restored=restorableClaudeQuota(stored?.value);
-    if(restored&&!lastClaudeQuota)lastClaudeQuota=restored;
+    if(restored&&!lastClaudeQuota){lastClaudeQuota=restored;if(restored.modelPools)lastClaudeModelPoolsAt=Date.parse(String((stored?.value as {at?:unknown})?.at));}
   }catch{/* a missing or unreadable reading is not an error */}
 }
 function claudeQuotaRateLimited(retryAt:number):QuotaResult{
   return { ...(lastClaudeQuota ?? { fiveHour:null, sevenDay:null, status:"partial" as const }), error:"rate_limited", retryAt:new Date(retryAt).toISOString() };
 }
+// Another provider failing drops the shared quota cache to 10s; without its own
+// floor every popover refresh relaunched the CLI and throttled the per-model
+// breakdown that the Fable gauge comes from.
+let lastClaudeQuotaAt=0,lastClaudeModelPoolsAt=0;
 async function claudeQuota(): Promise<QuotaResult> {
   await restoreClaudeQuota();
   if(claudeQuotaCooldownUntil>Date.now())return claudeQuotaRateLimited(claudeQuotaCooldownUntil);
+  if(lastClaudeQuota&&Date.now()-lastClaudeQuotaAt<QUOTA_CACHE_OK_MS)return { ...lastClaudeQuota, error:null, retryAt:null };
   try {
     const result = await new Promise<string>((resolve,reject)=>{
       const probeDir=path.join(config.dataDir,"claude-usage-probe");
@@ -2162,7 +2223,13 @@ async function claudeQuota(): Promise<QuotaResult> {
     }
     if(!body?.ok)throw new Error("Claude CLI did not return usage data.");
     claudeQuotaCooldownUntil=0;
-    lastClaudeQuota = mapClaudeQuota(body);
+    const mapped=mapClaudeQuota(body),previousPools=lastClaudeQuota?.modelPools;
+    // Newer CLIs fetch the per-model breakdown separately and drop it while
+    // that call is throttled (it trips after a couple of reads); keep the last
+    // reading for up to an hour instead of hiding the gauge.
+    if(mapped.modelPools)lastClaudeModelPoolsAt=Date.now();
+    lastClaudeQuota = !mapped.modelPools&&previousPools&&Date.now()-lastClaudeModelPoolsAt<CLAUDE_QUOTA_RESTORE_MAX_AGE_MS?{...mapped,modelPools:previousPools}:mapped;
+    lastClaudeQuotaAt=Date.now();
     const at=new Date().toISOString();
     await db.putSystemSetting(CLAUDE_QUOTA_STORE_KEY,{quota:lastClaudeQuota,at},at).catch(()=>{});
     return { ...lastClaudeQuota, error:null, retryAt:null };
@@ -2233,7 +2300,7 @@ async function requirePaidCreditConsent(request:FastifyRequest,providersToCheck:
   return assertPaidCreditConsent(providersToCheck,confirmedPaidCreditProviders(request));
 }
 async function assertPaidCreditConsent(providersToCheck:ProviderId[],confirmed=new Set<ProviderId>()){
-  const claudeOnApi=claudeUsesApiCredits(config.dataRoot),unique=[...new Set(providersToCheck)].filter(providerId=>!(providerId==="claude"&&claudeOnApi)),remaining=unique.filter((providerId):providerId is "codex"|"claude"|"grok"=>(providerId==="codex"||providerId==="claude"||providerId==="grok")&&!confirmed.has(providerId));
+  const claudeOnApi=claudeUsesApiCredits(config.dataRoot),codexOnApi=codexUsesApiCredits(config.dataRoot),unique=[...new Set(providersToCheck)].filter(providerId=>!(providerId==="claude"&&claudeOnApi)&&!(providerId==="codex"&&codexOnApi)),remaining=unique.filter((providerId):providerId is "codex"|"claude"|"grok"=>(providerId==="codex"||providerId==="claude"||providerId==="grok")&&!confirmed.has(providerId));
   if(!remaining.length)return;
   const stored=await db.getSystemSetting("billing.credit-usage"),settings=stored?normalizeCreditUsageSettings(stored.value):DEFAULT_CREDIT_USAGE_SETTINGS;
   if(settings.allowPaidCredits)return;
@@ -2301,7 +2368,7 @@ async function pumpCreditConsentWaits(){
   if(creditResumePumpBusy)return;creditResumePumpBusy=true;
   try{
     const stored=await db.getSystemSetting("billing.credit-usage"),settings=stored?normalizeCreditUsageSettings(stored.value):DEFAULT_CREDIT_USAGE_SETTINGS,quota=settings.allowPaidCredits?null:await currentQuotaData();
-    const canRun=async(providerId:ProviderId)=>providerId!=="codex"&&providerId!=="claude"&&providerId!=="grok"||(providerId==="claude"&&claudeUsesApiCredits(config.dataRoot))?true:settings.allowPaidCredits||!quotaStateBlocksPaidCredits(providerQuotaState(quota?.[providerId]));
+    const canRun=async(providerId:ProviderId)=>providerId!=="codex"&&providerId!=="claude"&&providerId!=="grok"||(providerId==="claude"&&claudeUsesApiCredits(config.dataRoot))||(providerId==="codex"&&codexUsesApiCredits(config.dataRoot))?true:settings.allowPaidCredits||!quotaStateBlocksPaidCredits(providerQuotaState(quota?.[providerId]));
     for(const item of await db.listCreditWaitingSessionMessages(100))if(await canRun(item.provider))await db.clearSessionMessageCreditWait(item.id,new Date().toISOString());
     await collaboration.resumeCreditWaiting(canRun);
     void pumpSessionMessageQueue();
@@ -2313,9 +2380,12 @@ async function pumpCreditConsentWaits(){
 // In API-credit mode the subscription windows no longer limit Claude tasks,
 // so the usage panel shows the Console credit for Claude instead.
 async function withClaudeCreditQuota(data:QuotaData):Promise<QuotaData>{
-  if(!claudeUsesApiCredits(config.dataRoot))return data;
-  const credit=await claudeCreditStatus(config.dataRoot);
-  return{...data,claude:{fiveHour:null,sevenDay:null,status:"ok",plan:"API",error:null,retryAt:null,limitsAvailable:true,quotaMode:"api-credit",apiCredit:credit,exhausted:false}};
+  const[claudeCredit,codexCredit]=await Promise.all([
+    claudeUsesApiCredits(config.dataRoot)?claudeCreditStatus(config.dataRoot):null,
+    codexUsesApiCredits(config.dataRoot)?codexCreditStatus(config.dataRoot):null
+  ]);
+  const apiQuota=(credit:ClaudeCreditStatus)=>({fiveHour:null,sevenDay:null,status:"ok" as const,plan:"API",error:null,retryAt:null,limitsAvailable:true,quotaMode:"api-credit" as const,apiCredit:credit,exhausted:false});
+  return{...data,...(claudeCredit?{claude:apiQuota(claudeCredit)}:{}),...(codexCredit?{codex:apiQuota(codexCredit)}:{})};
 }
 app.get("/api/quota", async () => withClaudeCreditQuota(await currentQuotaData()));
 app.get("/api/quota-reservations",async()=>({reservations:(await db.listQuotaTaskReservations({includeTerminal:false,includeFailed:true,limit:200})).map(publicQuotaReservation)}));
@@ -2524,7 +2594,7 @@ app.get("/api/workspaces/:workspaceId/files/download",{config:{rateLimit:{max:30
     await db.appendAudit({createdAt:new Date().toISOString(),actor,action:"workspace-file-download",provider:null,taskId:null,projectId:file.workspace.projectId,hostId:file.workspace.hostId,workspaceId:file.workspace.id,outcome:"success",detail:`path=${file.relative};size=${file.size}`}).catch(()=>{});
     reply.header("Cache-Control","no-store");reply.header("Content-Type","application/octet-stream");reply.header("Content-Length",String(file.size));reply.header("Content-Disposition",attachmentDisposition(file.name));return reply.send(fs.createReadStream(file.real));
   }
-  const prepared=z.object({transferId:z.string().uuid(),name:z.string().min(1).max(512),relativePath:z.string().min(1).max(4096),size:z.number().int().min(0).max(MAX_WORKSPACE_DOWNLOAD_BYTES),modifiedAt:z.string().datetime()}).parse(await workerHub.request(workspace.hostId,"workspace.files.download.prepare",{workspaceId,path:query.path}));
+  const prepared=z.object({transferId:z.string().uuid(),name:z.string().min(1).max(512),relativePath:z.string().min(1).max(4096),size:z.number().int().min(0),modifiedAt:z.string().datetime()}).parse(await workerHub.request(workspace.hostId,"workspace.files.download.prepare",{workspaceId,path:query.path}));
   const chunks=async function*(){
     let offset=0,completed=false;
     try{
@@ -2562,7 +2632,7 @@ app.get("/api/workspaces/:workspaceId/files/preview",{config:{rateLimit:{max:60,
     await db.appendAudit({createdAt:new Date().toISOString(),actor,action:"workspace-file-preview",provider:null,taskId:query.sourceTaskId??null,projectId:file.workspace.projectId,hostId:file.workspace.hostId,workspaceId:file.workspace.id,outcome:"success",detail:`path=${file.relative};size=${file.size};type=${mime}`}).catch(()=>{});
     reply.header("Cache-Control","private, max-age=60");reply.header("Content-Type",mime);reply.header("Content-Length",String(file.size));reply.header("Content-Disposition",inlineDisposition(file.name));return reply.send(fs.createReadStream(file.real));
   }
-  const prepared=z.object({transferId:z.string().uuid(),name:z.string().min(1).max(512),relativePath:z.string().min(1).max(4096),size:z.number().int().min(0).max(MAX_WORKSPACE_DOWNLOAD_BYTES),modifiedAt:z.string().datetime()}).parse(await workerHub.request(workspace.hostId,"workspace.files.download.prepare",{workspaceId,path:relativePath}));
+  const prepared=z.object({transferId:z.string().uuid(),name:z.string().min(1).max(512),relativePath:z.string().min(1).max(4096),size:z.number().int().min(0),modifiedAt:z.string().datetime()}).parse(await workerHub.request(workspace.hostId,"workspace.files.download.prepare",{workspaceId,path:relativePath}));
   if(!prepared.size||prepared.size>MAX_WORKSPACE_IMAGE_PREVIEW_BYTES){await workerHub.request(workspace.hostId,"workspace.files.download.cancel",{transferId:prepared.transferId}).catch(()=>{});throw Object.assign(new Error("Image preview must be between 1 byte and 20 MiB."),{statusCode:413,code:"WORKSPACE_IMAGE_PREVIEW_TOO_LARGE"});}
   const readChunk=async(offset:number)=>{const result=z.object({offset:z.number().int().min(0),dataBase64:z.string().max(400000),done:z.boolean()}).parse(await workerHub.request(workspace.hostId,"workspace.files.download.chunk",{transferId:prepared.transferId,offset}));if(result.offset!==offset||!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(result.dataBase64))throw new Error("Worker preview returned an invalid chunk.");const chunk=Buffer.from(result.dataBase64,"base64");if(!chunk.length||chunk.length>256*1024||offset+chunk.length>prepared.size)throw new Error("Worker preview returned an invalid chunk size.");if(result.done!==(offset+chunk.length===prepared.size))throw new Error("Worker preview completion did not match the declared size.");return{chunk,done:result.done};};
   let first:{chunk:Buffer;done:boolean};try{first=await readChunk(0);}catch(error){await workerHub.request(workspace.hostId,"workspace.files.download.cancel",{transferId:prepared.transferId}).catch(()=>{});throw error;}const mime=workspaceImageMime(first.chunk.subarray(0,32));
@@ -2655,8 +2725,13 @@ function collaborationRunEventSlices(events:any[],runCount:number){
   if(current.some(item=>item.type!=="task_started"))turns.push(current);
   return turns.length>=runCount?turns.slice(-runCount):[];
 }
-app.get("/api/collaborations",async(request)=>{const query=z.object({archived:z.enum(["true","false"]).transform(value=>value==="true").optional()}).parse(request.query);return{collaborations:await collaboration.list(query.archived??false)};});
-app.get("/api/conversation-documents",async()=>({documents:managedConversationDocuments(await collaboration.list(true))}));
+app.get("/api/collaborations",async(request,reply)=>{
+  const query=z.object({archived:z.enum(["true","false"]).optional(),version:z.string().optional()}).parse(request.query);
+  const archived=query.archived==="true";
+  reply.header("Cache-Control","private, no-store");
+  return db.pollCollaborationList(archived,query.version);
+});
+app.get("/api/conversation-documents",async()=>({documents:managedConversationDocuments(await db.listConversationDocumentSessions())}));
 app.post("/api/collaborations",{config:{rateLimit:{max:6,timeWindow:"1 minute"}}},async(request)=>{
   const body=z.object({projectId:z.string().regex(/^[a-z0-9-]+$/),title:z.string().trim().min(1).max(100),mode:z.enum(["parallel","review","debate","conversation"]),prompt:z.string().trim().min(1).max(config.promptMaxLength),primaryProvider:providerParam,participants:z.array(collaborationParticipantInput).min(1).max(6),maxCalls:z.number().int().min(1).max(500).optional(),reviewDepth:z.enum(["basic","deep"]).optional(),reviewFinalization:z.enum(["primary","side-by-side","raw"]).optional(),applyReviewFixes:z.boolean().optional(),maxTurnsPerParticipant:z.number().int().min(1).max(100).nullable().optional(),maxRounds:z.number().int().min(1).max(100).nullable().optional(),unlimitedConfirmation:z.boolean().optional(),debateKind:z.enum(["discussion","artifact-review"]).optional(),conversationFlow:z.enum(["guided","automatic"]).optional(),conversationKind:z.enum(["casual","artifact-review"]).optional(),conversationTurnLength:z.enum(["compact","rich"]).optional(),participantOrder:z.array(providerParam).min(1).max(6).optional(),relationshipPreset:z.string().trim().min(1).max(80).optional(),userNickname:z.string().trim().min(1).max(40).optional(),allowModelUserCall:z.boolean().optional(),conclusionRequested:z.boolean().optional(),conclusionRelativePath:z.string().trim().min(3).max(1024).refine(value=>value.toLowerCase().endsWith(".md"),"Markdown filename required.").optional(),conversationTone:z.enum(["comfortable","warm","playful","serious","concise"]).optional(),timeoutMs:z.number().int().min(30_000).max(8*60*60_000).optional(),dangerConfirmation:z.boolean().optional(),fullAccessAcknowledged:z.boolean().optional(),acknowledgementVersion:z.number().int().optional()}).superRefine((value,context)=>{const conversation=value.mode==="debate"||value.mode==="conversation",primary=value.participants.find(item=>item.provider===value.primaryProvider),writes=value.participants.filter(item=>item.permissionMode==="write"),providers=value.participants.map(item=>item.provider);if(new Set(providers).size!==providers.length)context.addIssue({code:z.ZodIssueCode.custom,message:"Conversation providers must be unique."});if(!providers.includes(value.primaryProvider))context.addIssue({code:z.ZodIssueCode.custom,message:"Primary provider must be an enabled participant."});if(conversation&&value.participants.some(item=>item.permissionMode!=="read"||(item.automationLevel??"read")!=="read"))context.addIssue({code:z.ZodIssueCode.custom,message:"Conversation participants and execution must be read-only."});if(!conversation&&(value.conclusionRequested||value.conclusionRelativePath))context.addIssue({code:z.ZodIssueCode.custom,message:"Conclusion Markdown is available only for conversations."});if(value.mode==="parallel"&&value.participants.some(item=>item.permissionMode!=="read"))context.addIssue({code:z.ZodIssueCode.custom,message:"Independent review participants must retain a read-only collaboration role."});if(value.mode==="review"&&(writes.length>1||writes.some(item=>item!==primary)||value.participants.some(item=>item.permissionMode==="plan")))context.addIssue({code:z.ZodIssueCode.custom,message:"Only the primary cross-review participant may hold the write role."});if(writes.length&&value.dangerConfirmation!==true)context.addIssue({code:z.ZodIssueCode.custom,message:"Review changes require explicit risk confirmation."});if(value.applyReviewFixes===true&&(value.mode!=="review"||value.reviewFinalization!=="primary"||primary?.permissionMode!=="write"||(primary.automationLevel??"read")==="read"))context.addIssue({code:z.ZodIssueCode.custom,message:"Review fixes require a writable automated primary finalization."});if(!conversation&&value.participants.some(item=>item.automationLevel==="full")&&!fullAccessAcknowledgementValid(value))context.addIssue({code:z.ZodIssueCode.custom,message:"Full-auto review requires the current explicit risk acknowledgement."});if(conversation&&(value.maxRounds===null||value.maxTurnsPerParticipant===null)&&value.unlimitedConfirmation!==true)context.addIssue({code:z.ZodIssueCode.custom,message:"Unlimited conversation requires explicit confirmation."});if(!conversation&&value.participants.length<2)context.addIssue({code:z.ZodIssueCode.custom,message:"Independent and cross review require at least two participants."});for(const item of value.participants){if(item.provider==="claude"&&item.reasoningEffort&&item.reasoningEffort!=="default"&&!ClaudeProvider.validEfforts.has(item.reasoningEffort))context.addIssue({code:z.ZodIssueCode.custom,message:"Unknown Claude reasoning effort."});if(item.provider==="claude"&&item.automationLevel==="confirm")context.addIssue({code:z.ZodIssueCode.custom,message:"Claude confirmation automation is not supported."});if(item.provider==="claude"&&item.serviceTier)context.addIssue({code:z.ZodIssueCode.custom,message:"Claude review does not support a Codex service tier."});}}).parse(request.body);
   await requirePaidCreditConsent(request,body.participants.map(item=>item.provider));
@@ -2821,13 +2896,13 @@ async function createTaskFromBody(body:CreateTaskBody,requestedNativeId?:string,
       const stat=fs.statSync(selection.workspace.canonicalPath);if(!stat.isDirectory())throw Object.assign(new Error("Workspace is not a directory."),{code:"ENOTDIR"});fs.accessSync(selection.workspace.canonicalPath,fs.constants.R_OK|fs.constants.X_OK);
       const configured=config.projects.find(item=>item.id===targetProjectId),project={id:targetProjectId,name:configured?.name??selection.workspace.displayName,path:selection.workspace.canonicalPath,realPath:selection.workspace.canonicalPath,enabled:true,error:null};
       const created=await provider(body.provider).createTask({ project, prompt: providerPrompt, title:taskTitle,executionHostId:selection.hostId,workspaceId:selection.workspace.id,requestedNativeId,workMode:body.workMode,runtimeProfile:taskRuntimeProfile,automationLevel:level,googleSearchMode:body.provider==="antigravity"?body.googleSearchMode??"off":undefined,...boardContext, ...(body.provider === "codex" ? { model:body.model,reasoningEffort:body.reasoningEffort,serviceTier:body.serviceTier,permissionProfile } : { permissionProfile, model:body.model, reasoningEffort:body.reasoningEffort,...(body.provider==="claude"&&body.serviceTier==="priority"?{serviceTier:"priority"}:{}) }) });
-      item=await db.upsertTask({...created,prompt:body.prompt,executionHostId:LOCAL_HOST_ID,workspaceId:selection.workspace.id,providerSessionId:created.threadId,metadata:{...withoutLegacyWorkspaceApprovalMetadata(created.metadata),characterSnapshot,workspaceInstructionSnapshot,...taskMetadataExtension}});
+      item=await db.upsertTask({...created,prompt:body.prompt,executionHostId:LOCAL_HOST_ID,workspaceId:selection.workspace.id,providerSessionId:created.threadId,metadata:{...withoutLegacyWorkspaceApprovalMetadata(created.metadata),characterSnapshot:{...characterSnapshot,sourceTaskId:created.id},workspaceInstructionSnapshot,...taskMetadataExtension}});
     }else{
       const host=await db.getHost(selection.hostId);if(!host||host.disabledAt||host.revokedAt)throw Object.assign(new Error("Execution host is unavailable."),{statusCode:503});
       if(selection.hostId===LOCAL_HOST_ID)await refreshManagedLocalWorkerConfig();
       const id=requestedTaskId??`${body.provider}:${selection.hostId===LOCAL_HOST_ID?"worker":"remote"}:${crypto.randomUUID()}`,createdAt=new Date().toISOString();
       const remote=await workerHub.request(selection.hostId,"provider.task.start",{taskId:id,provider:body.provider,workspaceId:selection.workspace.id,prompt:providerPrompt,title:taskTitle,model:body.model,reasoningEffort:body.reasoningEffort,serviceTier:body.serviceTier,permissionProfile,workMode:body.workMode,runtimeProfile:taskRuntimeProfile,automationLevel:level,...boardContext,...await claudeRemoteExecutionSettings(body.provider)}) as any;
-      item=await db.upsertTask({id,provider:body.provider,nativeId:String(remote?.hostTaskId??id),threadId:remote?.threadId??null,projectId:targetProjectId,title:taskTitle,prompt:body.prompt,status:remote?.status??"running",createdAt,updatedAt:createdAt,result:null,error:null,log:"Remote worker task started.",owned:true,pid:null,pgid:null,processStart:null,commandMarker:null,parentThreadId:null,ownership:"claudex-workhouse",source:"claudex-workhouse",cwd:null,executionHostId:selection.hostId,workspaceId:selection.workspace.id,remoteWorkerId:selection.hostId,hostTaskId:String(remote?.hostTaskId??id),providerSessionId:remote?.threadId??null,requestedModel:body.model,requestedReasoningEffort:body.reasoningEffort,requestedServiceTier:body.serviceTier,permissionProfile,workChainId:boardContext?.workChainId??null,metadata:{...(boardContext?.boardRole?{boardRole:boardContext.boardRole}:{}),workMode:body.workMode??"default",automationLevel:level,characterSnapshot,workspaceInstructionSnapshot,...taskMetadataExtension,...(remote?.executionPolicy?{requestedAutomation:remote.executionPolicy.requestedAutomation,effectiveSandbox:remote.executionPolicy.effectiveSandbox,effectiveApprovalPolicy:remote.executionPolicy.effectiveApprovalPolicy,executionBackend:remote.executionPolicy.executionBackend,executionUiLabel:remote.executionPolicy.uiLabel}:{})}});await workerHub.taskRegistered(item.id);const confirmed=await workerHub.request(selection.hostId,"provider.task.status",{taskId:item.id}).catch(()=>null) as any;if(confirmed)item=await db.upsertTask({...item,status:confirmed.status??item.status,threadId:confirmed.threadId??item.threadId,providerSessionId:confirmed.threadId??item.providerSessionId,result:typeof confirmed.result==="string"?confirmed.result:item.result,error:typeof confirmed.error==="string"?confirmed.error:item.error,updatedAt:confirmed.updatedAt??item.updatedAt});
+      item=await db.upsertTask({id,provider:body.provider,nativeId:String(remote?.hostTaskId??id),threadId:remote?.threadId??null,projectId:targetProjectId,title:taskTitle,prompt:body.prompt,status:remote?.status??"running",createdAt,updatedAt:createdAt,result:null,error:null,log:"Remote worker task started.",owned:true,pid:null,pgid:null,processStart:null,commandMarker:null,parentThreadId:null,ownership:"claudex-workhouse",source:"claudex-workhouse",cwd:null,executionHostId:selection.hostId,workspaceId:selection.workspace.id,remoteWorkerId:selection.hostId,hostTaskId:String(remote?.hostTaskId??id),providerSessionId:remote?.threadId??null,requestedModel:body.model,requestedReasoningEffort:body.reasoningEffort,requestedServiceTier:body.serviceTier,permissionProfile,workChainId:boardContext?.workChainId??null,metadata:{...(boardContext?.boardRole?{boardRole:boardContext.boardRole}:{}),workMode:body.workMode??"default",automationLevel:level,characterSnapshot:{...characterSnapshot,sourceTaskId:id},workspaceInstructionSnapshot,...taskMetadataExtension,...(remote?.executionPolicy?{requestedAutomation:remote.executionPolicy.requestedAutomation,effectiveSandbox:remote.executionPolicy.effectiveSandbox,effectiveApprovalPolicy:remote.executionPolicy.effectiveApprovalPolicy,executionBackend:remote.executionPolicy.executionBackend,executionUiLabel:remote.executionPolicy.uiLabel}:{})}});await workerHub.taskRegistered(item.id);const confirmed=await workerHub.request(selection.hostId,"provider.task.status",{taskId:item.id}).catch(()=>null) as any;if(confirmed)item=await db.upsertTask({...item,status:confirmed.status??item.status,threadId:confirmed.threadId??item.threadId,providerSessionId:confirmed.threadId??item.providerSessionId,result:typeof confirmed.result==="string"?confirmed.result:item.result,error:typeof confirmed.error==="string"?confirmed.error:item.error,updatedAt:confirmed.updatedAt??item.updatedAt});
     }
     if(item.workspaceId)await db.upsertWorkspaceLease({id:crypto.randomUUID(),projectId:item.projectId,workspaceId:item.workspaceId,chainId:null,sessionId:item.threadId??item.id,hostId:item.executionHostId??LOCAL_HOST_ID,mode:item.permissionProfile===":read-only"?"read":"write",acquiredAt:item.createdAt,expiresAt:new Date(Date.now()+8*60*60_000).toISOString(),releasedAt:null});
     if((item.provider==="deepseek"||item.provider==="ollama")&&(item.providerSessionId??item.threadId))await claudeProvider.excludeExternalSession((item.providerSessionId??item.threadId)!);
@@ -3050,6 +3125,17 @@ app.post("/api/tasks/:provider/:taskId/user-input/:requestId",{config:{rateLimit
   });
 });
 app.post("/api/tasks/:provider/:taskId/resync",async(request)=>{const item=await taskFromParams(request.params);const body=z.object({confirm:z.literal(true)}).parse(request.body);return idempotent(request,`task-resync:${item.task.id}`,body,async()=>{const task=item.task.executionHostId&&executionHostUsesWorker(item.task.executionHostId)?await remoteTaskCommand(item.task,"provider.task.status"):await item.provider.getTask(item.task);await settleTaskLeases(task);await audit(request,"resync","success",task);return{task};});});
+app.get("/api/tasks/:provider/:taskId/events/output", async (request) => {
+  const query=z.object({outputRef:z.string().min(1).max(200),transcriptTurns:z.coerce.number().int().min(12).max(24).optional()}).parse(request.query);
+  const item=await taskFromParams(request.params);
+  const task=item.task;
+  const base=config.projects.find((project)=>project.id===task.projectId)?.realPath??task.cwd??null;
+  if(task.provider!=="claude"||!task.threadId||!base)throw Object.assign(new Error("Output is not available for this task."),{statusCode:404});
+  const event=claudeTranscriptOutput(resolveTranscriptFile(base,task.threadId),base,query.outputRef,query.transcriptTurns);
+  if(!event)throw Object.assign(new Error("Output is not available for this task."),{statusCode:404});
+  const normalized=normalizeAgentEvent(event,"claude");
+  return{outputRef:query.outputRef,content:normalized.content,truncatedBytes:typeof normalized.metadata?.truncatedBytes==="number"?normalized.metadata.truncatedBytes:0};
+});
 app.get("/api/tasks/:provider/:taskId/events", async (request) => {
   const eventQuery=z.object({transcriptTurns:z.coerce.number().int().min(12).max(24).optional()}).parse(request.query);
   const item = await taskFromParams(request.params);
@@ -3058,9 +3144,11 @@ app.get("/api/tasks/:provider/:taskId/events", async (request) => {
   let durableImageOutputs=mergePersistedImageOutputs(task.metadata?.imageOutputs);
   let linkedCodexTasks:any[]=[];
   if(task.provider==="codex"&&task.threadId){
-    const[storedThread,linkedTasks]=await Promise.all([db.getCodexThread(task.threadId).catch(()=>null),db.listProviderTaskLinksByThreads("codex",[task.threadId]).catch(()=>[])]);
+    // Task rows hold only their own images, so the session's images are the
+    // union of every row in the thread plus the thread-level index.
+    const[storedThread,linkedTasks,threadImages]=await Promise.all([db.getCodexThread(task.threadId).catch(()=>null),db.listProviderTaskLinksByThreads("codex",[task.threadId]).catch(()=>[]),db.listThreadImageOutputs("codex",task.threadId).catch(()=>[] as unknown[][])]);
     linkedCodexTasks=linkedTasks;
-    durableImageOutputs=mergePersistedImageOutputs(durableImageOutputs,storedThread?.metadata?.imageOutputs,...linkedTasks.map((linked:any)=>linked.metadata?.imageOutputs));
+    durableImageOutputs=mergePersistedImageOutputs(...threadImages,durableImageOutputs,storedThread?.metadata?.imageOutputs,...linkedTasks.map((linked:any)=>linked.metadata?.imageOutputs));
   }
   const durableImageEvents=persistedImageOutputEvents(durableImageOutputs);
   const currentTaskImageEvents=persistedImageOutputEvents(durableImageOutputs,task.id);
@@ -3074,11 +3162,19 @@ app.get("/api/tasks/:provider/:taskId/events", async (request) => {
     // thread/turns/list keeps returning that stale native page. Prefer the
     // managed thread reconstruction whenever this thread has sibling tasks so
     // reopening or following up cannot jump back to an old interrupted turn.
-    const recentLinks=linkedCodexTasks.filter((link:any)=>link.owned)
-      .sort((left:any,right:any)=>String(left.createdAt??"").localeCompare(String(right.createdAt??""))||String(left.id).localeCompare(String(right.id)))
-      .slice(-12);
-    const managedMembers:DeckTask[]=(await Promise.all(recentLinks.map((link:any)=>db.getTask(link.id)))).filter((member:any):member is DeckTask=>Boolean(member&&member.provider==="codex"&&member.threadId===task.threadId&&member.owned));
-    if(managedMembers.length>1){
+    const orderedLinks=linkedCodexTasks.filter((link:any)=>link.owned)
+      .sort((left:any,right:any)=>String(left.createdAt??"").localeCompare(String(right.createdAt??""))||String(left.id).localeCompare(String(right.id)));
+    const loadMembers=async(count:number)=>(await Promise.all(orderedLinks.slice(-count).map((link:any)=>db.getTask(link.id)))).filter((member:any):member is DeckTask=>Boolean(member&&member.provider==="codex"&&member.threadId===task.threadId&&member.owned));
+    let loadedMembers=await loadMembers(12);
+    // An edited input hides the rows of the turns it replaced, so refill the
+    // window from older rows. Threads without edits keep the 12-row read.
+    const rewound=loadedMembers.some(rewoundThreadMember);
+    if(rewound&&orderedLinks.length>12)loadedMembers=await loadMembers(36);
+    const loadedById=new Map(loadedMembers.map(member=>[member.id,member]));
+    const managedMembers=loadedMembers.filter(member=>!supersededByRewind(member,loadedById)).slice(-12);
+    // After a rewind the native thread history moved under any app-server that
+    // cached it, so the managed rows are the reliable view even for one turn.
+    if(managedMembers.length>1||rewound&&managedMembers.length>0){
       const keepCurrentProcess=["pending","queued","running","waiting"].includes(task.status);
       const turns=managedMembers.map((member:DeckTask)=>{const streamReplay=readStreamEvents(config.dataRoot,member.id,0,STREAM_REPLAY_LIMIT).events,replay=mergeHistoricalFileChanges(mergeStreamAgentLifecycle(streamReplay,readStreamAgentLifecycle(config.dataRoot,member.id)),[...readStreamFileChanges(config.dataRoot,member.id),...persistedImageOutputEvents(mergePersistedImageOutputs(member.metadata?.imageOutputs),member.id)]);return{task:member,events:keepCurrentProcess&&member.id===task.id?replay:completedThreadTurnEvents(member,replay)};});
       const events=providerThreadEvents(turns);
@@ -3098,7 +3194,7 @@ app.get("/api/tasks/:provider/:taskId/events", async (request) => {
     const base=config.projects.find((item)=>item.id===task.projectId)?.realPath ?? task.cwd ?? null;
     if(task.threadId&&task.owned&&isActive){
       const transcriptResult=base?claudeTranscriptEvents(resolveTranscriptFile(base,task.threadId),base,{turns:eventQuery.transcriptTurns}):null;
-      const transcript=transcriptResult?.events.map((event)=>normalizeAgentEvent(event,"claude"))??[];
+      const transcript=previewTranscriptOutputs(transcriptResult?.events.map((event)=>normalizeAgentEvent(event,"claude"))??[]);
       const events=mergeActiveClaudeThreadEvents(transcript,stream?.events??[],task);
       return{taskId:task.id,status:task.status,events,source:transcript.length?"transcript+stream":"task+stream",latestSequence:stream?.latestSequence??0,...(transcriptResult?.truncated?{truncated:transcriptResult.truncated}:{})};
     }
@@ -3106,7 +3202,7 @@ app.get("/api/tasks/:provider/:taskId/events", async (request) => {
     // VSCode/CLI show) and need no per-turn fan-out from the browser.
     if(task.threadId&&base){
         const transcriptResult=claudeTranscriptEvents(resolveTranscriptFile(base,task.threadId),base,{turns:eventQuery.transcriptTurns});
-        const transcript=withTaskRequestIdentity(transcriptResult.events.map((event)=>normalizeAgentEvent(event,"claude")),stream?.events??[],task);
+        const transcript=withTaskRequestIdentity(previewTranscriptOutputs(transcriptResult.events.map((event)=>normalizeAgentEvent(event,"claude"))),stream?.events??[],task);
         if(transcript.length){const events=mergeHistoricalFileChanges(transcript,stream?.events??[]);return{taskId:task.id,status:task.status,events,source:events===transcript?"transcript":"transcript+stream",latestSequence:stream?.latestSequence??0,...(transcriptResult.truncated?{truncated:transcriptResult.truncated}:{})};}
     }
     // A Claude thread keeps one task row per user turn. Without a readable
@@ -3114,7 +3210,8 @@ app.get("/api/tasks/:provider/:taskId/events", async (request) => {
     // hide the rest of the conversation, so stitch the sibling turns together.
     if(task.threadId&&!Boolean(task.executionHostId&&executionHostUsesWorker(task.executionHostId))){
       const links=await db.listThreadTasks("claude",task.threadId).catch(()=>[]);
-      const members=links.filter((member:any)=>member.owned);
+      const linkedById=new Map(links.map((member:DeckTask)=>[member.id,member]));
+      const members=links.filter((member:any)=>member.owned&&!supersededByRewind(member,linkedById));
       if(members.length>1){
         const turns=members.map((member:any)=>({task:member,events:mergeHistoricalFileChanges(readStreamEvents(config.dataRoot,member.id,0,STREAM_REPLAY_LIMIT).events,[...readStreamFileChanges(config.dataRoot,member.id),...persistedImageOutputEvents(mergePersistedImageOutputs(member.metadata?.imageOutputs),member.id)])}));
         const events=providerThreadEvents(turns);
@@ -3158,6 +3255,10 @@ app.get("/api/tasks/:provider/:taskId/events/stream", { config:{ rateLimit:{ max
   response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});
   response.write("retry: 3000\n\n");
   let closed=false;
+  const ending=createStreamEndCheck(item.task.status,async()=>(await db.getTask(item.task.id))?.status,()=>{
+    if(closed||readStreamEvents(config.dataRoot,item.task.id,sequence,1).latestSequence>sequence)return;
+    send("stream-end",{});response.end();
+  });
   const send=(event:string,data:unknown,id?:string)=>{if(closed||response.destroyed||response.writableLength>1024*1024)return false;if(id)response.write(`id: ${id}\n`);response.write(`event: ${event}\n`);response.write(`data: ${JSON.stringify(sanitizeSensitiveValue(data,{preserveSourceIdentifiers:true}))}\n\n`);return true;};
   const pump=()=>{
     const replay=readStreamEvents(config.dataRoot,item.task.id,sequence,STREAM_REPLAY_LIMIT);
@@ -3166,7 +3267,9 @@ app.get("/api/tasks/:provider/:taskId/events/stream", { config:{ rateLimit:{ max
       if(item.task.provider==="claude"&&staleClaudeTerminals.has(event.sequence)){sequence=event.sequence;continue;}
       if(!send("agent-event",applyPathDisplayPolicy(event,hideLocalPaths),event.eventId)){response.end();return;}
       sequence=event.sequence;
+      if(event.terminal)ending.terminal();
     }
+    if(sequence>=replay.latestSequence)ending.poll();
   };
   pump();
   const poll=setInterval(pump,250);poll.unref?.();
@@ -3278,7 +3381,7 @@ async function queueItemFromRequest(raw:unknown){
 }
 app.get("/api/tasks/:provider/:taskId/message-queue",async(request)=>{
   const item=await taskFromParams(request.params);if(!item.task.threadId)return{items:[],activeTask:null};
-  const [items,activeTask]=await Promise.all([db.listSessionMessages(item.task.provider,item.task.threadId),latestQueuedThreadTask(item.task.provider,item.task.threadId)]);return{items,activeTask};
+  const [items,activeTask]=await Promise.all([db.listSessionMessages(item.task.provider,item.task.threadId),db.latestThreadTask(item.task.provider,item.task.threadId)]);return{items,activeTask};
 });
 app.post("/api/tasks/:provider/:taskId/message-queue",async(request)=>{
   const body=promptBody.parse(request.body),item=await taskFromParams(request.params);if(!item.task.owned||item.task.ownership==="external"||!item.task.threadId)throw Object.assign(new Error("Only a confirmed session owned by Claudex Workhouse can queue messages."),{statusCode:409,code:"QUEUE_REQUIRES_OWNED_SESSION"});
@@ -3306,7 +3409,10 @@ app.post("/api/tasks/:provider/:taskId/message-queue/:queueId/resolve-sent",asyn
   return idempotent(request,`message-queue-resolve:${item.id}`,body,async()=>{const resolved=await db.resolveSessionMessageSent(item.id,new Date().toISOString());if(resolved?.status!=="sent")throw Object.assign(new Error("The queued message state has already changed."),{statusCode:409,code:"QUEUED_MESSAGE_STATE_CHANGED"});await audit(request,"queued-message-manual-resolve","success",task,`queue=${item.id};marked-delivered=true`);return{item:resolved};});
 });
 app.post("/api/tasks/:provider/:taskId/follow",async(request)=>{const item=await taskFromParams(request.params);const body=z.object({enabled:z.boolean()}).parse(request.body);return idempotent(request,`external-follow:${item.task.id}`,body,async()=>{if(item.task.owned)throw Object.assign(new Error("Claudex Workhouse already controls this task."),{statusCode:409});const task=await db.upsertTask({...item.task,metadata:{...item.task.metadata,controlState:body.enabled?"follow":"history",followEnabledAt:body.enabled?new Date().toISOString():null}});await audit(request,body.enabled?"external-follow":"external-unfollow","success",task);return{task,controlState:body.enabled?"follow":"history"};});});
-app.post("/api/tasks/:provider/:taskId/take-control",{config:{rateLimit:{max:6,timeWindow:"10 minutes"}}},async(request)=>{const item=await taskFromParams(request.params);const body=z.object({confirm:z.literal(true),prompt:z.string().trim().min(1).max(config.promptMaxLength).default("Continue this session under explicit Claudex Workhouse control.")}).parse(request.body);return idempotent(request,`external-control:${item.task.id}`,body,async()=>{
+app.post("/api/tasks/:provider/:taskId/take-control",{config:{rateLimit:{max:6,timeWindow:"10 minutes"}}},async(request)=>{const item=await taskFromParams(request.params);const body=z.object({confirm:z.literal(true),prompt:z.string().trim().min(1).max(config.promptMaxLength).default("Continue this session under explicit Claudex Workhouse control.")}).parse(request.body);// A stale external mirror resolves to the owned task that already controls
+  // its session; hand that task back so the client opens it instead of failing.
+  if(item.task.owned&&item.task.id!==taskParams.parse(request.params).taskId)return{task:item.task,sourceTaskId:taskParams.parse(request.params).taskId,alreadyControlled:true};
+  return idempotent(request,`external-control:${item.task.id}`,body,async()=>{
   await requirePaidCreditConsent(request,[item.task.provider]);
   if(item.task.owned)throw Object.assign(new Error("Claudex Workhouse already controls this task."),{statusCode:409});if(!item.task.threadId)throw Object.assign(new Error("Provider session ID is unavailable."),{statusCode:409});if(!["completed","failed","stopped"].includes(item.task.status))throw Object.assign(new Error("The external process may still be active. End it before transferring control."),{statusCode:409});
   const hostId=item.task.executionHostId??LOCAL_HOST_ID,workerBacked=executionHostUsesWorker(hostId),workspace=workerBacked&&item.task.workspaceId?await hostWorkspaces.requireWorkspace(item.task.workspaceId,hostId):null;if(workerBacked&&!workspace)throw Object.assign(new Error("The Worker-backed session has no workspace value."),{statusCode:409});const controlPermission=item.task.permissionProfile===":danger-full-access"?":read-only":item.task.permissionProfile??":read-only";let next:DeckTask;
@@ -3322,6 +3428,68 @@ app.post("/api/tasks/:provider/:taskId/fork", async (request) => {
     const next=publishTaskSnapshot(await db.upsertTask({...forked,metadata:{...withoutLegacyWorkspaceApprovalMetadata(item.task.metadata),...withoutLegacyWorkspaceApprovalMetadata(forked.metadata)}}));
     await audit(request, "fork", "success", next);
     return { task: next };
+  });
+});
+// Editing an earlier input. "replace" rewinds the same session to just before
+// that input and runs the edited text there; "branch" leaves the session as it
+// is and runs the edited text in a new session forked at the same point. Only
+// conversation history moves: files the agent already changed stay changed.
+const rewindBody=z.object({
+  prompt:z.string().trim().min(1).max(config.promptMaxLength),
+  mode:z.enum(["replace","branch"]),
+  anchor:z.object({turnId:z.string().min(1).max(200).optional(),taskId:z.string().min(1).max(300).optional(),transcriptUuid:z.string().uuid().optional()}).refine(value=>Boolean(value.turnId||value.taskId||value.transcriptUuid),{message:"An input anchor is required."})
+});
+function rewindError(message:string,code:string,statusCode=409){return Object.assign(new Error(message),{statusCode,code});}
+// Turn-scoped metadata is tagged with the task it describes, because follow-up
+// routes copy the previous task's metadata into the next task.
+function codexMemberTurnId(member:DeckTask){
+  const nativeTurn=member.metadata?.nativeTurn as {taskId?:unknown;turnId?:unknown}|undefined;
+  if(nativeTurn?.taskId===member.id&&typeof nativeTurn.turnId==="string"&&nativeTurn.turnId)return nativeTurn.turnId;
+  for(const event of readStreamEvents(config.dataRoot,member.id,0,STREAM_REPLAY_LIMIT).events as any[]){
+    const turnId=event?.turnId??event?.metadata?.turnId;
+    if(event?.type==="turn_started"&&typeof turnId==="string"&&turnId&&(!event.threadId||event.threadId===member.threadId))return turnId;
+  }
+  return null;
+}
+app.post("/api/tasks/:provider/:taskId/rewind", async (request) => {
+  const body=rewindBody.parse(request.body);
+  const item=await taskFromParams(request.params);
+  if(item.task.provider!=="codex"&&item.task.provider!=="claude")throw rewindError("Editing an earlier input is available for Codex and Claude sessions.","REWIND_UNSUPPORTED_PROVIDER");
+  if(!item.task.owned||item.task.ownership==="external")throw rewindError("External sessions require an explicit control handoff before an input can be edited.","CONTROL_HANDOFF_REQUIRED");
+  if(item.task.executionHostId&&executionHostUsesWorker(item.task.executionHostId))throw rewindError("Editing an earlier input is not available for Worker-hosted sessions yet.","REWIND_REMOTE_UNSUPPORTED");
+  if(!item.task.threadId)throw rewindError("The provider session ID is unavailable.","REWIND_SESSION_UNCONFIRMED");
+  await requirePaidCreditConsent(request,[item.task.provider]);
+  return idempotent(request,`rewind:${item.task.id}`,body,async()=>{
+    const source=await applyPendingTaskLocation(item.task),branch=body.mode==="branch";
+    return withThreadTurn(source.provider,source.threadId,async()=>{
+      let next:DeckTask,superseded:DeckTask[]=[];
+      if(source.provider==="codex"){
+        const members=(await db.listThreadTasks("codex",source.threadId!).catch(()=>[] as DeckTask[])).filter(member=>member.owned&&member.threadId===source.threadId);
+        let beforeTurnId=body.anchor.turnId??null,anchorTask:DeckTask|null=null;
+        if(beforeTurnId)anchorTask=members.find(member=>codexMemberTurnId(member)===beforeTurnId)??null;
+        else if(body.anchor.taskId){
+          anchorTask=members.find(member=>member.id===body.anchor.taskId)??null;
+          beforeTurnId=anchorTask?codexMemberTurnId(anchorTask):null;
+        }
+        if(!beforeTurnId)throw rewindError("The Codex turn for this input could not be identified.","REWIND_TARGET_NOT_FOUND",404);
+        // Rows from the dropped turns are hidden from the managed thread view.
+        // An anchor from before Workhouse managed the thread precedes them all.
+        superseded=branch?[]:anchorTask?members.filter(member=>member.createdAt>=anchorTask!.createdAt):members;
+        next=await sessionTones.dispatch(source,body.prompt,styled=>codex.rewindThread(source,workspacePromptForTask(source,styled),{beforeTurnId:beforeTurnId!,branch}));
+      }else{
+        if(!body.anchor.transcriptUuid)throw rewindError("The Claude transcript entry for this input is unavailable.","REWIND_TARGET_NOT_FOUND",404);
+        const base=config.projects.find(project=>project.id===source.projectId)?.realPath??source.cwd??null;
+        if(!base)throw rewindError("Session working directory is unavailable.","REWIND_TRANSCRIPT_UNAVAILABLE");
+        const point=claudeRewindPoint(resolveTranscriptFile(base,source.threadId!),body.anchor.transcriptUuid);
+        if(point.sessionId!==source.threadId)throw rewindError("The selected input belongs to a different Claude session.","REWIND_TARGET_NOT_FOUND",404);
+        next=await sessionTones.dispatch(source,body.prompt,styled=>claude.rewindThread(source,workspacePromptForTask(source,styled),{resumeAt:point.resumeAt,branch}));
+      }
+      next=await db.upsertTask({...next,prompt:body.prompt,metadata:{...withoutLegacyWorkspaceApprovalMetadata(source.metadata),...withoutLegacyWorkspaceApprovalMetadata(next.metadata),rewind:{...(next.metadata?.rewind&&typeof next.metadata.rewind==="object"?next.metadata.rewind:{}),mode:body.mode,sourceTaskId:source.id,sourceThreadId:source.threadId}}});
+      for(const member of superseded)if(member.id!==next.id)await db.upsertTask({...member,metadata:{...member.metadata,superseded:{taskId:member.id,byTaskId:next.id}}}).catch(()=>{});
+      next=publishTaskSnapshot(next);
+      await audit(request,branch?"rewind-branch":"rewind-replace","success",next,`source=${source.id};thread=${source.threadId};superseded=${superseded.length}`);
+      return{task:next,mode:body.mode};
+    });
   });
 });
 app.patch("/api/tasks/claude/:taskId/settings", async (request) => {
@@ -3405,7 +3573,10 @@ app.delete("/api/tasks/:provider/:taskId/session",async(request)=>{
 });
 
 app.get("/api/codex/threads", async (request) => {return{...(await codex.listThreads(threadQuery.parse(request.query)))};});
-app.get("/api/codex/search", async (request) => {const q=z.object({q:z.string().trim().min(1).max(500),cursor:z.string().uuid().optional(),limit:z.coerce.number().int().min(1).max(100).default(50)}).parse(request.query);return codex.searchThreads(q.q,q.cursor,q.limit); });
+app.get("/api/codex/search", async (request,reply) => {
+  const q=z.object({q:z.string().trim().min(1).max(500),cursor:z.string().uuid().optional(),limit:z.coerce.number().int().min(1).max(100).default(50)}).parse(request.query);
+  return codex.searchThreads(q.q,q.cursor,q.limit,()=>reply.raw.destroyed);
+});
 const historySearchQuery=z.object({
   q:z.string().trim().min(1).max(500),cursor:z.string().min(1).max(2048).optional(),
   limit:z.coerce.number().int().min(1).max(50).default(30),

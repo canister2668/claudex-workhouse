@@ -5,6 +5,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import type { AppConfig } from "../config.js";
 import { codexAppServerPoolWarm, codexRuntimeSelection, withCodexAppServer } from "../codex/app-server.js";
+import { CODEX_API_KEY_ENV, CODEX_API_PROVIDER_ID, codexBillingEnvironment } from "../codex-billing.js";
 import { CodexCatalog } from "../codex/catalog.js";
 import { DeckDatabase } from "../db/client.js";
 import { runCommand, stripAnsi } from "../process.js";
@@ -211,14 +212,17 @@ export class CodexProvider implements AgentProvider {
 
   private async refreshTaskList(stored:DeckTask[]) {
     const tasks = new Map(stored.map((task) => [task.id, task]));
-    const knownRows=await(this.db.listProviderTaskRefreshRows?.(this.id)??Promise.resolve(stored)).catch(()=>stored),known=new Map(knownRows.map(task=>[task.id,task]));
     const proven=new Set(await this.db.provenTaskIds().catch(()=>[]));
     for (const project of this.config.projects.filter((item) => item.enabled)) {
       const result = await this.cx(["ls", project.realPath, "--json"], project.realPath).catch(()=>null);
       if(!result)continue;
       if (result.exitCode !== 0) continue;
       const payload = JSON.parse(result.stdout);
-      for (const item of payload.result ?? []) {
+      const listed=payload.result??[];
+      const missingIds=listed.map((item:{jobId:string})=>`codex:${item.jobId}`).filter((id:string)=>!tasks.has(id));
+      const knownRows=missingIds.length?await this.db.listProviderTaskRefreshRows?.(this.id,missingIds).catch(()=>[]):[];
+      const known=new Map((knownRows??[]).map(task=>[task.id,task]));
+      for (const item of listed) {
         const taskId = `codex:${item.jobId}`;
         const task = this.fromCx(item, project, proven.has(taskId)?"claudex-workhouse":"external-cx"),visible=tasks.get(taskId),existing=visible??known.get(taskId);
         if(existing&&existing.threadId===task.threadId&&existing.status===task.status&&existing.updatedAt===task.updatedAt&&existing.title===task.title){if(visible)tasks.set(task.id,visible);}
@@ -243,7 +247,7 @@ export class CodexProvider implements AgentProvider {
         try{const temporary=`${stateFile}.${process.pid}.${crypto.randomUUID()}.tmp`;fs.writeFileSync(temporary,JSON.stringify(state));fs.renameSync(temporary,stateFile);}catch{}
       }
       const imageOutputs=mergePersistedImageOutputs(task.metadata?.imageOutputs,state.imageOutputs);
-      const metadata={...withoutLegacyWorkspaceApprovalMetadata(task.metadata),activity:state.activity ?? task.metadata?.activity,errorCategory:state.errorCategory??task.metadata?.errorCategory,providerError:state.providerError===null?null:state.providerError??task.metadata?.providerError,modelTurnStarted:state.modelTurnStarted??task.metadata?.modelTurnStarted,contextUsage:state.contextUsage??task.metadata?.contextUsage,outputUsage:state.outputUsage??task.metadata?.outputUsage,finalMessageId:state.finalMessageId??task.metadata?.finalMessageId,parallelAgents:state.parallelAgents??task.metadata?.parallelAgents,...(imageOutputs.length?{imageOutputs}:{}),requestedAutomation:state.requestedAutomation??task.metadata?.requestedAutomation,effectiveSandbox:state.effectiveSandbox??task.metadata?.effectiveSandbox,effectiveApprovalPolicy:state.effectiveApprovalPolicy??task.metadata?.effectiveApprovalPolicy,executionBackend:state.executionBackend??task.metadata?.executionBackend,approvalLoop:state.approvalLoop??task.metadata?.approvalLoop,interruptionCause:state.interruptionCause??task.metadata?.interruptionCause,interruptionDetectedAt:state.interruptionDetectedAt??task.metadata?.interruptionDetectedAt},heartbeatDue=active&&state.status!=="stopped"&&Date.now()-Date.parse(task.lastSeenAt??task.updatedAt)>60_000;
+      const metadata={...withoutLegacyWorkspaceApprovalMetadata(task.metadata),activity:state.activity ?? task.metadata?.activity,errorCategory:state.errorCategory??task.metadata?.errorCategory,providerError:state.providerError===null?null:state.providerError??task.metadata?.providerError,modelTurnStarted:state.modelTurnStarted??task.metadata?.modelTurnStarted,contextUsage:state.contextUsage??task.metadata?.contextUsage,outputUsage:state.outputUsage??task.metadata?.outputUsage,finalMessageId:state.finalMessageId??task.metadata?.finalMessageId,parallelAgents:state.parallelAgents??task.metadata?.parallelAgents,...(imageOutputs.length?{imageOutputs}:{}),requestedAutomation:state.requestedAutomation??task.metadata?.requestedAutomation,effectiveSandbox:state.effectiveSandbox??task.metadata?.effectiveSandbox,effectiveApprovalPolicy:state.effectiveApprovalPolicy??task.metadata?.effectiveApprovalPolicy,executionBackend:state.executionBackend??task.metadata?.executionBackend,approvalLoop:state.approvalLoop??task.metadata?.approvalLoop,interruptionCause:state.interruptionCause??task.metadata?.interruptionCause,interruptionDetectedAt:state.interruptionDetectedAt??task.metadata?.interruptionDetectedAt,nativeTurn:typeof state.turnId==="string"&&state.turnId?{taskId:task.id,turnId:state.turnId}:(task.metadata?.nativeTurn as {taskId?:unknown}|undefined)?.taskId===task.id?task.metadata?.nativeTurn:undefined,rewindAppliedTaskId:state.rewindApplied===true||task.metadata?.rewindAppliedTaskId===task.id?task.id:undefined},heartbeatDue=active&&state.status!=="stopped"&&Date.now()-Date.parse(task.lastSeenAt??task.updatedAt)>60_000;
       const changed=task.threadId!==(state.threadId??task.threadId)||task.status!==(state.status??task.status)||task.updatedAt!==(state.updatedAt??task.updatedAt)||task.result!==(state.result??task.result)||task.error!==(state.error??null)||task.log!==(state.log??task.log)||task.pid!==(state.pid??task.pid)||task.pgid!==(state.pgid??task.pgid)||task.processStart!==(state.processStart??task.processStart)||JSON.stringify(task.metadata??{})!==JSON.stringify(metadata)||heartbeatDue;
       if(!changed)return task;
       const refreshed=await this.db.upsertTask({ ...task, threadId: state.threadId ?? task.threadId, status: state.status ?? task.status, updatedAt: state.updatedAt ?? task.updatedAt, result: state.result ?? task.result, error: state.error ?? null, log: state.log ?? task.log, pid: state.pid ?? task.pid, pgid: state.pgid ?? task.pgid, processStart: state.processStart ?? task.processStart, lastSeenAt: now(), metadata });
@@ -443,7 +447,9 @@ export class CodexProvider implements AgentProvider {
     if(options.cursor&&savedNativeFallback&&!nativeFallback)this.nativeListFallbackCursors.delete(options.cursor);
     const nativeCursor = this.cursor(fingerprint, options.cursor);
     const project = options.projectId ? this.config.projects.find((item) => item.id === options.projectId) : null;
-    const params: any = { limit, sortKey: "updated_at", archived: Boolean(options.archived) };
+    // Threads run on API credits are recorded under their own model provider;
+    // without an explicit filter, Codex lists only the default provider's.
+    const params: any = { limit, sortKey: "updated_at", archived: Boolean(options.archived), modelProviders: ["openai", CODEX_API_PROVIDER_ID] };
     if (nativeCursor) params.cursor = nativeCursor;
     if (project?.enabled) params.cwd = project.realPath;
     if (options.source && ["cli","vscode","exec","appServer","unknown"].includes(options.source)) params.sourceKinds = [options.source];
@@ -507,19 +513,40 @@ export class CodexProvider implements AgentProvider {
     return { sessions, nextCursor:last&&eligible.length>sessions.length?this.cacheCursor(JSON.stringify({...options,cursor:undefined,limit}),last):null, stale:true, syncedAt:snapshot.syncedAt, ...(error?{error}:{}), capabilities:{search:true,turns:true,settings:true,delete:this.deleteVerified} };
   }
 
-  async searchThreads(searchTerm: string, cursor?: string | null, limit = 50) {
+  private nativeSearches = new Map<string,Promise<any>>();
+  private searchRetryAt = 0;
+  private searchFallbackLoad?: ReturnType<DeckDatabase["listCodexThreads"]>;
+
+  async searchThreads(searchTerm: string, cursor?: string | null, limit = 50, disconnected = () => false) {
     const fingerprint = JSON.stringify({ searchTerm, limit, kind:"search" });
     const native = this.cursor(fingerprint, cursor);
     try {
-      if(!codexAppServerPoolWarm(this.config.root))throw new Error("Codex native search pool is cold.");
-      const response = await withCodexAppServer(this.config.root, this.config.commandTimeoutMs, (client) => client.request("thread/search", { searchTerm, limit:Math.min(100,limit), ...(native?{cursor:native}:{}) },5000));
+      if((!native && Date.now()<this.searchRetryAt) || !codexAppServerPoolWarm(this.config.root))throw new Error("Native search unavailable.");
+      const key = JSON.stringify([searchTerm,native,limit]);
+      let pending = this.nativeSearches.get(key);
+      if (!pending) {
+        pending = withCodexAppServer(this.config.root, this.config.commandTimeoutMs, client =>
+          client.request("thread/search", { searchTerm, limit:Math.min(100,limit), ...(native?{cursor:native}:{}) },native ? 5000 : 1500)
+        ).catch(error => {
+          if (!native) this.searchRetryAt = Date.now()+10_000;
+          throw error;
+        }).finally(()=>this.nativeSearches.delete(key));
+        this.nativeSearches.set(key,pending);
+      }
+      const response = await pending;
+      if (disconnected()) return {results:[],nextCursor:null,fallback:false};
       const threadIds=(response.data??[]).map((item:any)=>item.thread?.id).filter((value:unknown):value is string=>typeof value==="string").slice(0,100);
+      if (!threadIds.length) return {results:[],nextCursor:this.wrapCursor(fingerprint,response.nextCursor ?? null),fallback:false};
       const [tasks,cachedRows]=await Promise.all([this.db.listProviderTaskLinksByThreads("codex",threadIds).catch(()=>[]),this.db.listCodexThreadsByIds(threadIds).catch(()=>[])]);
       const byThread=new Map<string,DeckTask[]>();for(const task of tasks)if(task.threadId)byThread.set(task.threadId,[...(byThread.get(task.threadId)??[]),task]);
       const cached=new Map(cachedRows.map((row:any)=>[row.threadId,row]));
       return { results:(response.data ?? []).map((item:any) => {const t=item.thread;const linked=byThread.get(t.id)??[],ownedTask=linked.find(x=>x.ownership==="claudex-workhouse"||x.owned||x.commandMarker?.startsWith("claudex-workhouse-codex:")),cache:any=cached.get(t.id);const owned=Boolean(ownedTask)||cache?.ownership==="claudex-workhouse";const cx=linked.some(x=>x.jobId&&x.source==="cx"),location=resolveCodexThreadLocation(t,cache,ownedTask),project=this.projectForCwd(location.cwd)??(location.projectId?this.config.projects.find(item=>item.id===location.projectId)??null:null);return{threadId:t.id,sessionId:t.sessionId,projectId:project?.id??location.projectId??null,cwd:location.cwd,title:t.name||t.preview||"Untitled Codex session",preview:item.snippet||t.preview||"",source:owned?"claudex-workhouse":cx?"cx":t.source??"unknown",nativeSource:t.source??"unknown",ownership:owned?"claudex-workhouse":cx?"external-cx":"external",status:t.status?.type==="active"?"running":"unknown",archived:false,createdAt:new Date(t.createdAt*1000).toISOString(),updatedAt:new Date(t.updatedAt*1000).toISOString(),canMutate:Boolean(project||location.canMutate),canStop:false,stale:false,executionHostId:location.executionHostId,workspaceId:location.workspaceId,metadata:cache?.metadata??{}};}), nextCursor:this.wrapCursor(fingerprint,response.nextCursor ?? null), fallback:false };
     } catch {
-      const cached = await this.db.listCodexThreads(false, 500).catch(() => []);
+      if (disconnected()) return {results:[],nextCursor:null,fallback:true};
+      const snapshot = this.threadSnapshots.get(false);
+      const cached = snapshot ? [...snapshot.threads.values()].sort((a,b)=>String(b.updatedAt).localeCompare(String(a.updatedAt))).slice(0,500)
+        : await (this.searchFallbackLoad ??= this.db.listCodexThreads(false,500).finally(()=>{this.searchFallbackLoad=undefined;})).catch(()=>[]);
+
       const q = searchTerm.toLowerCase();
       return { results:cached.filter((item) => `${item.title} ${item.preview} ${item.threadId}`.toLowerCase().includes(q)).slice(0,limit), nextCursor:null, fallback:true };
     }
@@ -633,30 +660,34 @@ export class CodexProvider implements AgentProvider {
     const taskTempDir=ensureTaskTempDirectory(this.config.tempDir,workspaceId,"codex",id);
     const workMode=input.workMode==="plan"?"plan":"default";
     const runtimeProfile=input.runtimeProfile??"default";
-    const settings = { model:valid.model, reasoningEffort:valid.reasoningEffort, serviceTier:valid.serviceTier, permissionProfile:valid.permissionProfile, workMode, runtimeProfile, automationLevel:level, executionPolicy:policy, sandboxCapability:capability, executionHostId:input.executionHostId??"local", workspaceId:input.workspaceId??null, taskTempDir };
+    const rewind=input.rewind&&resumeThreadId?{beforeTurnId:input.rewind.beforeTurnId,branch:input.rewind.branch}:null;
+    const settings = { model:valid.model, reasoningEffort:valid.reasoningEffort, serviceTier:valid.serviceTier, permissionProfile:valid.permissionProfile, workMode, runtimeProfile, automationLevel:level, executionPolicy:policy, sandboxCapability:capability, executionHostId:input.executionHostId??"local", workspaceId:input.workspaceId??null, taskTempDir, ...(rewind?{rewind}:{}) };
     const delegationSettings=await effectiveDelegationSettings(this.db);
     const serializedDelegation=JSON.stringify(delegationSettings);
     const externalMcp=await prepareExternalMcpEnvironment({db:this.db,taskTempDir,taskId:id,provider:"codex",runtimeProfile,port:this.config.port});
     const providerPrompt=[input.prompt,externalMcp.promptSuffix].filter(Boolean).join("\n\n");
+    // API-credit mode routes the worker's app-server to the OpenAI API key
+    // (see codexApiProviderArgs); the worker records each run's estimated cost.
+    const billingEnvironment=codexBillingEnvironment(this.config.dataRoot),codexBilling=billingEnvironment[CODEX_API_KEY_ENV]?"api":"subscription";
     seedTaskEmotion(this.config.dataRoot,"codex",id,resumeThreadId);
     let stderrFd:number|null=null;
     try{stderrFd=fs.openSync(this.stderrFile(id),"a",0o600);}catch{/* diagnostics only; never block the launch */}
     const child = spawn(process.execPath, [workerPath, this.stateFile(id), id, mode, input.project.realPath, marker, resumeThreadId ?? "", providerPrompt, JSON.stringify(settings)], {
       cwd:input.project.realPath, detached:true, shell:false, windowsHide:true, stdio:["ignore","ignore",stderrFd??"ignore"],env:{...process.env,
-        CLAUDEX_WORKHOUSE_ROOT:this.config.appRoot,CLAUDEX_WORKHOUSE_APP_ROOT:this.config.appRoot,CLAUDEX_WORKHOUSE_DATA_ROOT:this.config.dataRoot,TMPDIR:taskTempDir,TMP:taskTempDir,TEMP:taskTempDir,CLAUDEX_WORKHOUSE_RUNTIME_PROFILE:runtimeProfile,CLAUDEX_WORKHOUSE_CONVERSATION_ATTACHMENTS:JSON.stringify(runtimeProfile==="conversation"?conversationAttachmentPaths(input.prompt,path.join(this.config.dataDir,"uploads")):[]),CLAUDEX_WORKHOUSE_DELEGATION_SETTINGS:serializedDelegation,...emotionMcpEnvironment("codex",this.config.port,id,undefined,runtimeProfile),CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_MCP_URL:`http://127.0.0.1:${this.config.port}/mcp/claudex-workhouse`,CLAUDEX_WORKHOUSE_CURRENT_TASK_ID:id,CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_TOKEN:managedProviderToken,...externalMcp.environment}
+        CLAUDEX_WORKHOUSE_ROOT:this.config.appRoot,CLAUDEX_WORKHOUSE_APP_ROOT:this.config.appRoot,CLAUDEX_WORKHOUSE_DATA_ROOT:this.config.dataRoot,TMPDIR:taskTempDir,TMP:taskTempDir,TEMP:taskTempDir,CLAUDEX_WORKHOUSE_RUNTIME_PROFILE:runtimeProfile,CLAUDEX_WORKHOUSE_CONVERSATION_ATTACHMENTS:JSON.stringify(runtimeProfile==="conversation"?conversationAttachmentPaths(input.prompt,path.join(this.config.dataDir,"uploads")):[]),CLAUDEX_WORKHOUSE_DELEGATION_SETTINGS:serializedDelegation,...emotionMcpEnvironment("codex",this.config.port,id,undefined,runtimeProfile),CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_MCP_URL:`http://127.0.0.1:${this.config.port}/mcp/claudex-workhouse`,CLAUDEX_WORKHOUSE_CURRENT_TASK_ID:id,CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_TOKEN:managedProviderToken,...externalMcp.environment,...billingEnvironment}
     });
     if(stderrFd!==null)fs.closeSync(stderrFd);
     child.unref();
     const createdAt = now();
     return this.db.upsertTask({
-      id, provider:"codex", nativeId, threadId:resumeThreadId, projectId:input.project.id, title:input.title ?? input.prompt.replace(/\s+/g," ").slice(0,80), prompt:input.prompt,
+      id, provider:"codex", nativeId, threadId:rewind?.branch?null:resumeThreadId, projectId:input.project.id, title:input.title ?? input.prompt.replace(/\s+/g," ").slice(0,80), prompt:input.prompt,
       status:"pending", createdAt, updatedAt:createdAt, result:null, error:null, log:"Claudex Workhouse Codex worker launched.", owned:true,
       pid:child.pid ?? null, pgid:child.pid ?? null, processStart:null, commandMarker:marker, parentThreadId:resumeThreadId,
       ownership:"claudex-workhouse", source:"claudex-workhouse", jobId:nativeId, cwd:input.project.realPath, lastSeenAt:createdAt,
       requestedModel:valid.model, effectiveModel:null, requestedReasoningEffort:valid.reasoningEffort, effectiveReasoningEffort:null,
       requestedServiceTier:valid.serviceTier, effectiveServiceTier:null, permissionProfile:valid.permissionProfile, settingsUpdatedAt:createdAt,
       executionHostId:input.executionHostId??"local",workspaceId:input.workspaceId??null,workChainId:input.workChainId??null,
-      metadata:{...(input.boardRole?{boardRole:input.boardRole}:{}),worker:"codex-app-server", effectiveSettingsConfirmed:false, workMode, runtimeProfile, automationLevel:level,...(runtimeProfile!=="conversation"?{managedProviderCapabilityHash}:{}),...externalMcp.metadata,tempDirectory:taskTempDir,requestedAutomation:policy.requestedAutomation,effectiveSandbox:policy.effectiveSandbox,effectiveApprovalPolicy:policy.effectiveApprovalPolicy,executionBackend:policy.executionBackend,executionPolicyReason:policy.reason,executionUiLabel:policy.uiLabel,sandboxCapability:capability }
+      metadata:{...(input.boardRole?{boardRole:input.boardRole}:{}),...(rewind?{rewind:{...rewind,mode:rewind.branch?"branch":"replace"}}:{}),worker:"codex-app-server", codexBilling, effectiveSettingsConfirmed:false, workMode, runtimeProfile, automationLevel:level,...(runtimeProfile!=="conversation"?{managedProviderCapabilityHash}:{}),...externalMcp.metadata,tempDirectory:taskTempDir,requestedAutomation:policy.requestedAutomation,effectiveSandbox:policy.effectiveSandbox,effectiveApprovalPolicy:policy.effectiveApprovalPolicy,executionBackend:policy.executionBackend,executionPolicyReason:policy.reason,executionUiLabel:policy.uiLabel,sandboxCapability:capability }
     });
   }
 
@@ -680,6 +711,21 @@ export class CodexProvider implements AgentProvider {
     const settings=newestExecutionSettings(thread,task);
     const customTitle=typeof thread?.metadata?.customTitle==="string"?thread.metadata.customTitle:typeof task.metadata?.customTitle==="string"?task.metadata.customTitle:null;
     const next=await this.launchWorker({ project, prompt,title:customTitle??task.title, model:settings.requestedModel, reasoningEffort:settings.requestedReasoningEffort, serviceTier:settings.requestedServiceTier, permissionProfile:settings.permissionProfile, workMode:settings.metadata?.workMode==="plan"?"plan":"default", runtimeProfile:settings.metadata?.runtimeProfile==="conversation"||settings.metadata?.runtimeProfile==="browser"?settings.metadata.runtimeProfile:"default", automationLevel:automationLevel(settings.metadata?.automationLevel,settings.permissionProfile),...identity }, task.threadId);
+    return this.db.upsertTask({...next,...(customTitle?{title:customTitle}:{}),metadata:{...workspaceInstructionFollowUpMetadata(task.metadata,next.metadata),...(customTitle?{customTitle}:{})}});
+  }
+  // Replaces an earlier input: the worker reverts the thread to just before
+  // `beforeTurnId` ("replace") or forks a new thread at that point ("branch"),
+  // then runs the prompt. Agent file changes are not reverted either way.
+  async rewindThread(task: DeckTask, prompt: string, point: { beforeTurnId: string; branch: boolean }) {
+    if (!task.threadId) throw new Error("A confirmed thread ID is required to edit an earlier input.");
+    const thread = await this.db.getCodexThread(task.threadId).catch(() => null);
+    const project = this.config.projects.find((item) => item.id === task.projectId && item.enabled) ?? this.projectForThread(task.cwd ?? thread?.cwd);
+    const identity=await this.restoreLocalIdentity(task,thread,project);
+    const settings=newestExecutionSettings(thread,task);
+    const customTitle=typeof thread?.metadata?.customTitle==="string"?thread.metadata.customTitle:typeof task.metadata?.customTitle==="string"?task.metadata.customTitle:null;
+    const title=point.branch?`Branch of ${customTitle??task.title}`:customTitle??task.title;
+    const next=await this.launchWorker({ project, prompt,title, model:settings.requestedModel, reasoningEffort:settings.requestedReasoningEffort, serviceTier:settings.requestedServiceTier, permissionProfile:settings.permissionProfile, workMode:settings.metadata?.workMode==="plan"?"plan":"default", runtimeProfile:settings.metadata?.runtimeProfile==="conversation"||settings.metadata?.runtimeProfile==="browser"?settings.metadata.runtimeProfile:"default", automationLevel:automationLevel(settings.metadata?.automationLevel,settings.permissionProfile),rewind:point,...identity }, task.threadId);
+    if(point.branch)return this.db.upsertTask({...next,title,metadata:{...next.metadata,fork:true}});
     return this.db.upsertTask({...next,...(customTitle?{title:customTitle}:{}),metadata:{...workspaceInstructionFollowUpMetadata(task.metadata,next.metadata),...(customTitle?{customTitle}:{})}});
   }
   async compactThread(task: DeckTask) {

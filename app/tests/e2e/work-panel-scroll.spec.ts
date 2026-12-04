@@ -59,10 +59,10 @@ test("work panel follows conversation scrolling while its own scroll stays isola
   }
   await page.goto("/?task=scroll-task");
   const drawer=page.locator(".work-status-drawer"),badge=drawer.locator(".work-status-badge"),panel=drawer.locator(".work-status-panel");
-  const viewportWidth=page.viewportSize()?.width??0,phone=viewportWidth<=599,panelDefaultsOpen=viewportWidth>=761;
+  const viewportWidth=page.viewportSize()?.width??0,phone=viewportWidth<=599;
   await expect(page.locator(".session-side-rail")).toHaveCount(0);
-  await expect(badge).toHaveAttribute("aria-expanded",panelDefaultsOpen?"true":"false");
-  if(!panelDefaultsOpen)await badge.click();
+  await expect(badge).toHaveAttribute("aria-expanded","false");
+  await badge.click();
   await expect(drawer.locator(".work-event-details")).toBeVisible();
   await expect(drawer.locator(".work-event-details")).not.toHaveAttribute("open","");
   await drawer.locator(".work-event-details>summary").click();

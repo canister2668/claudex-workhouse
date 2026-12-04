@@ -22,6 +22,10 @@ PICKER_END_RE = re.compile(r"(?:Enter selection|Select with numbers)\s*\[(\d+)-(
 # A CLI older than a model's minimum build still lists that model, greyed out as
 # "Fable 5.1 (disabled) — Update to 2.1.255+ to use Fable 5.1". Selecting it would
 # fail at launch, so it must not reach the catalog.
+# Claude Code 2.1.322 folds older models behind "6. More models, collapsed";
+# choosing that row repaints from it onward as "More models, expanded".
+TOGGLE_RE = re.compile(r"^More models, (collapsed|expanded)$", re.IGNORECASE)
+ROW_RE = re.compile(r"(?m)^\s*(\d+)\.\s+")
 DISABLED_RE = re.compile(r"\(disabled\)|\bUpdate to [\d.]+\+? to use\b", re.IGNORECASE)
 
 
@@ -118,14 +122,58 @@ def parse_picker(text: str, registry=None):
     if not renders:
         renders = [(picker, None)]
     parsed = None
-    for render, expected in reversed(renders):
-        parsed = {**parse_render(render, registry), "expected": expected}
+    for index in range(len(renders) - 1, -1, -1):
+        render, expected = renders[index]
+        parsed = {**parse_render(merge_repaint(render, [item[0] for item in renders[:index]]), registry), "expected": expected}
         if parsed["models"]:
             break
     parsed["complete"] = bool(parsed["models"]) and not parsed["unmapped"] and (
         parsed["expected"] is None or parsed["rows"] == parsed["expected"]
     )
     return parsed
+
+
+def numbered_rows(render: str):
+    starts = list(ROW_RE.finditer(render))
+    return [
+        (int(start.group(1)), render[start.end() : starts[index + 1].start() if index + 1 < len(starts) else len(render)])
+        for index, start in enumerate(starts)
+    ]
+
+
+def merge_repaint(render: str, earlier):
+    """Fill rows a partial repaint left out from the newest earlier render.
+
+    Expanding "More models" repaints only from that row onward, so the newest
+    render starts at row 6 (or 7, when the terminal glued row 6 to the hint
+    line). The rows above it are still on screen from the previous render.
+    """
+    rows = numbered_rows(render)
+    if not rows or rows[0][0] <= 1:
+        return render
+    first = rows[0][0]
+    filled = {}
+    for previous in reversed(earlier):
+        for number, text in numbered_rows(previous):
+            if number < first and number not in filled:
+                filled[number] = text
+    if not filled:
+        return render
+    prefix = "".join(f"{number}. {filled[number].rstrip()}\n" for number in sorted(filled))
+    return prefix + render[ROW_RE.search(render).start() :]
+
+
+def collapsed_row(text: str, registry=None):
+    """Row number of a "More models, collapsed" entry in the newest render, if any."""
+    picker = text.rsplit("Select model", 1)[-1]
+    footers = list(PICKER_END_RE.finditer(picker))
+    if not footers:
+        return None
+    start = footers[-2].end() if len(footers) > 1 else 0
+    for number, item in numbered_rows(picker[start : footers[-1].start()]):
+        if re.match(r"^More models, collapsed$", re.sub(r"\s+", " ", item).strip(), re.IGNORECASE):
+            return number
+    return None
 
 
 def parse_models(text: str, registry=None):
@@ -140,7 +188,7 @@ def parse_render(picker: str, registry=None):
         finish = starts[index + 1].start() if index + 1 < len(starts) else len(picker)
         item = re.sub(r"\s+", " ", picker[start.end() : finish]).strip()
         label, _, description = item.partition(" — ")
-        if DISABLED_RE.search(item):
+        if DISABLED_RE.search(item) or TOGGLE_RE.match(item):
             continue
         if re.match(r"^default\b", label, re.IGNORECASE):
             models.append({"id": "default", "displayName": "기본값", "description": description or label})
@@ -213,6 +261,9 @@ def probe(binary: str, cwd: str):
     result = None
     incomplete = None
     footer_seen_at = None
+    expanded = False
+    footers_before_expand = 0
+    expanded_at = 0.0
     previous_sigterm = signal.getsignal(signal.SIGTERM)
 
     def interrupted(_signum, _frame):
@@ -257,6 +308,22 @@ def probe(binary: str, cwd: str):
                 os.write(fd, b"/model\r")
                 picker_sent = True
             if picker_sent and "Select model" in text and PICKER_END_RE.search(text.rsplit("Select model", 1)[-1]):
+                footers = len(PICKER_END_RE.findall(text.rsplit("Select model", 1)[-1]))
+                if not expanded:
+                    row = collapsed_row(text, registry)
+                    if row is not None:
+                        # Enter on a model row would change the user's default
+                        # model, so it is sent only for the exact toggle row.
+                        os.write(fd, f"{row}\r".encode())
+                        expanded = True
+                        footers_before_expand = footers
+                        expanded_at = time.monotonic()
+                        footer_seen_at = None
+                        continue
+                elif footers <= footers_before_expand and time.monotonic() - expanded_at < 5:
+                    # Wait for the expanded repaint; without one, the collapsed
+                    # list is parsed below and reported as it is.
+                    continue
                 parsed = parse_picker(text, registry)
                 footer_seen_at = footer_seen_at or time.monotonic()
                 # A render with a row we cannot map is reported as a failure, never

@@ -1,3 +1,27 @@
+import type { DeckTask } from "./types.js";
+
+export function observedTokenUsage(recentRows:readonly Pick<DeckTask,"updatedAt"|"threadId"|"id"|"metadata">[],modelBackend?:string,now=Date.now()){
+  const cutoff=now-7*24*60*60_000,rows=recentRows.filter(task=>Date.parse(task.updatedAt)>=cutoff&&(!modelBackend||task.metadata?.modelBackend===modelBackend)),number=(...values:unknown[])=>{for(const value of values){const parsed=Number(value);if(Number.isFinite(parsed)&&parsed>=0)return parsed;}return 0;};let inputTokens=0,outputTokens=0,taskCount=0,updatedAt:string|null=null;
+  // Gemini reports conversation-cumulative totals rather than per-turn ones, and
+  // one conversation spans many tasks here. Summing those would count every
+  // earlier turn again on each follow-up, so cumulative readings collapse to the
+  // largest snapshot per thread while per-turn readings still add up.
+  const cumulativeByThread=new Map<string,{input:number;output:number;tasks:number}>();
+  for(const task of rows){
+    const usage=task.metadata?.outputUsage as Record<string,unknown>|undefined,cumulativeOnly=!usage||usage.outputTokens===undefined;
+    const source=(cumulativeOnly?(task.metadata?.conversationUsage as Record<string,unknown>|undefined)??usage:usage) as Record<string,unknown>|undefined;
+    if(!source)continue;
+    const input=number(source.inputTokens,source.input_tokens,source.promptEvalCount,source.prompt_eval_count),output=number(source.outputTokens,source.output_tokens,source.evalCount,source.eval_count);
+    if(!input&&!output)continue;
+    if(!updatedAt||task.updatedAt>updatedAt)updatedAt=task.updatedAt;
+    if(!cumulativeOnly){inputTokens+=input;outputTokens+=output;taskCount++;continue;}
+    const key=task.threadId??task.id,previous=cumulativeByThread.get(key),tasks=(previous?.tasks??0)+1;
+    cumulativeByThread.set(key,previous&&previous.input+previous.output>=input+output?{...previous,tasks}:{input,output,tasks});
+  }
+  for(const value of cumulativeByThread.values()){inputTokens+=value.input;outputTokens+=value.output;taskCount+=value.tasks;}
+  return{inputTokens,outputTokens,totalTokens:inputTokens+outputTokens,taskCount,periodDays:7,updatedAt};
+}
+
 export type QuotaWindow = {
   pct: number | null;
   resetsAt: string | null;
@@ -291,7 +315,15 @@ export function restorableClaudeQuota(stored:unknown,now=Date.now()):ProviderQuo
 export function mapClaudeQuota(body: any): ProviderQuota {
   const fiveHour = claudeWindow(body?.five_hour, 300);
   const sevenDay = claudeWindow(body?.seven_day, 10080);
-  return { fiveHour, sevenDay, plan:typeof body?.plan==="string"?body.plan:null, exhausted:[fiveHour?.pct,sevenDay?.pct].some(pct=>typeof pct==="number"&&pct>=100), status: fiveHour && sevenDay ? "ok" : "partial" };
+  // Per-model weekly caps (e.g. "Current week (Fable)") ride along as model
+  // pools for display. They stay out of `exhausted`: a full Fable week does not
+  // stop the account from running other Claude models.
+  const modelPools=(Array.isArray(body?.model_weeks)?body.model_weeks:[]).flatMap((week:any):CodexQuotaPool[]=>{
+    const label=typeof week?.label==="string"?week.label.trim().slice(0,40):"",window=claudeWindow(week,10080);
+    if(!label||!window)return[];
+    return[{limitId:`claude-week-${label.toLowerCase().replace(/[^a-z0-9]+/g,"-")}`,label,modelIds:[],fiveHour:null,sevenDay:window,exhausted:typeof window.pct==="number"&&window.pct>=100,status:"partial"}];
+  });
+  return { fiveHour, sevenDay, plan:typeof body?.plan==="string"?body.plan:null, exhausted:[fiveHour?.pct,sevenDay?.pct].some(pct=>typeof pct==="number"&&pct>=100), status: fiveHour && sevenDay ? "ok" : "partial", ...(modelPools.length?{modelPools}:{}) };
 }
 
 export function mapGrokQuota(body: any): (ProviderQuota & { balance?: ProviderBalance | null }) | null {

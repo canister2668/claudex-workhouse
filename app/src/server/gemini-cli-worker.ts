@@ -11,7 +11,7 @@ import {beginWorkerEmotion,updateWorkerEmotion} from "./worker-emotion.js";
 import {automationLevel} from "./automation-level.js";
 import {executionPolicyTurnInstructions} from "./automation-level.js";
 import {delegationDeveloperInstructions,normalizeDelegationSettings} from "./delegation-settings.js";
-import {geminiApprovalMode,geminiCliArguments,geminiCliExitFailure,geminiCliResultFailure,geminiCliCompactionRequested,geminiShellAvailable,resolveGeminiSessionFile} from "./gemini-cli-runtime.js";
+import {geminiApprovalMode,geminiCliArguments,geminiCliExitFailure,geminiCliIcuArguments,currentIcuRuntime,geminiCliResultFailure,geminiCliCompactionRequested,geminiShellAvailable,resolveGeminiSessionFile} from "./gemini-cli-runtime.js";
 import {geminiContextUsage,geminiModelBreakdown,geminiOutputUsage,geminiToolEndEvent,geminiToolShape,geminiToolStartEvent,geminiToolSummary,geminiUsage,geminiWorkerActivity,type GeminiStreamEvent} from "./gemini-cli-events.js";
 
 /**
@@ -126,7 +126,10 @@ const command=entryKind==="bundle"?process.execPath:entry;
 // Do not use NODE_OPTIONS: that would leak the loader into tool subprocesses.
 const preload=new URL("./gemini-cli-preload.js",import.meta.url);
 if(!fs.existsSync(preload))preload.pathname=preload.pathname.replace(/\.js$/,".ts");
-const commandArgs=entryKind==="bundle"?["--import",preload.href,entry,...args]:args;
+// Small-ICU nodes crash in Intl.Segmenter without full ICU data; see geminiCliIcuArguments.
+const icuArgs=entryKind==="bundle"?geminiCliIcuArguments(root):[];
+const icuDataMissing=entryKind==="bundle"&&currentIcuRuntime().smallIcu&&!icuArgs.length;
+const commandArgs=entryKind==="bundle"?[...icuArgs,"--import",preload.href,entry,...args]:args;
 
 // `gemini.js` is a launcher: the real CLI, and every shell command it runs, are
 // grandchildren. Signalling only the direct child leaves those reparented to
@@ -191,6 +194,20 @@ process.once("SIGINT",stop);
 let resultErrorMessage:unknown,lastStreamErrorMessage="";
 let sawTool=false;
 let finalText="",streamFailure:{code:string;message:string}|null=null,sawResult=false;
+// Gemini CLI streams assistant text without message ids, but a tool call always
+// ends the text before it. Each run of text between tool calls is one message,
+// like a Codex agentMessage: earlier ones are commentary, the last is the answer.
+let segmentText="",segmentIndex=0,lastSegment:{text:string;itemId:string}|null=null;
+const segmentItemId=()=>`${taskId}:message:${segmentIndex}`;
+const closeSegment=()=>{
+  const text=segmentText.trim();
+  if(text){
+    const itemId=segmentItemId();
+    spool.append({type:"message_completed",content:text,threadId:state.sessionId,itemId,metadata:{role:"agent",phase:"commentary"}});
+    lastSegment={text,itemId};
+  }
+  segmentText="";segmentIndex++;
+};
 const toolShapes=new Map<string,ReturnType<typeof geminiToolShape>>();
 const toolNames=new Map<string,string>();
 
@@ -226,12 +243,14 @@ const consume=(line:string)=>{
       const content=typeof value.content==="string"?value.content:"";
       if(content){
         finalText+=content;
+        segmentText+=content;
         state.activity="thinking";
-        spool.append({type:"message_delta",content,threadId:state.sessionId});
+        spool.append({type:"message_delta",content,threadId:state.sessionId,itemId:segmentItemId()});
       }
     }
   }else if(type==="tool_use"){
     sawTool=true;
+    closeSegment();
     const toolName=String(value.tool_name??"tool"),toolId=String(value.tool_id??toolName);
     const shape=geminiToolShape(toolName);
     toolShapes.set(toolId,shape);
@@ -305,7 +324,7 @@ child.once("close",(code,signal)=>{
   // stdout's result can arrive before the final stderr line. close fires only
   // after both streams drain, so resolve the fallback diagnostics here.
   if(streamFailure){fail(streamFailure.code==="GEMINI_CLI_INVALID_RESULT"?streamFailure:geminiCliResultFailure(resultErrorMessage||lastStreamErrorMessage,state.log));return;}
-  if(signal){fail(geminiCliExitFailure(code,signal));return;}
+  if(signal){fail(geminiCliExitFailure(code,signal,icuDataMissing));return;}
   if(code!==0){
     const diagnostic=geminiCliResultFailure(lastStreamErrorMessage,state.log);
     fail(diagnostic.code!=="GEMINI_CLI_FAILED"?diagnostic:geminiCliExitFailure(code,signal));return;
@@ -317,12 +336,15 @@ child.once("close",(code,signal)=>{
     settled=false;
     fail({code:"GEMINI_INVALID_STREAM",message:"Gemini CLI reported success without assistant output or tool execution."});return;
   }
-  state.result=finalText.trim();
+  // A turn that ends on a tool call has no text after it; its answer is then the
+  // last commentary message, re-sent under the same item id so it is not shown twice.
+  const finalSegment=segmentText.trim()?{text:segmentText.trim(),itemId:segmentItemId()}:lastSegment;
+  state.result=finalSegment?.text??"";
   state.status="completed";
   state.activity="completed";
   state.updatedAt=at;
   atomicWrite();
-  if(state.result)spool.append({type:"message_completed",content:state.result,threadId:state.sessionId,metadata:{role:"agent",phase:"final_answer",...(state.modelUsage?{modelUsage:state.modelUsage}:{})}});
+  if(finalSegment)spool.append({type:"message_completed",content:finalSegment.text,threadId:state.sessionId,itemId:finalSegment.itemId,metadata:{role:"agent",phase:"final_answer",...(state.modelUsage?{modelUsage:state.modelUsage}:{})}});
   spool.append({type:"task_completed",content:"Gemini CLI task completed.",threadId:state.sessionId,terminal:true});
   updateWorkerEmotion(root,"antigravity","done",state.sessionId);
 });

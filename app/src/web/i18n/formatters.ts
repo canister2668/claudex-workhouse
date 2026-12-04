@@ -1,13 +1,21 @@
 import type { SupportedLocale } from "./types";
 
 const localeTag: Record<SupportedLocale, string> = { ko:"ko-KR", en:"en-US", ja:"ja-JP" };
+// Building an Intl formatter costs far more than formatting with one; a long
+// conversation formats a timestamp on every card it renders.
+const dateTimeFormats = new Map<SupportedLocale, Intl.DateTimeFormat>(), cardDateTimeFormats = new Map<SupportedLocale, Intl.DateTimeFormat>();
+function cachedFormat(cache: Map<SupportedLocale, Intl.DateTimeFormat>, locale: SupportedLocale, create: () => Intl.DateTimeFormat) {
+  let format = cache.get(locale);
+  if (!format) { format = create(); cache.set(locale, format); }
+  return format;
+}
 
 export function formatDateTime(value: string | number | Date, locale: SupportedLocale) {
-  return new Intl.DateTimeFormat(localeTag[locale], { year:"numeric", month:locale === "en" ? "short" : "numeric", day:"numeric", hour:"numeric", minute:"2-digit" }).format(new Date(value));
+  return cachedFormat(dateTimeFormats, locale, () => new Intl.DateTimeFormat(localeTag[locale], { year:"numeric", month:locale === "en" ? "short" : "numeric", day:"numeric", hour:"numeric", minute:"2-digit" })).format(new Date(value));
 }
 
 export function formatCardDateTime(value: string | number | Date, locale: SupportedLocale) {
-  return new Intl.DateTimeFormat(localeTag[locale], { month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit", hourCycle:"h23" }).format(new Date(value));
+  return cachedFormat(cardDateTimeFormats, locale, () => new Intl.DateTimeFormat(localeTag[locale], { month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit", hourCycle:"h23" })).format(new Date(value));
 }
 
 export function formatRelativeTime(value: string | number | Date, locale: SupportedLocale, now = Date.now()) {

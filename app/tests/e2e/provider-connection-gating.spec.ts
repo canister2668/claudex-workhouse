@@ -78,7 +78,8 @@ test("a disconnected provider keeps its sessions but leaves every new-session pa
   await page.locator(".new-button").click();
   const dialog=page.getByRole("dialog",{name:"새 작업"});
   await expect(dialog).toBeVisible();
-  const engine=dialog.getByLabel("엔진",{exact:true});
+  const settings=dialog.locator(".create-settings");
+  const engine=settings.getByLabel("엔진",{exact:true});
   await expect(engine.locator("option",{hasText:"Codex"})).toHaveCount(1);
   await expect(engine.locator("option",{hasText:"Claude"})).toHaveCount(0);
   await expect(engine.locator("option",{hasText:"Grok"})).toHaveCount(0);
@@ -108,15 +109,26 @@ test("a disconnected provider keeps its sessions but leaves every new-session pa
 test("no connected provider shows connection guidance and blocks creation",async({page})=>{
   const submissions=await mount(page,[{provider:"codex",state:"disconnected"},{provider:"claude",state:"unavailable"}]);
 
+  const quick=page.locator(".overview-quick");
+  const warning=quick.locator(".home-warning-row");
+  if((page.viewportSize()?.width??0)<=760){
+    const title=page.locator(".board-summary .board-empty-title");
+    await expect(title).toHaveText("아직 협업 게시판 카드가 없습니다.");
+    await expect(title).toHaveCSS("white-space","normal");
+    expect(await title.evaluate(el=>el.scrollWidth<=el.clientWidth&&el.scrollHeight<=el.clientHeight+1)).toBe(true);
+  }
+  await expect(warning.getByRole("button",{name:"연결 설정",exact:true})).toBeVisible();
+  await expect(warning).toContainText("연결된 프로바이더가 없습니다");
+  await expect(quick.locator(".home-list-row").nth(1)).toContainText("Worker 연결");
+  await expect(page.locator(".overview-worker-list .home-mini.ok")).toHaveText("온라인");
   await page.locator(".new-button").click();
   const dialog=page.getByRole("dialog",{name:"새 작업"});
   await expect(dialog.getByText("연결된 프로바이더가 없습니다",{exact:true})).toBeVisible();
   await expect(dialog.getByLabel("엔진",{exact:true})).toHaveCount(0);
-  await dialog.getByLabel("요청",{exact:true}).fill("연결이 없으면 시작할 수 없어야 한다");
-  await expect(dialog.getByRole("button",{name:"시작",exact:true})).toBeDisabled();
-  // The Enter key path must honour the same invariant as the disabled button.
-  await dialog.getByLabel("요청",{exact:true}).press("Enter");
-  await page.waitForTimeout(500);
+  await expect(dialog.getByLabel("요청",{exact:true})).toBeDisabled();
+  await expect(dialog.getByRole("button",{name:"작업 시작",exact:true})).toBeDisabled();
+  // The disconnected form cannot receive prompt input or submit.
+  await expect(dialog.getByText("연결 필요",{exact:true})).toBeVisible();
   expect(submissions.tasks).toBe(0);
   expect(submissions.collaborations).toBe(0);
   await dialog.getByRole("button",{name:"연결 설정 열기",exact:true}).click();

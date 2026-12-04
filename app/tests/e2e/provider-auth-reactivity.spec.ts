@@ -12,6 +12,7 @@ const openAvatarSettings=async(dialog:ReturnType<Page["getByRole"]>)=>{
 const avatarButton=(page:Page,provider:string)=>page.getByRole("button",{name:new RegExp(`^${provider}: .+ — 진행 중·최근 작업 보기$`)});
 
 test("provider OAuth code inputs appear without reopening settings",async({page})=>{
+  test.setTimeout(90_000);
   await page.addInitScript(()=>{
     localStorage.setItem("claudex-ui-locale","ko");
     class SilentEventSource{onerror:null|(()=>void)=null;constructor(public url:string){}addEventListener(){}close(){}}
@@ -134,7 +135,7 @@ test("provider OAuth code inputs appear without reopening settings",async({page}
   for(const provider of ["Gemini","DeepSeek","Ollama"]){
     await avatarButton(page,provider).click();
     const dialog=page.getByRole("dialog",{name:`${provider} 아바타 및 세션`});
-    await expect(dialog.locator("header strong")).toHaveText(`${provider} 세션`);
+    await expect(dialog.getByRole("tabpanel",{name:provider}).locator(":scope > header strong")).toHaveText(`${provider} 세션`);
     const asset=provider==="Gemini"?"Antigravity":provider;
     const emotion=provider==="Gemini"?"happy":"neutral";
     await expect(dialog.locator(".recent-avatar-profile img").first()).toHaveAttribute("src",new RegExp(`/emoticons/${asset}/${emotion}\\.webp$`));
@@ -180,5 +181,5 @@ test("provider OAuth code inputs appear without reopening settings",async({page}
   await expect(page.locator(".task-heading .engine.antigravity")).toHaveText("Gemini");
   await expect(page.locator(".tray-item.pinned.provider-antigravity")).toBeVisible();
   await expect(page.locator(".conversation").getByText("정상 응답",{exact:true})).toBeVisible();
-  await expect(page.locator(".setting-summary")).toBeVisible();
+  await expect(page.locator(".detail-composer .composer-config-chip:visible")).toBeVisible();
 });

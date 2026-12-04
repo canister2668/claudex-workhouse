@@ -10,7 +10,7 @@ import path from "node:path";
 // The allowance is deliberately narrow: it names individual files, it never
 // names a directory the model may walk, and it only covers paths that the
 // prompt itself already carries.
-export const MAX_CONVERSATION_ATTACHMENTS=8;
+export const MAX_CONVERSATION_ATTACHMENTS=200;
 
 function normalized(value:string){return path.resolve(value);}
 

@@ -72,8 +72,7 @@ test("keeps Claude classification on the latest turn and restores tabs after lea
   await expect(codexCard.locator(".session-model-badges")).toContainText("gpt-5.6-sol");
   await expect(codexCard.locator(".session-model-badges")).toContainText("빠르게");
   await codexCard.click();
-  if((page.viewportSize()?.width??0)<=599)await expect(page.locator(".task-heading")).toHaveClass(/collapsed/);
-  else await expect(page.locator(".task-heading")).not.toHaveClass(/collapsed/);
+  await expect(page.locator(".task-heading").getByRole("heading",{level:1,name:codex.title,exact:true})).toBeVisible();
   await page.locator(".agent-avatar-slot.claude .avatar-mini").click();
   await page.locator(".agent-popover .recent-session-list.active-list button").click();
   await page.locator(".brand-back").click();
@@ -142,8 +141,7 @@ test("keeps the Claude conversation at the latest output when completion restore
   });
 
   await page.goto("/?task=claude-current");
-  if((page.viewportSize()?.width??0)<=599)await expect(page.locator(".task-heading")).toHaveClass(/collapsed/);
-  else await expect(page.locator(".task-heading")).not.toHaveClass(/collapsed/);
+  await expect(page.locator(".task-heading").getByRole("heading",{level:1,name:current.title,exact:true})).toBeVisible();
   const finalOutput=page.getByText("Claude 최신 최종 출력",{exact:true});
   await expect(finalOutput).toBeVisible({timeout:10_000});
   await expect(finalOutput).toBeInViewport();

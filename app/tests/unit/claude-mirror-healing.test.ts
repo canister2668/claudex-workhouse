@@ -23,6 +23,16 @@ describe("Claude external mirror healing",()=>{
     }finally{await db.close();}
   });
 
+  it("deletes a mirror whose owned task has aged out of the recent task window",async()=>{
+    const root=tempRoot(),threadId=crypto.randomUUID(),owned=task(`claude:${crypto.randomUUID()}`,threadId,true),mirror={...task(`claude:external:${threadId}`,threadId,false),ownership:"external"};
+    const deleted:string[]=[],upserts:any[]=[];
+    const db={getSystemSetting:async()=>null,listProviderTaskRefreshRows:async()=>[owned,mirror],deleteExternalTaskMirror:async(_provider:string,id:string)=>{deleted.push(id);return true;},upsertTask:async(value:any)=>{upserts.push(value);return value;}};
+    const provider=new ClaudeProvider({root,appRoot:root,dataRoot:root,dataDir:path.join(root,"data"),tempDir:path.join(root,"tmp"),port:3410,claudeBinary:"/bin/false",commandTimeoutMs:1000,commandOutputLimit:1000,projects:[]} as any,db as any);
+    await (provider as any).refreshTaskList([mirror]);
+    expect(deleted).toEqual([mirror.id]);
+    expect(upserts.filter(value=>value.id===mirror.id)).toEqual([]);
+  });
+
   it("persists a generated session ID before spawning a new Claude worker",async()=>{
     const root=tempRoot(),worker=path.join(root,"app","dist-server","claude-worker.js"),observed=path.join(root,"worker.json");fs.mkdirSync(path.dirname(worker),{recursive:true});
     fs.writeFileSync(worker,`require("node:fs").writeFileSync(${JSON.stringify(observed)},JSON.stringify({sessionId:process.env.CLAUDEX_WORKHOUSE_CLAUDE_SESSION_ID,argv:process.argv.slice(2)}));`);

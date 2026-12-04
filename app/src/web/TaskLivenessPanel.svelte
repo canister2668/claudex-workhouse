@@ -1,6 +1,8 @@
 <script lang="ts">
   import { providerDisplayName } from "./provider-display";
   import { onDestroy, onMount } from "svelte";
+  import StatusBadge from "./ui/StatusBadge.svelte";
+  import { taskBadgeState } from "./ui/status-badge";
   import HeartbeatBar from "./HeartbeatBar.svelte";
   import ApprovalPanel from "./ApprovalPanel.svelte";
   import TaskPlanSummary from "./TaskPlanSummary.svelte";
@@ -17,7 +19,6 @@
   export let api:(path:string,options?:RequestInit)=>Promise<any>;
   export let density:"full"|"medium"|"compact"="full";
   export let onopen:()=>void=()=>{};
-  export let onexpand:()=>void=()=>{};
 
   let state:TaskLiveness=initialTaskLiveness(normalizeTimestamp(task.updatedAt)??Date.now(),task.id,task.status,normalizeTimestamp(task.createdAt));
   let now=Date.now(),timer:ReturnType<typeof setInterval>|null=null,stop:(()=>void)|null=null;
@@ -48,6 +49,7 @@
     return Math.max(scale<20?3:7,Math.round(count/max*scale));
   };
   onMount(()=>{
+    if(density==="compact")return;
     timer=setInterval(()=>now=Date.now(),1_000);
     stop=subscribeTaskLiveness({provider:task.provider,taskId:task.id,lastEventAt:normalizeTimestamp(task.updatedAt)??Date.now(),taskStatus:task.status,startedAt:normalizeTimestamp(task.createdAt),rootThreadId:task.threadId??null,onChange:value=>state=value});
   });
@@ -63,6 +65,16 @@
   </span>
 {/snippet}
 
+{#if density==="compact"}
+  <button type="button" class="home-task-row" onclick={onopen}>
+    <i aria-hidden="true" style:background={'var(--provider-' + task.provider + ')'}></i>
+    <span class="home-row-copy">
+      <strong>{task.title||$t("task.untitled")}</strong>
+      <small>{workspaceName} · {hostName} · {relativeTime(task.updatedAt)}</small>
+    </span>
+    <StatusBadge state={taskBadgeState(task.status)} size="sm"/>
+  </button>
+{:else}
 <article class="liveness-task-card provider-{task.provider} density-{density}">
   <span class="liveness-rail" aria-hidden="true"></span>
   <button type="button" class="liveness-open" onclick={onopen}>
@@ -74,7 +86,6 @@
     <strong class="liveness-title">{task.title||$t("task.untitled")}</strong>
     <span class="liveness-meta">{hostName} · {workspaceName} · {permissionLabel(task.permissionProfile)}</span>
   </button>
-  {#if density!=="compact"}
     <span class="liveness-activity">
     <span class="liveness-activity-head"><span><strong>{activityTitle()}</strong><small>{state.lastContent||task.metadata?.activity||$t("conversation.waitingForActivity")} · {relativeTime(state.lastEventAt?new Date(state.lastEventAt).toISOString():task.updatedAt)}</small></span><b>{duration()}</b></span>
     {#if state.recentActivity?.raw}<small class="liveness-raw">{state.recentActivity.raw}</small>{/if}
@@ -119,13 +130,6 @@
     {#if state.resolvedDecision}
       <div class="liveness-decision-record">✓ {$t("liveness.decisionResolved")}{#if state.resolvedDecision.selectedOption} · {state.resolvedDecision.selectedOption}{/if}</div>
     {/if}
-  {:else}
-    <!-- A compact row still shows the pulse: the activity sparkline and the
-         time spent, so the home list reads at a glance without expanding. -->
-    <span class="liveness-compact-line"><span class="liveness-spark" aria-hidden="true">{#each state.buckets as count}<i style={`height:${barHeight(count,14)}px`}></i>{/each}</span><b class="liveness-elapsed">{duration()}</b></span>
-    {#if state.agentTally.total}{@render agentChips()}{/if}
-    <button type="button" class="liveness-expand" onclick={onexpand}>{$t("liveness.expandCard")}</button>
-  {/if}
   {#if waitingAgent}
     <div class="fanout-escalate">
       <span class="fanout-escalate-copy"><strong>{$t("fanout.waitingAgent",{name:waitingAgent.name})}</strong><small>{waitingAgent.waitingReason||waitingAgent.activity}</small></span>
@@ -137,3 +141,4 @@
     <ApprovalPanel {api} {task}/>
   {/if}
 </article>
+{/if}

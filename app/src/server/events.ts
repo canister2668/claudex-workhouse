@@ -114,6 +114,24 @@ export function providerThreadEvents(turns:Array<{task:DeckTask;events:AgentEven
   return result.filter((_event,index)=>essential.has(index));
 }
 
+// A task row whose turn was dropped by an edited earlier input carries
+// `superseded` (tagged with its own id, since follow-ups copy metadata). It
+// stays hidden while the replacing task runs and after the provider confirmed
+// the rewind; if the replacement ended before history moved, it shows again.
+export function supersededByRewind(member:Pick<DeckTask,"id"|"metadata">,siblings:ReadonlyMap<string,Pick<DeckTask,"id"|"provider"|"status"|"metadata">>){
+  const mark=member.metadata?.superseded as {taskId?:unknown;byTaskId?:unknown}|undefined;
+  if(!mark||mark.taskId!==member.id||typeof mark.byTaskId!=="string"||!mark.byTaskId)return false;
+  const replacement=siblings.get(mark.byTaskId);
+  if(!replacement)return true;
+  if(replacement.metadata?.rewindAppliedTaskId===replacement.id)return true;
+  if(["pending","queued","starting","running","waiting","unknown"].includes(replacement.status))return true;
+  return replacement.provider==="claude"?replacement.status!=="failed":false;
+}
+export function rewoundThreadMember(member:Pick<DeckTask,"id"|"metadata">){
+  const mark=member.metadata?.superseded as {taskId?:unknown}|undefined;
+  return mark?.taskId===member.id||Boolean(member.metadata?.rewind&&typeof member.metadata.rewind==="object"&&(member.metadata.rewind as {mode?:unknown}).mode==="replace");
+}
+
 export function completedThreadTurnEvents(task:DeckTask,events:AgentEvent[]){
   const finalAssistant=(event:AgentEvent)=>{
     const phase=String(event.metadata?.phase??"").toLowerCase(),section=String(event.metadata?.section??"").toLowerCase();

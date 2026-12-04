@@ -175,7 +175,37 @@ const EXIT_CODES:Record<number,GeminiCliFailure>={
   130:{code:"GEMINI_CLI_CANCELLED",message:"Gemini CLI cancelled the turn."}
 };
 
-export function geminiCliExitFailure(code:number|null,signal:string|null):GeminiCliFailure{
+/** `<dataRoot>/runtime/node-icu` holds a full ICU data file (`icudt<major>l.dat`). */
+export function geminiCliIcuDataDirectory(dataRoot:string){return path.join(dataRoot,"runtime","node-icu");}
+
+/**
+ * Node builds with only the bundled small ICU (the Synology Node.js packages)
+ * have no break-iterator data, and `Intl.Segmenter` then crashes V8 with
+ * SIGSEGV on its first use instead of throwing. Gemini CLI segments every tool
+ * output larger than its stored-output limit (`truncateToolOutput`), so on such
+ * a host any large `read_file` or shell result kills the CLI mid-turn.
+ *
+ * Returns the `--icu-data-dir` argument for the CLI's node when this node needs
+ * external data and a matching data file is installed. It is an execArgv flag,
+ * not `NODE_ICU_DATA`: a small-ICU node exits at startup when that variable
+ * points at a directory without its exact `icudt<major>l.dat`, and the
+ * environment would reach every node the CLI's shell tool starts.
+ */
+export function geminiCliIcuArguments(dataRoot:string,runtime:{smallIcu:boolean;icuVersion:string|undefined}=currentIcuRuntime()):string[]{
+  if(!runtime.smallIcu)return[];
+  const major=String(runtime.icuVersion??"").split(".")[0];
+  if(!/^\d+$/.test(major))return[];
+  const directory=geminiCliIcuDataDirectory(dataRoot);
+  return readable(path.join(directory,`icudt${major}l.dat`))?[`--icu-data-dir=${directory}`]:[];
+}
+
+export function currentIcuRuntime(){
+  const variables=(process.config as {variables?:Record<string,unknown>}).variables??{};
+  return{smallIcu:variables.icu_small===true||variables.icu_small==="true",icuVersion:process.versions.icu};
+}
+
+export function geminiCliExitFailure(code:number|null,signal:string|null,icuDataMissing=false):GeminiCliFailure{
+  if(signal==="SIGSEGV"&&icuDataMissing)return{code:"GEMINI_CLI_ICU_DATA_MISSING",message:"Gemini CLI stopped on SIGSEGV. This node has only small ICU, so Intl.Segmenter crashes on large tool output; install full ICU data into runtime/node-icu."};
   if(signal)return{code:"GEMINI_CLI_SIGNALLED",message:`Gemini CLI stopped on ${signal}.`};
   if(code!==null&&EXIT_CODES[code])return EXIT_CODES[code];
   return{code:"GEMINI_CLI_EXITED",message:`Gemini CLI exited with code ${code ?? "unknown"}.`};

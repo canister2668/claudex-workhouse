@@ -1,5 +1,6 @@
 import fs from"node:fs";
 import path from"node:path";
+import {createHash} from "node:crypto";
 import readline from"node:readline";
 import{fileURLToPath}from"node:url";
 import Database from"better-sqlite3";
@@ -337,7 +338,11 @@ const writeTask=(task:Row)=>{
   syncTaskSearchDocument(task.id);
   return taskRow(one("SELECT * FROM tasks WHERE id=?",[task.id]));
 };
-const upsertTask=(task:Row)=>transaction(()=>{const previous=one("SELECT status,work_chain_id FROM tasks WHERE id=?",[task.id]),result=writeTask(task)!;recordBoardStatusEvent("task",result.id,result.workChainId,previous?.status,result.status,result.updatedAt);return result;});
+// Same no-op guard as the Python worker: an identical row is answered from
+// storage without a full-row rewrite, search sync and commit.
+const sqliteComparable=(value:unknown)=>value===true?1:value===false?0:value===undefined?null:value;
+const unchangedTask=(task:Row)=>{const existing=one("SELECT * FROM tasks WHERE id=?",[task.id]);if(!existing)return null;const incoming=taskValues(task);return TASK_COLUMNS.every((column,index)=>sqliteComparable(existing[column])===sqliteComparable(incoming[index]))?taskRow(existing):null;};
+const upsertTask=(task:Row)=>unchangedTask(task)??transaction(()=>{const previous=one("SELECT status,work_chain_id FROM tasks WHERE id=?",[task.id]),result=writeTask(task)!;recordBoardStatusEvent("task",result.id,result.workChainId,previous?.status,result.status,result.updatedAt);return result;});
 const upsertThread=(thread:Row)=>{
   const nullableSettings=new Set(["requested_model","requested_reasoning_effort","requested_service_tier","permission_profile","settings_updated_at"]),value=preserveNewerThreadSettings(thread),updates=THREAD_COLUMNS.filter(column=>column!=="thread_id").map(column=>column==="ownership"?"ownership=CASE WHEN codex_threads.ownership='claudex-workhouse' THEN codex_threads.ownership ELSE COALESCE(excluded.ownership,codex_threads.ownership) END":column==="source"?"source=CASE WHEN codex_threads.ownership='claudex-workhouse' THEN codex_threads.source ELSE COALESCE(excluded.source,codex_threads.source) END":nullableSettings.has(column)?`${column}=excluded.${column}`:`${column}=COALESCE(excluded.${column},${column})`).join(",");
   run(`INSERT INTO codex_threads(${THREAD_COLUMNS.join(",")}) VALUES(${THREAD_COLUMNS.map(()=>"?").join(",")}) ON CONFLICT(thread_id) DO UPDATE SET ${updates}`,threadValues(value));
@@ -418,12 +423,20 @@ function handle(op:string,p:Row):any{
   if(op==="get_managed_task_by_reference")return taskRow(one("SELECT * FROM tasks WHERE execution_host_id=? AND workspace_id=? AND owned=1 AND ownership='claudex-workhouse' AND source='claudex-workhouse' AND (id=? OR native_id=? OR thread_id=? OR provider_session_id=?) ORDER BY updated_at DESC LIMIT 1",[p.executionHostId,p.workspaceId,p.reference,p.reference,p.reference,p.reference]));
   if(op==="get_native_task")return taskRow(one("SELECT * FROM tasks WHERE provider=? AND native_id=? ORDER BY updated_at DESC LIMIT 1",[p.provider,p.nativeId]));
   if(op==="list_provider_tasks"&&p.threadId)return all("SELECT * FROM tasks WHERE provider=? AND thread_id=? ORDER BY updated_at DESC LIMIT ?",[p.provider,p.threadId,p.limit??5000]).map(taskRow);
+  // Keyset page: (updated_at,id) strictly below the cursor, newest first.
+  if(op==="list_provider_tasks"&&p.page)return all(p.cursorUpdatedAt?"SELECT * FROM tasks WHERE provider=? AND (updated_at<? OR (updated_at=? AND id<?)) ORDER BY updated_at DESC,id DESC LIMIT ?":"SELECT * FROM tasks WHERE provider=? ORDER BY updated_at DESC,id DESC LIMIT ?",p.cursorUpdatedAt?[p.provider,p.cursorUpdatedAt,p.cursorUpdatedAt,p.cursorId,p.limit??200]:[p.provider,p.limit??200]).map(taskRow);
   if(op==="list_provider_tasks")return all(p.since?"SELECT * FROM tasks WHERE provider=? AND updated_at>? ORDER BY updated_at DESC LIMIT ?":"SELECT * FROM tasks WHERE provider=? ORDER BY updated_at DESC LIMIT ?",p.since?[p.provider,p.since,p.limit??5000]:[p.provider,p.limit??5000]).map(taskRow);
   if(op==="list_provider_task_links_by_threads"){const ids=(p.threadIds??[]).slice(0,100).filter(Boolean).map(String);if(!ids.length)return[];return all(`SELECT id,thread_id,ownership,owned,command_marker,job_id,source,cwd,project_id,execution_host_id,workspace_id,status,created_at FROM tasks WHERE provider=? AND thread_id IN (${ids.map(()=>"?").join(",")}) ORDER BY updated_at DESC`,[p.provider,...ids]).map(row=>({id:row.id,threadId:row.thread_id,ownership:row.ownership,owned:Boolean(row.owned),commandMarker:row.command_marker,jobId:row.job_id,source:row.source,cwd:row.cwd,projectId:row.project_id,executionHostId:row.execution_host_id,workspaceId:row.workspace_id,status:row.status,createdAt:row.created_at}));}
   if(op==="list_provider_task_ids")return all("SELECT id FROM tasks WHERE provider=?",[p.provider]).map(row=>row.id);
-  if(op==="list_provider_task_refresh_rows")return all("SELECT id,provider,thread_id,project_id,title,status,created_at,updated_at,owned,ownership,source,cwd,last_seen_at,command_marker,job_id,execution_host_id,workspace_id,provider_session_id,CASE WHEN owned=0 THEN metadata_json END AS metadata_json FROM tasks WHERE provider=?",[p.provider]).map(row=>({...objectRow(row,new Set(["metadata_json"])),metadata:json(row.metadata_json),nativeId:row.id,prompt:"",result:null,error:null,log:"",owned:Boolean(row.owned)}));
+  if(op==="list_provider_task_refresh_rows"){
+    const columns=p.provider==="claude"?"id,thread_id,status,updated_at,provider_session_id,owned,ownership":"id,thread_id,title,status,updated_at";
+    const scoped=Array.isArray(p.ids);
+    const where=scoped?" AND id IN (SELECT value FROM json_each(?))":"";
+    return all("SELECT "+columns+" FROM tasks WHERE provider=?"+where,scoped?[p.provider,stringify(p.ids)]:[p.provider]).map(row=>objectRow("owned" in row?{...row,owned:Boolean(row.owned)}:row));
+  }
   if(op==="list_active_tasks")return all("SELECT * FROM tasks WHERE status IN ('pending','queued','starting','running','waiting','stopping','unknown') ORDER BY updated_at DESC").map(taskRow);
   if(op==="upsert_task")return upsertTask(p.task);
+  if(op==="list_thread_image_outputs")return all("SELECT json_extract(metadata_json,'$.imageOutputs') AS outputs FROM tasks WHERE provider=? AND thread_id=? AND json_array_length(metadata_json,'$.imageOutputs')>0 ORDER BY created_at",[p.provider,p.threadId]).map(row=>JSON.parse(String(row.outputs)));
   if(op==="delete_external_task_mirror")return run("DELETE FROM tasks WHERE provider=? AND id=? AND thread_id=? AND owned=0 AND ownership='external'",[p.provider,p.id,p.threadId]).changes===1;
   if(op==="delete_task_session"){run("DELETE FROM session_message_queue WHERE provider=? AND thread_id=?",[p.provider,p.threadId]);return run("DELETE FROM tasks WHERE provider=? AND thread_id=?",[p.provider,p.threadId]).changes;}
   if(op==="enqueue_session_message"){const x=p.item;run("INSERT INTO session_message_queue(id,provider,thread_id,source_task_id,prompt,status,created_at,updated_at,dispatched_task_id,error) VALUES(?,?,?,?,?,'queued',?,?,NULL,?)",[x.id,x.provider,x.threadId,x.sourceTaskId,x.prompt,x.createdAt,x.updatedAt,x.error]);return objectRow(one("SELECT * FROM session_message_queue WHERE id=?",[x.id]));}
@@ -551,7 +564,36 @@ function handle(op:string,p:Row):any{
   if(op==="upsert_collaboration_session")return upsertCollaborationSession(p.session);
   if(op==="get_collaboration_session")return objectRow(one("SELECT * FROM collaboration_sessions WHERE id=?",[p.id]),new Set(["current_turn_counts_json","metadata_json"]));
   if(op==="get_collaboration_detail_snapshot")return transaction(()=>({session:objectRow(one("SELECT * FROM collaboration_sessions WHERE id=?",[p.id]),new Set(["current_turn_counts_json","metadata_json"])),participants:all("SELECT * FROM collaboration_participants WHERE collaboration_session_id=? ORDER BY created_at,id",[p.id]).map(row=>objectRow(row,new Set(["capability_snapshot_json"]))),runs:all("SELECT * FROM collaboration_runs WHERE collaboration_session_id=? ORDER BY sequence,created_at,id",[p.id]).map(row=>objectRow(row)),messages:all("SELECT * FROM collaboration_messages WHERE collaboration_session_id=? ORDER BY created_at,id",[p.id]).map(row=>objectRow(row)),avatarStates:all("SELECT * FROM collaboration_avatar_state WHERE collaboration_session_id=? ORDER BY priority DESC,created_at",[p.id]).map(row=>objectRow(row))}),"DEFERRED");
-  if(op==="list_collaboration_sessions")return all(`SELECT * FROM collaboration_sessions${p.includeArchived?"":" WHERE archived_at IS NULL"} ORDER BY updated_at DESC`).map(row=>objectRow(row,new Set(["current_turn_counts_json","metadata_json"])));
+  if(op==="list_conversation_document_sessions")return all("SELECT id,title,status,updated_at,json_object('conclusionMarkdown',json_extract(metadata_json,'$.conclusionMarkdown')) AS metadata_json FROM collaboration_sessions WHERE mode='debate' AND json_type(metadata_json,'$.conclusionMarkdown')='object' ORDER BY updated_at DESC").map(row=>objectRow(row,new Set(["metadata_json"])));
+  if(op==="list_credit_waiting_sessions")return all("SELECT * FROM collaboration_sessions WHERE archived_at IS NULL AND status='waiting-user' AND outcome='paid-credit-consent-required' ORDER BY updated_at DESC").map(row=>objectRow(row,new Set(["current_turn_counts_json","metadata_json"])));
+  if(op==="list_update_blocker_rows"){
+    return {tasks:all("SELECT id,status FROM (SELECT id,status,updated_at FROM tasks ORDER BY updated_at DESC LIMIT 500) WHERE status IN ('pending','queued','running','waiting','unknown') ORDER BY updated_at DESC"),
+      sessions:all("SELECT id,status FROM collaboration_sessions WHERE archived_at IS NULL AND status IN ('draft','starting','running','cancel-requested') ORDER BY updated_at DESC")};
+  }
+  if(op==="list_provider_quota_rows")return all(`SELECT id,thread_id,updated_at,status,
+        CASE WHEN ? THEN error END AS error,
+        CASE WHEN ? THEN CASE WHEN instr(log,char(0))>0 THEN log ELSE substr(log,-16384) END ELSE '' END AS log,
+        json_object('modelBackend',json_extract(metadata_json,'$.modelBackend'),
+                    'outputUsage',json_extract(metadata_json,'$.outputUsage'),
+                    'conversationUsage',json_extract(metadata_json,'$.conversationUsage')) AS metadata_json
+        FROM tasks WHERE provider=? AND updated_at>? ORDER BY updated_at DESC LIMIT 5000`,[!!p.includeSignals,!!p.includeSignals,p.provider,p.since]).map(row=>objectRow(row,new Set(["metadata_json"])));
+  if(op==="poll_collaboration_list")return db.transaction(()=>{
+    const version=handle("collaboration_list_version",p);
+    if(version===p.version)return {unchanged:true};
+    return {version,collaborations:handle("list_collaboration_sessions",{...p,summary:true,excludeAssist:true}),assists:handle("list_assist_index",p)};
+  })();
+  if(op==="collaboration_list_version"){
+    const where=p.includeArchived?"":" WHERE archived_at IS NULL";
+    const row=one("SELECT group_concat(entry,'|') FROM (SELECT id||':'||revision||':'||updated_at||':'||coalesce(work_chain_id,'') AS entry FROM collaboration_sessions"+where+" ORDER BY id)");
+    return createHash("sha256").update(Object.values(row!)[0]??"").digest("hex");
+  }
+  if(op==="list_assist_index")return all("SELECT id,title,status,mode,source_task_id,work_chain_id,updated_at FROM collaboration_sessions WHERE mode='assist'"+(p.includeArchived?"":" AND archived_at IS NULL")+" ORDER BY updated_at DESC").map(row=>objectRow(row));
+  if(op==="list_collaboration_sessions"){
+    const conditions=[...p.includeArchived?[]:["archived_at IS NULL"],...p.excludeAssist?["mode!='assist'"]:[]];
+    // Summary listings drop the per-participant tone and source snapshots, which dominate the row size.
+    const select=p.summary?"SELECT *,json_remove(metadata_json,'$.participantToneSnapshots','$.sourceContentSnapshot') AS metadata_summary":"SELECT *";
+    return all(`${select} FROM collaboration_sessions${conditions.length?" WHERE "+conditions.join(" AND "):""} ORDER BY updated_at DESC`).map(row=>{if(p.summary){row.metadata_json=row.metadata_summary;delete row.metadata_summary;}return objectRow(row,new Set(["current_turn_counts_json","metadata_json"]));});
+  }
   if(op==="list_collaboration_sessions_by_work_chain_ids"){const ids=(Array.isArray(p.chainIds)?p.chainIds:[]).filter((id:unknown):id is string=>typeof id==="string"&&id.length>0).slice(0,200);if(!ids.length)return[];return all(`SELECT * FROM collaboration_sessions WHERE work_chain_id IN (${ids.map(()=>"?").join(",")})${p.includeArchived?"":" AND archived_at IS NULL"} ORDER BY updated_at DESC`,ids).map(row=>objectRow(row,new Set(["current_turn_counts_json","metadata_json"])));}
   if(op==="delete_collaboration_session")return transaction(()=>{const artifactPaths=all("SELECT path FROM relay_artifacts WHERE collaboration_session_id=?",[p.id]).map(row=>row.path);run("DELETE FROM collaboration_workspace_leases WHERE collaboration_session_id=?",[p.id]);return{deleted:run("DELETE FROM collaboration_sessions WHERE id=?",[p.id]).changes===1,artifactPaths};});
   if(op==="upsert_collaboration_participant")return upsertCollabChild("collaboration_participants",p.participant);
@@ -584,5 +626,19 @@ function handle(op:string,p:Row):any{
 
 const lines=readline.createInterface({input:process.stdin,crlfDelay:Infinity});
 let queue=Promise.resolve();
-lines.on("line",line=>{queue=queue.then(async()=>{let request:Row={};try{request=JSON.parse(line);const result=await handle(request.op,request.params??{});process.stdout.write(`${JSON.stringify({id:request.id,ok:true,result})}\n`);}catch(error){process.stdout.write(`${JSON.stringify({id:request.id??null,ok:false,error:error instanceof Error?error.message:String(error)})}\n`);}});});
+lines.on("line",line=>{
+  queue=queue.then(async()=>{
+    let request:Row={},started:number|undefined;
+    try{
+      request=JSON.parse(line);
+      started=performance.now();
+      const result=await handle(request.op,request.params??{});
+      const workerMs=Number((performance.now()-started).toFixed(2));
+      process.stdout.write(JSON.stringify({id:request.id,ok:true,result,workerMs})+"\n");
+    }catch(error){
+      const workerMs=started===undefined?undefined:Number((performance.now()-started).toFixed(2));
+      process.stdout.write(JSON.stringify({id:request.id??null,ok:false,error:error instanceof Error?error.message:String(error),workerMs})+"\n");
+    }
+  });
+});
 lines.on("close",()=>{void queue.finally(()=>db.close());});

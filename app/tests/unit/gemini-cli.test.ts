@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {afterAll,describe,expect,it} from "vitest";
-import {classifyGeminiCliError,geminiApprovalMode,geminiCliArguments,geminiCliExitFailure,geminiCliResultFailure,geminiCliCompactionRequested,geminiShellAvailable,resolveGeminiCliEntry,resolveGeminiSessionFile,ripgrepAvailable} from "../../src/server/gemini-cli-runtime";
+import {classifyGeminiCliError,geminiApprovalMode,geminiCliArguments,geminiCliExitFailure,geminiCliIcuArguments,geminiCliIcuDataDirectory,geminiCliResultFailure,geminiCliCompactionRequested,geminiShellAvailable,resolveGeminiCliEntry,resolveGeminiSessionFile,ripgrepAvailable} from "../../src/server/gemini-cli-runtime";
 import {geminiContextUsage,geminiModelBreakdown,geminiOutputUsage,geminiToolEndEvent,geminiToolShape,geminiToolStartEvent,geminiToolSummary,geminiUsage} from "../../src/server/gemini-cli-events";
 
 /**
@@ -120,6 +120,9 @@ describe("Gemini CLI failures",()=>{
     expect(geminiCliExitFailure(53,null).code).toBe("GEMINI_CLI_TURN_LIMIT");
     expect(geminiCliExitFailure(7,null).code).toBe("GEMINI_CLI_EXITED");
     expect(geminiCliExitFailure(null,"SIGKILL").code).toBe("GEMINI_CLI_SIGNALLED");
+    expect(geminiCliExitFailure(null,"SIGSEGV").code).toBe("GEMINI_CLI_SIGNALLED");
+    expect(geminiCliExitFailure(null,"SIGSEGV",true).code).toBe("GEMINI_CLI_ICU_DATA_MISSING");
+    expect(geminiCliExitFailure(null,"SIGKILL",true).code).toBe("GEMINI_CLI_SIGNALLED");
   });
   it("classifies the Vertex API failures an operator has to act on differently",()=>{
     expect(classifyGeminiCliError("Permission denied on resource project foo. CONSUMER_INVALID").code).toBe("VERTEX_PROJECT_DENIED");
@@ -146,6 +149,19 @@ describe("Gemini CLI runtime discovery",()=>{
   });
   it("treats ripgrep as an optional accelerator",()=>{
     expect(ripgrepAvailable("")).toBe(false);
+  });
+  it("passes full ICU data only to small-ICU nodes that have a matching data file",()=>{
+    const root=path.join(scratch,"icu");
+    const small={smallIcu:true,icuVersion:"78.3"};
+    expect(geminiCliIcuArguments(root,small)).toEqual([]);
+    fs.mkdirSync(geminiCliIcuDataDirectory(root),{recursive:true});
+    fs.writeFileSync(path.join(geminiCliIcuDataDirectory(root),"icudt77l.dat"),"");
+    // A different major would make node exit at startup, so it is never passed.
+    expect(geminiCliIcuArguments(root,small)).toEqual([]);
+    fs.writeFileSync(path.join(geminiCliIcuDataDirectory(root),"icudt78l.dat"),"");
+    expect(geminiCliIcuArguments(root,small)).toEqual([`--icu-data-dir=${geminiCliIcuDataDirectory(root)}`]);
+    expect(geminiCliIcuArguments(root,{smallIcu:false,icuVersion:"78.3"})).toEqual([]);
+    expect(geminiCliIcuArguments(root,{smallIcu:true,icuVersion:undefined})).toEqual([]);
   });
 });
 

@@ -18,7 +18,10 @@ function showFatal(message: string) {
   }
   box.textContent = `${box.textContent ? box.textContent + "\n\n" : ""}${message}`.slice(-4000);
 }
-window.addEventListener("error", (event) => showFatal(`JS ERROR: ${event.message}\n${event.error?.stack ?? `${event.filename}:${event.lineno}`}`));
+// Browsers report a ResizeObserver callback that changes layout as an "error",
+// but the pending notifications are simply delivered next frame. Not a crash.
+const BENIGN_ERROR = /^ResizeObserver loop (completed with undelivered notifications|limit exceeded)/;
+window.addEventListener("error", (event) => BENIGN_ERROR.test(event.message ?? "") || showFatal(`JS ERROR: ${event.message}\n${event.error?.stack ?? `${event.filename}:${event.lineno}`}`));
 window.addEventListener("unhandledrejection", (event) => showFatal(`PROMISE ERROR: ${event.reason?.message ?? String(event.reason)}\n${event.reason?.stack ?? ""}`));
 import "./styles.css";
 import "./sessions.css";

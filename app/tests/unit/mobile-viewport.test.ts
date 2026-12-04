@@ -1,13 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { defaultSessionHeadingCollapsed, keyboardInset, PHONE_MAX_WIDTH } from "../../src/web/mobile-viewport";
-
-describe("defaultSessionHeadingCollapsed",()=>{
-  it("defaults only phone-sized viewports to a collapsed session heading",()=>{
-    expect(defaultSessionHeadingCollapsed(PHONE_MAX_WIDTH)).toBe(true);
-    expect(defaultSessionHeadingCollapsed(PHONE_MAX_WIDTH+1)).toBe(false);
-    expect(defaultSessionHeadingCollapsed(800)).toBe(false);
-  });
-});
+import { keyboardInset } from "../../src/web/mobile-viewport";
 
 describe("keyboardInset",()=>{
   it("returns the visual viewport area hidden by a keyboard",()=>{

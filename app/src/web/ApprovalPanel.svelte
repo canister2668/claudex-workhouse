@@ -9,17 +9,50 @@
   export let api:(path:string,options?:RequestInit)=>Promise<any>;
   export let task:{id:string;provider:"codex"|"claude"|"deepseek"|"ollama"|"antigravity"|"grok";status:string;executionHostId?:string|null;workspaceId?:string|null;title:string};
   type Approval={id:string;provider:string;hostId:string;workspaceId:string|null;kind:string;summary:string;command:string|null;paths:string[];access:string[];risk:"low"|"medium"|"high"|"very-high";availableDecisions:string[];requestedAt:string;expiresAt:string;title?:string};
-  let approvals:Approval[]=[];let busy="";let error="";let timer:ReturnType<typeof setInterval>|null=null;let loading=false;
+  let approvals:Approval[]=[];let busy="";let error="";let timer:ReturnType<typeof setInterval>|null=null;let loading=false;let mounted=false;let generation=0;
   $: labels={low:$t("approval.risk.low"),medium:$t("approval.risk.medium"),high:$t("approval.risk.high"),"very-high":$t("approval.risk.veryHigh")};
   const remaining=(item:Approval)=>Math.max(0,Math.ceil((new Date(item.expiresAt).getTime()-Date.now())/1000));
   const approvalKey=(item:Approval)=>`approval:${task.id}:${item.id}`;
-  async function load(){if(loading||document.visibilityState==="hidden")return;loading=true;try{const data=await api(`/api/approvals?taskId=${encodeURIComponent(task.id)}`);approvals=upsertStableRows(data.approvals??[],approvalKey);error="";}catch(e){error=isTransientApiError(e)?"":e instanceof Error?e.message:String(e);}finally{loading=false;}}
-  async function decide(item:Approval,decision:BrowserApprovalDecision){
-    if(busy)return;busy=item.id;error="";
-    try{const request=approvalDecisionRequest(task,item.id,decision,crypto.randomUUID());await api(request.path,request.options);approvals=approvals.filter(value=>value.id!==item.id);}
-    catch(e){error=e instanceof Error?e.message:String(e);await load();}finally{busy="";}
+  async function load(){
+    if(task.provider!=="codex"||loading||document.visibilityState==="hidden")return;
+    const current=generation;
+    loading=true;
+    try{
+      const data=await api(`/api/approvals?taskId=${encodeURIComponent(task.id)}`);
+      if(current!==generation)return;
+      approvals=upsertStableRows(data.approvals??[],approvalKey);
+      error="";
+    }catch(e){
+      if(current===generation)error=isTransientApiError(e)?"":e instanceof Error?e.message:String(e);
+    }finally{
+      if(current===generation)loading=false;
+    }
   }
-  onMount(()=>{const visible=()=>{if(document.visibilityState==="visible")void load();};void load();timer=setInterval(()=>{if(shouldPollAttention(task.status,approvals.length))void load();},5000);document.addEventListener("visibilitychange",visible);return()=>{if(timer)clearInterval(timer);document.removeEventListener("visibilitychange",visible);};});
+  async function decide(item:Approval,decision:BrowserApprovalDecision){
+    if(busy)return;
+    const current=generation;
+    busy=item.id;error="";
+    try{
+      const request=approvalDecisionRequest(task,item.id,decision,crypto.randomUUID());
+      await api(request.path,request.options);
+      if(current===generation)approvals=approvals.filter(value=>value.id!==item.id);
+    }catch(e){
+      if(current===generation){error=e instanceof Error?e.message:String(e);await load();}
+    }finally{
+      if(current===generation)busy="";
+    }
+  }
+  let selected="";
+  $: if(mounted&&selected!==task.provider+":"+task.id){
+    selected=task.provider+":"+task.id;
+    generation++;busy="";loading=false;approvals=[];error="";
+    if(timer)clearInterval(timer);
+    if(task.provider==="codex"){
+      void load();
+      timer=setInterval(()=>{if(shouldPollAttention(task.status,approvals.length))void load();},5000);
+    }
+  }
+  onMount(()=>{mounted=true;const visible=()=>{if(document.visibilityState==="visible")void load();};document.addEventListener("visibilitychange",visible);return()=>{if(timer)clearInterval(timer);document.removeEventListener("visibilitychange",visible);};});
 </script>
 
 {#if approvals.length||error}

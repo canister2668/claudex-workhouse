@@ -21,7 +21,9 @@ async function runWorker(source:string,prompt="continue",setup?:(root:string)=>v
     child.once("close",code=>{clearTimeout(timer);resolve(code);});
   });
   expect(code,stderr).toBe(0);
-  return{state:JSON.parse(fs.readFileSync(statePath,"utf8")),called:fs.existsSync(called)};
+  const streamDir=path.join(root,"data","stream-events");
+  const spooled=fs.existsSync(streamDir)?fs.readdirSync(streamDir,{recursive:true}).map(String).filter(name=>name.endsWith(".ndjson")).flatMap(name=>fs.readFileSync(path.join(streamDir,name),"utf8").trim().split("\n").filter(Boolean).map(line=>JSON.parse(line))):[];
+  return{state:JSON.parse(fs.readFileSync(statePath,"utf8")),called:fs.existsSync(called),events:spooled};
 }
 
 describe("Gemini worker terminal stream handling",()=>{
@@ -107,5 +109,36 @@ describe("Gemini worker terminal stream handling",()=>{
   it("fails missing-transcript compression without launching the CLI",async()=>{
     const {state,called}=await runWorker("throw new Error('must not run')","/compact");
     expect(called).toBe(false);expect(state.errorCode).toBe("GEMINI_COMPACTION_FAILED");
+  });
+  it("splits assistant text at tool calls into commentary and a final answer",async()=>{
+    const {state,events}=await runWorker(`
+      const out=v=>console.log(JSON.stringify(v));
+      out({type:'init',session_id:'fixture-session',model:'auto'});
+      out({type:'message',role:'assistant',content:'Checking ',delta:true});
+      out({type:'message',role:'assistant',content:'the file.',delta:true});
+      out({type:'tool_use',tool_name:'read_file',tool_id:'t1',parameters:{file_path:'a.txt'}});
+      out({type:'tool_result',tool_id:'t1',status:'success',output:'x'});
+      out({type:'message',role:'assistant',content:'Done.',delta:true});
+      out({type:'result',status:'success'});
+    `);
+    expect(state.status).toBe("completed");expect(state.result).toBe("Done.");
+    const completed=events.filter(event=>event.type==="message_completed");
+    expect(completed.map(event=>[event.content,event.metadata?.phase])).toEqual([["Checking the file.","commentary"],["Done.","final_answer"]]);
+    expect(completed[0].itemId).not.toBe(completed[1].itemId);
+    const deltas=events.filter(event=>event.type==="message_delta");
+    expect(deltas.map(event=>event.itemId)).toEqual([completed[0].itemId,completed[0].itemId,completed[1].itemId]);
+  });
+  it("uses the last commentary as the answer when the turn ends on a tool call",async()=>{
+    const {state,events}=await runWorker(`
+      const out=v=>console.log(JSON.stringify(v));
+      out({type:'message',role:'assistant',content:'Writing it.'});
+      out({type:'tool_use',tool_name:'write_file',tool_id:'t1',parameters:{file_path:'a.txt'}});
+      out({type:'tool_result',tool_id:'t1',status:'success'});
+      out({type:'result',status:'success'});
+    `);
+    expect(state.result).toBe("Writing it.");
+    const completed=events.filter(event=>event.type==="message_completed");
+    expect(completed.map(event=>event.metadata?.phase)).toEqual(["commentary","final_answer"]);
+    expect(completed[0].itemId).toBe(completed[1].itemId);
   });
 });

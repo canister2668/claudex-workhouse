@@ -28,7 +28,7 @@ test("collaboration board session cards do not overflow the viewport", async ({ 
 
   await page.goto("/",{waitUntil:"domcontentloaded"});
   // A fresh server first asks to register the owner; complete it when shown.
-  const boardCard=page.locator(".board-card").filter({hasText:card.title}),finishOwnerSetup=page.getByRole("button",{name:"이 PC를 관리자로 등록하고 계속",exact:true});
+  const boardCard=page.getByRole("button",{name:card.title+" 열기",exact:true}),finishOwnerSetup=page.getByRole("button",{name:"이 PC를 관리자로 등록하고 계속",exact:true});
   await expect(finishOwnerSetup.or(boardCard)).toBeVisible();
   if(await finishOwnerSetup.isVisible())await finishOwnerSetup.click();
   await boardCard.click();

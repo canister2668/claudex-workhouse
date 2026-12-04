@@ -32,7 +32,11 @@ function failure(task:TaskLike):TaskFailure|null{
   return detail?{...fallback,reasonKey:null,reason:detail}:fallback;
 }
 
-export function taskOutcomeSummary(task:TaskLike,events:EventLike[]):TaskOutcome{
+type Evidence=Pick<TaskOutcome,"files"|"uploadCandidates"|"images"|"checks">;
+const evidenceByEvents=new WeakMap<EventLike[],Evidence>();
+function outcomeEvidence(events:EventLike[]):Evidence{
+  const cached=evidenceByEvents.get(events);
+  if(cached)return cached;
   const files=new Set<string>(),uploadCandidates=new Map<string,TaskOutcomeFile>(),images=new Map<string,TaskOutcomeImage>(),checks=new Map<string,TaskCheck>();
   for(const event of events){
     const changes=Array.isArray(event.metadata?.changes)?event.metadata!.changes:[];
@@ -51,8 +55,21 @@ export function taskOutcomeSummary(task:TaskLike,events:EventLike[]):TaskOutcome
       checks.set(command,{command,status:failed?"failed":passed?"passed":completed?"unverified":"running",source});
     }
   }
+  const evidence={files:[...files].slice(0,100),uploadCandidates:[...uploadCandidates.values()].slice(0,100),images:[...images.values()].slice(0,12),checks:[...checks.values()].slice(-20)};
+  evidenceByEvents.set(events,evidence);
+  return evidence;
+}
+
+const summariesByEvents=new WeakMap<EventLike[],WeakMap<TaskLike,TaskOutcome>>();
+export function taskOutcomeSummary(task:TaskLike,events:EventLike[]):TaskOutcome{
+  let summaries=summariesByEvents.get(events);
+  if(!summaries){summaries=new WeakMap();summariesByEvents.set(events,summaries);}
+  const previous=summaries.get(task);
+  if(previous)return previous;
   const modelResult=clean(task.result,500),headline=(modelResult||clean(task.error,500)).split(/(?<=[.!?。])\s/)[0];
-  return{headline,headlineKey:headline?null:"task.outcome.noSummary",headlineIsModel:Boolean(modelResult),files:[...files].slice(0,100),uploadCandidates:[...uploadCandidates.values()].slice(0,100),images:[...images.values()].slice(0,12),checks:[...checks.values()].slice(-20),failure:failure(task)};
+  const summary={headline,headlineKey:headline?null:"task.outcome.noSummary",headlineIsModel:Boolean(modelResult),...outcomeEvidence(events),failure:failure(task)};
+  summaries.set(task,summary);
+  return summary;
 }
 
 export function hasTaskOutcomeDetails(summary:TaskOutcome){

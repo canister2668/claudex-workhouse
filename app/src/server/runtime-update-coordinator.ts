@@ -11,17 +11,21 @@ export type RuntimeUpdateEvent={
 
 // Grok defaults on: xAI rejects outdated CLIs outright (HTTP 426), and the
 // CLI's own background updater is disabled for every Workhouse launch.
-export const DEFAULT_RUNTIME_AUTO_UPDATE:RuntimeAutoUpdateSettings={version:1,providers:{codex:false,claude:false,grok:true}};
-const emptyVersions=():Record<RuntimeProvider,string|null>=>({codex:null,claude:null,grok:null});
+// The Gemini CLI defaults on because its updater refuses any release that
+// breaks the Workhouse wire adapter (see gemini-cli-update.ts).
+// The Antigravity CLI defaults on: its own updater verifies each release, and
+// Workhouse launches disable the CLI's background updater.
+export const DEFAULT_RUNTIME_AUTO_UPDATE:RuntimeAutoUpdateSettings={version:1,providers:{codex:false,claude:false,grok:true,"gemini-cli":true,antigravity:true}};
+const emptyVersions=():Record<RuntimeProvider,string|null>=>({codex:null,claude:null,grok:null,"gemini-cli":null,antigravity:null});
 
 function normalizeVersions(value:unknown){
   const input=value&&typeof value==="object"?value as Record<string,unknown>:{};
-  return{codex:typeof input.codex==="string"?input.codex:null,claude:typeof input.claude==="string"?input.claude:null,grok:typeof input.grok==="string"?input.grok:null};
+  return{codex:typeof input.codex==="string"?input.codex:null,claude:typeof input.claude==="string"?input.claude:null,grok:typeof input.grok==="string"?input.grok:null,"gemini-cli":typeof input["gemini-cli"]==="string"?input["gemini-cli"]:null,antigravity:typeof input.antigravity==="string"?input.antigravity:null};
 }
 
 export function normalizeRuntimeAutoUpdate(value:unknown):RuntimeAutoUpdateSettings{
   const input=value&&typeof value==="object"?value as any:{};
-  return{version:1,providers:{codex:input?.providers?.codex===true,claude:input?.providers?.claude===true,grok:input?.providers?.grok!==false}};
+  return{version:1,providers:{codex:input?.providers?.codex===true,claude:input?.providers?.claude===true,grok:input?.providers?.grok!==false,"gemini-cli":input?.providers?.["gemini-cli"]!==false,antigravity:input?.providers?.antigravity!==false}};
 }
 
 function normalizeRecord(value:unknown):RuntimeUpdateRecord{

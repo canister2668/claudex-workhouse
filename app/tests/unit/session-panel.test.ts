@@ -58,9 +58,11 @@ describe("left session panel preference",()=>{
   it("reuses the sessions list data and keeps the chosen tab when a row opens",()=>{
     const app=web("App.svelte");
     const panel=app.slice(app.indexOf("{#snippet sessionPanel()}"),app.indexOf("{/snippet}",app.indexOf("{#snippet sessionPanel()}")));
-    expect(panel).toContain("browserRows.slice(0,SESSION_PANEL_ROW_LIMIT)");
-    expect(panel).toContain("onclick={()=>selectPanelEngine(item[0])}");
-    expect(panel).toContain("onclick={()=>selectViewTab(tab,selectPanelEngine)}");
+    expect(panel).toContain("sidebarRows.slice(0,SESSION_PANEL_ROW_LIMIT)");
+    expect(panel).toContain("applySidebarFilters(value,sidebarScope)");
+    expect(panel).toContain("applySidebarFilters(sidebarProvider,value)");
+    expect(web("SessionFilterPill.svelte")).toContain("use:dismissOnOutside");
+    expect(panel).toContain("onclick={()=>selectStatus(status)}");
     expect(panel).toContain("oninput={(event)=>updateSearchQuery(event.currentTarget.value)}");
     expect(panel).toContain('class:current={key===sessionPanelCurrent} aria-current={key===sessionPanelCurrent?"page":undefined}');
     expect(panel).toContain("onclick={()=>void openFromSessionPanel(entry)}");
@@ -71,7 +73,7 @@ describe("left session panel preference",()=>{
     expect(app).toContain("if(narrowTab)engine=task.provider;");
     expect(app).toContain("await openTask(entry.task);await tick();");
     // A native Codex session stays on screen while the panel shows another tab.
-    expect(app).toContain('hidden={engine!=="codex"&&!codexDetailOpen}><CodexSessions active={engine==="codex"||codexDetailOpen}');
+    expect(app).toContain('hidden={engine!=="codex"&&!codexDetailOpen}><CodexSessions onresetfilters={resetSessionList} active={engine==="codex"||codexDetailOpen}');
   });
 
   it("pushes the content on desktop while the header keeps its full-width row",()=>{
@@ -123,7 +125,8 @@ describe("changed files chip",()=>{
   it("sits in the task heading of both session views and opens the workspace viewer like the rail did",()=>{
     const app=web("App.svelte"),codex=web("CodexSessions.svelte");
     for(const source of [app,codex]){
-      expect(source).toContain('<span class="task-heading-tools"><ChangedFilesChip files={detailFileEntries} canOpen={detailFileCanOpen} onopen={openDetailFile}/>');
+      expect(source).toContain('{#if !compactShell}<ChangedFilesChip files={detailFileEntries} canOpen={detailFileCanOpen} onopen={openDetailFile}/>');
+      expect(source).toContain('{#if compactShell}<ChangedFilesChip files={detailFileEntries}');
       expect(source).toContain("detailFileEntries=collectChangedFiles(");
       expect(source).not.toContain("session-side-rail");
     }

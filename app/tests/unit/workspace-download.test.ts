@@ -7,7 +7,7 @@ import { DeckDatabase } from "../../src/server/db/client.js";
 import { HostWorkspaceManager } from "../../src/server/host-workspaces.js";
 import { emptyConfig } from "../../src/server/desktop-worker/config.js";
 import { resolveWorkerWorkspaceDownload } from "../../src/server/desktop-worker/workspaces.js";
-import { MAX_WORKSPACE_DOWNLOAD_BYTES } from "../../src/server/workspace-limits.js";
+const BEYOND_OLD_LIMIT=5*1024*1024*1024+1;
 
 const created:string[]=[];
 afterEach(()=>{for(const item of created.splice(0))fs.rmSync(item,{recursive:true,force:true});});
@@ -29,7 +29,7 @@ describe("workspace file download boundary",()=>{
     const x=await fixture();try{const dir=path.join(x.workspacePath,"releases");fs.mkdirSync(dir);const target=path.join(dir,"가이드.zip");fs.writeFileSync(target,"zip-content");const resolved=await x.manager.resolveWorkspaceDownload(x.workspace.id,"releases/가이드.zip");expect(resolved).toMatchObject({real:target,relative:path.join("releases","가이드.zip"),name:"가이드.zip",size:11});}finally{await x.db.close();}
   });
 
-  it("rejects absolute paths, traversal, symlinks, and oversized files while allowing explicitly selected sensitive files",async()=>{
+  it("rejects absolute paths, traversal, and symlinks, allows files of any size, and allowing explicitly selected sensitive files",async()=>{
     const x=await fixture();try{
       const outside=path.join(x.root,"outside.zip");fs.writeFileSync(outside,"outside");
       await expect(x.manager.resolveWorkspaceDownload(x.workspace.id,outside)).rejects.toMatchObject({statusCode:400});
@@ -37,11 +37,11 @@ describe("workspace file download boundary",()=>{
       const link=path.join(x.workspacePath,"outside-link.zip");fs.symlinkSync(outside,link);await expect(x.manager.resolveWorkspaceDownload(x.workspace.id,"outside-link.zip")).rejects.toMatchObject({statusCode:403});
       fs.writeFileSync(path.join(x.workspacePath,".env"),"TOKEN=secret");expect(await x.manager.resolveWorkspaceDownload(x.workspace.id,".env")).toMatchObject({relative:".env",name:".env"});
       const previouslyTooLarge=path.join(x.workspacePath,"previously-too-large.bin");fs.closeSync(fs.openSync(previouslyTooLarge,"w"));fs.truncateSync(previouslyTooLarge,100*1024*1024+1);await expect(x.manager.resolveWorkspaceDownload(x.workspace.id,"previously-too-large.bin")).resolves.toMatchObject({size:100*1024*1024+1});
-      const large=path.join(x.workspacePath,"large.bin");fs.closeSync(fs.openSync(large,"w"));fs.truncateSync(large,MAX_WORKSPACE_DOWNLOAD_BYTES+1);await expect(x.manager.resolveWorkspaceDownload(x.workspace.id,"large.bin")).rejects.toMatchObject({statusCode:413,code:"WORKSPACE_DOWNLOAD_TOO_LARGE"});
+      const large=path.join(x.workspacePath,"large.bin");fs.closeSync(fs.openSync(large,"w"));fs.truncateSync(large,BEYOND_OLD_LIMIT);await expect(x.manager.resolveWorkspaceDownload(x.workspace.id,"large.bin")).resolves.toMatchObject({size:BEYOND_OLD_LIMIT});
     }finally{await x.db.close();}
   });
 
-  it("applies the same regular-file, traversal, symlink, and size boundary on a remote Worker",()=>{
+  it("applies the same regular-file, traversal, and symlink boundary on a remote Worker without a size cap",()=>{
     const root=fs.mkdtempSync(path.join(os.tmpdir(),"claudex-workhouse-worker-download-"));created.push(root);
     const workspacePath=path.join(root,"workspace");fs.mkdirSync(workspacePath);const config=emptyConfig(),rootId="root-1",workspaceId="workspace-1";
     config.roots=[{id:rootId,displayName:"Test",canonicalPath:root,allowCreate:true,allowRegister:true,allowClone:true,allowDelete:false}];
@@ -53,7 +53,7 @@ describe("workspace file download boundary",()=>{
     expect(()=>resolveWorkerWorkspaceDownload(config,workspaceId,"outside-link.zip")).toThrow("Symbolic");
     const previouslyTooLarge=path.join(workspacePath,"previously-too-large.bin");fs.closeSync(fs.openSync(previouslyTooLarge,"w"));fs.truncateSync(previouslyTooLarge,100*1024*1024+1);
     expect(resolveWorkerWorkspaceDownload(config,workspaceId,"previously-too-large.bin")).toMatchObject({size:100*1024*1024+1});
-    const large=path.join(workspacePath,"large.bin");fs.closeSync(fs.openSync(large,"w"));fs.truncateSync(large,MAX_WORKSPACE_DOWNLOAD_BYTES+1);
-    expect(()=>resolveWorkerWorkspaceDownload(config,workspaceId,"large.bin")).toThrow("1024 MiB");
+    const large=path.join(workspacePath,"large.bin");fs.closeSync(fs.openSync(large,"w"));fs.truncateSync(large,BEYOND_OLD_LIMIT);
+    expect(resolveWorkerWorkspaceDownload(config,workspaceId,"large.bin")).toMatchObject({size:BEYOND_OLD_LIMIT});
   });
 });

@@ -59,6 +59,31 @@ export function resolveTranscriptFile(realPath: string, sessionId: string) {
   return best?best.file:expected;
 }
 
+// Tool and command output is folded away in the conversation, yet it made up
+// most of a transcript response: a dozen turns could ship 1.2MB of output
+// nobody expanded. Responses carry the head and tail (the tail is where build
+// progress reads its latest line); the full text loads on demand by outputRef.
+export const CLAUDE_TRANSCRIPT_OUTPUT_PREVIEW_BYTES=4*1024;
+const OUTPUT_PREVIEW_TYPES=new Set(["tool_completed","command_completed"]);
+const OUTPUT_PREVIEW_MARKER="\n…\n";
+export function previewTranscriptOutputs<T extends {type:string;content:string;metadata?:Record<string,unknown>}>(events:T[],limit=CLAUDE_TRANSCRIPT_OUTPUT_PREVIEW_BYTES):T[]{
+  return events.map(event=>{
+    if(!OUTPUT_PREVIEW_TYPES.has(event.type)||typeof event.metadata?.outputRef!=="string")return event;
+    const bytes=Buffer.byteLength(event.content,"utf8");
+    if(bytes<=limit)return event;
+    const buffer=Buffer.from(event.content,"utf8"),half=Math.floor(limit/2);
+    const head=buffer.subarray(0,half).toString("utf8").replace(/\uFFFD$/u,""),tail=buffer.subarray(buffer.length-half).toString("utf8").replace(/^\uFFFD/u,"");
+    return{...event,content:`${head}${OUTPUT_PREVIEW_MARKER}${tail}`,metadata:{...event.metadata,outputPreview:true,outputBytes:bytes}};
+  });
+}
+
+export function claudeTranscriptOutput(file:string,cwd:string|null,outputRef:string,turns?:number){
+  const find=(requested?:number)=>claudeTranscriptEvents(file,cwd,{turns:requested}).events.find(event=>OUTPUT_PREVIEW_TYPES.has(event.type)&&event.metadata?.outputRef===outputRef);
+  // An active session may have rolled the requested window forward since the
+  // preview was served; the widest window still holds recently shown output.
+  return find(turns)??(turns===CLAUDE_TRANSCRIPT_MAX_TURNS?undefined:find(CLAUDE_TRANSCRIPT_MAX_TURNS))??null;
+}
+
 function truncateEventContent(event:any){
   const content=typeof event.content==="string"?event.content:"",bytes=Buffer.byteLength(content,"utf8");
   if(bytes<=CLAUDE_TRANSCRIPT_EVENT_CONTENT_BYTES)return event;
@@ -132,6 +157,66 @@ function parseLines(raw:string){
   });
 }
 
+function transcriptParent(entry:any){
+  // A compaction boundary restarts the chain (parentUuid null) but keeps the
+  // logical link, so following it still reaches the turn it summarized.
+  const parent=entry?.parentUuid??entry?.logicalParentUuid;
+  return typeof parent==="string"&&parent?parent:null;
+}
+
+// Editing an earlier input resumes the session at that input's parent, so the
+// CLI appends the replacement prompt as a sibling of the original and the file
+// keeps both branches. Only the newest sibling is live: earlier siblings and
+// everything chained under them are the abandoned branch. Pruning is limited to
+// genuine prompt forks so ordinary linear sessions are returned untouched.
+export function pruneAbandonedTranscriptBranches<T extends {entry:any}>(items:T[]):T[]{
+  const promptsByParent=new Map<string,string[]>();
+  for(const item of items){
+    const entry=item.entry;if(!entry||entry.isSidechain||!userTurn(entry)||typeof entry.uuid!=="string")continue;
+    const parent=transcriptParent(entry);if(!parent)continue;
+    const siblings=promptsByParent.get(parent);if(siblings)siblings.push(entry.uuid);else promptsByParent.set(parent,[entry.uuid]);
+  }
+  const abandoned=new Set<string>();
+  for(const siblings of promptsByParent.values())if(siblings.length>1)for(const uuid of siblings.slice(0,-1))abandoned.add(uuid);
+  if(!abandoned.size)return items;
+  const byUuid=new Map<string,any>();
+  for(const item of items)if(typeof item.entry?.uuid==="string")byUuid.set(item.entry.uuid,item.entry);
+  const memo=new Map<string,boolean>();
+  const isAbandoned=(start:string)=>{
+    const path:string[]=[];let current:string|null=start,result=false;
+    while(current){
+      const known=memo.get(current);if(known!==undefined){result=known;break;}
+      if(abandoned.has(current)){result=true;break;}
+      path.push(current);
+      const entry=byUuid.get(current);if(!entry)break;
+      current=transcriptParent(entry);
+      if(path.length>byUuid.size)break;
+    }
+    for(const uuid of path)memo.set(uuid,result);
+    return result;
+  };
+  return items.filter(item=>typeof item.entry?.uuid!=="string"||!isAbandoned(item.entry.uuid));
+}
+
+export type ClaudeRewindPoint={sessionId:string;targetUuid:string;resumeAt:string|null;prompt:string;timestamp:string|null};
+
+// Resolves the chain entry a truncating resume keeps when the user prompt
+// `targetUuid` is replaced. The prompt must be a real user input on the live
+// branch; a null resumeAt means it is the first input of the session.
+export function claudeRewindPoint(file:string,targetUuid:string):ClaudeRewindPoint{
+  const fail=(message:string,code:string,statusCode=409)=>Object.assign(new Error(message),{statusCode,code});
+  let raw:string;
+  try{raw=fs.readFileSync(file,"utf8");}catch{throw fail("The Claude session transcript could not be read.","REWIND_TRANSCRIPT_UNAVAILABLE");}
+  const items=pruneAbandonedTranscriptBranches(parseLines(raw));
+  const item=items.find(candidate=>candidate.entry?.uuid===targetUuid);
+  if(!item)throw fail("The selected input is not part of the current conversation branch.","REWIND_TARGET_NOT_FOUND",404);
+  const entry=item.entry;
+  if(entry.isSidechain||!userTurn(entry))throw fail("Only a user input can be edited.","REWIND_TARGET_NOT_INPUT");
+  const content=entry.message?.content;
+  const prompt=typeof content==="string"?content:(Array.isArray(content)?content:[]).filter((part:any)=>part?.type==="text"&&typeof part.text==="string").map((part:any)=>part.text).join("\n");
+  return{sessionId:path.basename(file,path.extname(file)),targetUuid,resumeAt:transcriptParent(entry),prompt,timestamp:typeof entry.timestamp==="string"?entry.timestamp:null};
+}
+
 export function claudeTranscriptEvents(file: string, cwd: string | null, options:{turns?:number}={}):ClaudeTranscriptResult {
   const requestedTurns=Math.max(CLAUDE_TRANSCRIPT_MIN_TURNS,Math.min(CLAUDE_TRANSCRIPT_MAX_TURNS,Math.floor(options.turns??CLAUDE_TRANSCRIPT_MIN_TURNS)));
   const cacheKey=`${file}\0${cwd??""}\0${requestedTurns}`;let descriptor:number|undefined,raw="",rawStart=0,parsedWindow:ReturnType<typeof parseLines>=[],stat:fs.Stats|undefined,start=0;
@@ -151,7 +236,7 @@ export function claudeTranscriptEvents(file: string, cwd: string | null, options
     }
   } catch { transcriptCache.delete(cacheKey);return{events:[],windowBytes:0,turns:0}; }
   finally{if(descriptor!==undefined)try{fs.closeSync(descriptor);}catch{}}
-  let parsed=parsedWindow,lineLimited=false;
+  let parsed=pruneAbandonedTranscriptBranches(parsedWindow),lineLimited=false;
   if(parsed.length>CLAUDE_TRANSCRIPT_MAX_LINES){parsed=parsed.slice(-CLAUDE_TRANSCRIPT_MAX_LINES);lineLimited=true;}
   const turnIndexes=parsed.map((item,index)=>userTurn(item.entry)?index:-1).filter(index=>index>=0);
   // Preserve every complete turn already present in a partial tail when it is
@@ -211,19 +296,21 @@ export function claudeTranscriptEvents(file: string, cwd: string | null, options
     } else if (entry.type === "user") {
       if(entry.isMeta===true)continue;
       const content = entry.message?.content;
+      // The transcript UUID identifies this input for an in-place edit.
+      const inputAnchor=typeof entry.uuid==="string"&&entry.uuid?{transcriptUuid:entry.uuid}:{};
       if (typeof content === "string") {
-        if (content.trim() && !content.startsWith("<")) events.push({ type: "message", content, ...time, metadata: { role: "user" } });
+        if (content.trim() && !content.startsWith("<")) events.push({ type: "message", content, ...time, metadata: { role: "user", ...inputAnchor } });
         else if (agentToolIds.size) events.push(...claudeAgentNotificationEvents(content,agentToolByAgentId,agentToolIds,time).map(truncateEventContent));
         continue;
       }
       for (const part of Array.isArray(content) ? content : []) {
-        if (part.type === "text" && part.text?.trim() && !part.text.startsWith("<")) events.push({ type: "message", content: part.text, ...time, metadata: { role: "user" } });
+        if (part.type === "text" && part.text?.trim() && !part.text.startsWith("<")) events.push({ type: "message", content: part.text, ...time, metadata: { role: "user", ...inputAnchor } });
         else if (part.type === "tool_result") {
           const itemId=typeof part.tool_use_id==="string"?part.tool_use_id:null,command=itemId?bashCommandsByToolId.get(itemId):undefined,isError=Boolean(part.is_error),result=typeof part.content==="string"?part.content:JSON.stringify(part.content??"");
           if(itemId)bashCommandsByToolId.delete(itemId);
           if(itemId&&agentToolIds.has(itemId)){const agentEvent=claudeAgentToolResultEvent(part,entry.toolUseResult,time);if(typeof agentEvent.metadata.agentId==="string")agentToolByAgentId.set(agentEvent.metadata.agentId,itemId);events.push(truncateEventContent(agentEvent));}
-          else if(command)events.push(truncateEventContent({type:"command_completed",content:result,status:isError?"failed":"completed",toolName:"Bash",itemId,...time,metadata:{command,isError,ok:!isError,source:"provider"}}));
-          else events.push(truncateEventContent({type:"tool_completed",content:result,itemId,...time,metadata:{isError}}));
+          else if(command)events.push(truncateEventContent({type:"command_completed",content:result,status:isError?"failed":"completed",toolName:"Bash",itemId,...time,metadata:{command,isError,ok:!isError,source:"provider",...(itemId?{outputRef:itemId}:{})}}));
+          else events.push(truncateEventContent({type:"tool_completed",content:result,itemId,...time,metadata:{isError,...(itemId?{outputRef:itemId}:{})}}));
         }
       }
     } else if (entry.type === "assistant") {

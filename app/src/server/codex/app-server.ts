@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import {codexApiProviderArgs} from "../codex-billing.js";
 import fs from "node:fs";
 import path from "node:path";
 import { redactSensitiveText } from "../events.js";
@@ -265,6 +266,8 @@ export function codexAppServerArgs(env:NodeJS.ProcessEnv=process.env){
     if(bundle){const external=externalMcpForCodex(bundle);Object.assign(env,external.environment);args.unshift(...external.args);}
   }
   else{args.unshift("-c","mcp_servers={}");args.unshift("-c","project_doc_max_bytes=0");}
+  // API-credit mode: bill this app-server's turns to the OpenAI API key.
+  args.unshift(...codexApiProviderArgs(env));
   return args;
 }
 

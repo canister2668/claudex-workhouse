@@ -86,6 +86,20 @@ export function classifySessionWithThread(value:ClassifiableSession,linkedTasks:
   const own=classifyProviderSession(value,context);
   if(own!=="regular-task")return own;
   if(!value.threadId)return own;
-  const siblings=linkedTasks.filter(task=>task.threadId===value.threadId&&(!value.provider||!task.provider||task.provider===value.provider)).map(task=>classifyProviderSession(task,context));
-  return INHERITED.find(candidate=>siblings.includes(candidate))??own;
+  const siblings=threadIndex(linkedTasks).get(value.threadId)??[];
+  const inherited=siblings.filter(task=>!value.provider||!task.provider||task.provider===value.provider).map(task=>classifyProviderSession(task,context));
+  return INHERITED.find(candidate=>inherited.includes(candidate))??own;
+}
+
+// List filters classify every row against the same task array; scanning that
+// array per row made each filter pass quadratic in the session count. Task
+// arrays are replaced, never mutated, so an index per array stays valid.
+const threadIndexes=new WeakMap<readonly ClassifiableSession[],Map<string,ClassifiableSession[]>>();
+function threadIndex(rows:readonly ClassifiableSession[]){
+  let index=threadIndexes.get(rows);
+  if(index)return index;
+  index=new Map();
+  for(const row of rows){if(!row.threadId)continue;const group=index.get(row.threadId);if(group)group.push(row);else index.set(row.threadId,[row]);}
+  threadIndexes.set(rows,index);
+  return index;
 }

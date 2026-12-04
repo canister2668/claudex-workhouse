@@ -22,7 +22,43 @@ function section(text:string,start:RegExp,ends:RegExp[]){
   for(const end of ends){const candidate=end.exec(rest);if(candidate)finish=Math.min(finish,from+candidate.index);}
   return text.slice(from,finish);
 }
+/** Per-model weekly windows such as "Current week (Fable)". */
+function modelWeeks(text:string){
+  const weeks:{label:string;utilization:number;resets_at:null;reset_label:string|null}[]=[],seen=new Set<string>();
+  for(const match of text.matchAll(/Current week\s*\((?!all models)([^)]+)\)/gi)){
+    const label=match[1].trim().replace(/\s+only$/i,"");
+    if(!label||seen.has(label.toLowerCase()))continue;
+    const rest=text.slice((match.index??0)+match[0].length);let finish=rest.length;
+    for(const end of[/Current week\b/i,/What's contributing/i,/Usage credits/i]){const candidate=end.exec(rest);if(candidate)finish=Math.min(finish,candidate.index);}
+    const body=rest.slice(0,finish),pct=percentage(body);
+    if(pct===null)continue;
+    seen.add(label.toLowerCase());
+    weeks.push({label,utilization:pct,resets_at:null,reset_label:resetLabel(body)});
+  }
+  return weeks;
+}
+const REFRESHING=/Refreshing…|Refreshing\.\.\./gi,BREAKDOWN_DONE=/Usage credits|Per-model breakdown unavailable|What's contributing/i;
+/** Claude Code 2.1.3xx paints cached limits, then "Refreshing…", then the
+ * refreshed list that carries the per-model weekly rows. */
+function refreshedTail(text:string){
+  const matches=[...text.matchAll(REFRESHING)],last=matches.at(-1);
+  return last?text.slice((last.index??0)+last[0].length):null;
+}
+export function usageComplete(text:string){
+  const tail=refreshedTail(text);
+  return BREAKDOWN_DONE.test(tail??text);
+}
 export function parseClaudeUsage(text:string){
+  const tail=refreshedTail(text),result=parseUsageScreen(text);
+  if(tail===null)return result;
+  const refreshed=parseUsageScreen(tail);
+  if(refreshed.seven_day!==null)result.seven_day=refreshed.seven_day;
+  if(refreshed.five_hour!==null)result.five_hour=refreshed.five_hour;
+  if(refreshed.model_weeks.length)result.model_weeks=refreshed.model_weeks;
+  result.ok=result.five_hour!==null||result.seven_day!==null;
+  return result;
+}
+function parseUsageScreen(text:string){
   const current=section(text,/Current session\b/i,[/Current week\b/i]);
   const weekly=section(text,/Current week\s*\(all models\)/i,[/Current week\s*\((?!all models)[^)]+\)/i,/What's contributing/i,/Usage credits/i]);
   const currentPct=percentage(current),weeklyPct=percentage(weekly),plan=/\bClaude\s+(Free|Pro|Max|Team|Enterprise)\b/.exec(text);
@@ -31,11 +67,15 @@ export function parseClaudeUsage(text:string){
     source:"claude-cli-usage",
     plan:plan?plan[1]:null,
     five_hour:currentPct===null?null:{utilization:currentPct,resets_at:null,reset_label:resetLabel(current)},
-    seven_day:weeklyPct===null?null:{utilization:weeklyPct,resets_at:null,reset_label:resetLabel(weekly)}
+    seven_day:weeklyPct===null?null:{utilization:weeklyPct,resets_at:null,reset_label:resetLabel(weekly)},
+    model_weeks:modelWeeks(text)
   };
 }
 
 const RATE_LIMIT=/Usage endpoint is rate limited/i;
+// Upper bound on waiting for the refreshed per-model rows after the first
+// percentage renders; the refresh measured a few seconds on this host.
+const USAGE_SETTLE_MS=15_000,USAGE_QUICK_SETTLE_MS=3000;
 const sleep=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
 
 /** The CLI environment every screen probe uses: no updater, no colour, and no
@@ -53,6 +93,7 @@ export async function probeClaudeUsage(binary:string,cwd:string,options:{termina
   const terminal=(options.terminal??startTerminal)({binary:path.resolve(binary),args:PROBE_ARGS,cwd:path.resolve(cwd),env:probeEnvironment(100,40),cols:100,rows:40});
   let started=Date.now(),trusted=false,importsAnswered=false,usageSent=false,exitSent=false,rateLimited=false,retries=0,retryAt=0;
   let result:ReturnType<typeof parseClaudeUsage>|null=null;
+  let firstOkAt:number|null=null;
   try{
     while(Date.now()-started<limit){
       await terminal.settle(250);
@@ -75,7 +116,11 @@ export async function probeClaudeUsage(binary:string,cwd:string,options:{termina
         const candidate=parseClaudeUsage(text);
         if(candidate.ok){
           result=candidate;
-          if(!exitSent){terminal.write("\x1b");await sleep(150);terminal.write("/exit\r");exitSent=true;}
+          firstOkAt??=Date.now();
+          // The screen renders progressively; leaving at the first percentage
+          // can drop the per-model weekly rows below it.
+          const complete=usageComplete(text)||Date.now()-firstOkAt>(refreshedTail(text)===null?USAGE_QUICK_SETTLE_MS:USAGE_SETTLE_MS);
+          if(!exitSent&&complete){terminal.write("\x1b");await sleep(150);terminal.write("/exit\r");exitSent=true;}
         }
         if(exitSent&&Date.now()-started>2000)break;
       }

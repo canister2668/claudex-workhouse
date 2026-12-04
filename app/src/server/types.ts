@@ -105,6 +105,9 @@ export interface CreateTaskInput {
   googleSearchMode?: "off" | "auto" | "always";
   workChainId?: string | null;
   boardRole?: "implementer" | "revision" | null;
+  // Codex only: drop history from `beforeTurnId` on (in place, or on a fork)
+  // before the prompt runs. Agent file changes are not reverted.
+  rewind?: { beforeTurnId: string; branch: boolean } | null;
 }
 
 export interface ExecutionHost {

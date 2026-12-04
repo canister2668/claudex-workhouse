@@ -51,8 +51,10 @@ test("keeps the final live output when a terminal Codex snapshot is stale",async
   const conversation=page.locator(".conversation");
   const statusBadge=page.locator(".work-status-badge");
   await expect(statusBadge).toBeVisible();
-  await expect(statusBadge).toContainText(/(?:주간 사용률|Weekly usage) 58%/);
-  if((page.viewportSize()?.width??0)>=761)await statusBadge.click();
+  const quota=statusBadge.locator(".live-quota");
+  await expect(quota).toHaveText(/^(?:할당량|Quota) 58%$/);
+  await expect(quota).toHaveAttribute("title",/^(?:주간 사용률|Weekly usage) 58%$/);
+  await expect(statusBadge).toHaveAttribute("aria-expanded","false");
   await expect(page.locator(".work-status-panel")).toHaveCount(0);
   await conversation.evaluate(element=>{element.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true}));element.scrollTop=Math.min(420,Math.max(0,element.scrollHeight-element.clientHeight-120));element.dispatchEvent(new Event("scroll"));});
   const readingPosition=await conversation.evaluate(element=>element.scrollTop);
@@ -74,7 +76,9 @@ test("keeps the final live output when a terminal Codex snapshot is stale",async
   await expect(statusPanel.locator(".provider-quota")).toContainText(/주간 할당량|Weekly Quota/);
   await expect(statusPanel.locator(".provider-quota")).toContainText("58%");
   await expect(statusPanel.locator(".context-window-card")).toHaveCount(0);
-  await expect(statusPanel.getByText("최종 결과 아래에 나오면 안 되는 작업 과정",{exact:true})).toHaveCount(1);
+  const commentary=conversation.getByText("최종 결과 아래에 나오면 안 되는 작업 과정",{exact:true});
+  await expect(page.getByText("최종 결과 아래에 나오면 안 되는 작업 과정",{exact:true})).toHaveCount(1);
+  expect(await commentary.evaluate((element,answer)=>Boolean(element.compareDocumentPosition(answer as Node)&Node.DOCUMENT_POSITION_FOLLOWING),await finalOutput.elementHandle())).toBe(true);
   await expect(page.getByText("브라우저에서 반드시 남아야 하는 최종 출력",{exact:true})).toHaveCount(1);
   await expect(statusPanel.getByText("브라우저에서 반드시 남아야 하는 최종 출력",{exact:true})).toHaveCount(0);
   expect(await finalOutput.evaluate(element=>Boolean(element.closest(".work-status-panel")))).toBe(false);

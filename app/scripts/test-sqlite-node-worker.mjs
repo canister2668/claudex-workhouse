@@ -13,6 +13,7 @@ const result=spawnSync(process.execPath,[vitest,"run",
   "tests/integration/quota-task-reservations.test.ts",
   "tests/integration/release-state.test.ts",
   "tests/integration/task-recovery.test.ts",
+  "tests/unit/db-write-efficiency.test.ts",
   "--maxWorkers=1","--testTimeout=60000","--hookTimeout=60000"
 ],{
   cwd:process.cwd(),

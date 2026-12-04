@@ -43,7 +43,10 @@ type FileEventLike={type:string;metadata?:Record<string,unknown>|null};
 
 // Sums +/- per path over the session's file events. A path reported against
 // two different bases cannot be opened safely, so it becomes unresolved.
+const filesByEvents=new WeakMap<readonly FileEventLike[],ChangedFileEntry[]>();
 export function collectChangedFiles(events:readonly FileEventLike[]):ChangedFileEntry[]{
+  const cached=filesByEvents.get(events);
+  if(cached)return cached;
   const files=new Map<string,{add:number;del:number;pathBase:ChangedFilePathBase}>();
   for(const event of events){
     if(event.type!=="file_change_started"&&event.type!=="file_change_completed")continue;
@@ -54,5 +57,7 @@ export function collectChangedFiles(events:readonly FileEventLike[]):ChangedFile
     if(current.pathBase!==pathBase)current.pathBase="unresolved";
     files.set(path,current);
   }
-  return[...files].map(([path,stats])=>({path,...stats}));
+  const entries=[...files].map(([path,stats])=>({path,...stats}));
+  filesByEvents.set(events,entries);
+  return entries;
 }

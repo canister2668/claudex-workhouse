@@ -47,10 +47,6 @@ export function popoverPlacement(
   return{left,top,maxHeight,side};
 }
 
-export function defaultSessionHeadingCollapsed(viewportWidth:number){
-  return Number.isFinite(viewportWidth)&&viewportWidth<=PHONE_MAX_WIDTH;
-}
-
 export function keyboardInset(
   layoutHeight:number,
   viewportHeight:number,

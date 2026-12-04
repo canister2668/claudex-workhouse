@@ -1,21 +1,26 @@
 <script lang="ts">
   import { Activity, ArrowRightLeft, Bot, EllipsisVertical, FileText, GitBranch, GitPullRequest, Check, ChevronDown, ChevronLeft, ChevronUp, CircleAlert, Clipboard, Clock3, CloudOff, Gauge, Globe, House, KanbanSquare, Link2, LoaderCircle, MessagesSquare, PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, Search, Send, Settings, SlidersHorizontal, Square, SquareTerminal, Trash2, X, Zap } from "@lucide/svelte";
+  import { Inbox } from "@lucide/svelte";
   import { onDestroy, onMount, tick } from "svelte";
   import { type AgentEvent } from "./events";
+  import { eventsBeforeInput, type InputRewindAnchor, type InputRewindMode } from "./input-rewind";
   import { pageBlock } from "./pager";
   import CodexSessions from "./CodexSessions.svelte";
   import Conversation from "./Conversation.svelte";
+  import { ArrowUp } from "@lucide/svelte";
   import AttachBar, { type Attachment } from "./AttachBar.svelte";
   import AgentAvatarDock from "./AgentAvatarDock.svelte";
   import TonePresetSheet from "./TonePresetSheet.svelte";
-  import { buildSay } from "./create-summary";
+  import ComposerSettings from "./ComposerSettings.svelte";
   import { emptyGlobalModelSettings, normalizeGlobalModelSettings, normalizeModelCandidates, type GlobalModelEntry, type GlobalModelSettings } from "./global-model-shape";
   import { activeAgentStatus, activeSessions, avatarSessionRows, chooseProviderRecent, prioritizeCollaborationStatus, recentTerminalSessions, taskForRecentSession, type AgentRecentSession, type AgentRecentStatus, type CollaborationRecentStatuses } from "./agent-status";
   import { connectedParticipants, creationBlockReason, fallbackProvider, participantList, providerAvailability, providerAvailabilityPhase, providerConnected, type ProviderAvailability } from "./provider-availability";
-  import { effortLabel, modelLabel, permissionLabel as permLabel, relativeTime as ago, shortId, statusLabel } from "./session-ui";
+  import { compactModelLabel, effortLabel, modelLabel, permissionLabel as permLabel, relativeTime as ago, shortId, statusLabel } from "./session-ui";
   import SessionBadges from "./SessionBadges.svelte";
   import SessionModelBadges from "./SessionModelBadges.svelte";
   import SessionActivityStrip from "./SessionActivityStrip.svelte";
+  import SessionListState from "./SessionListState.svelte";
+  import SessionFilterPill from "./SessionFilterPill.svelte";
   import TaskLivenessPanel from "./TaskLivenessPanel.svelte";
   import CollaborationBoardPanel from "./CollaborationBoardPanel.svelte";
   import CollaborationBoardPage from "./CollaborationBoardPage.svelte";
@@ -25,7 +30,7 @@
   import { canApplyLiveSnapshot, canApplySnapshotStatus, liveRowsForTask, liveSnapshotSequence, mergeLiveEvents, mergeTerminalSnapshot } from "./live-events";
   import { shouldSubmitOnEnter } from "./input-submit";
   import SessionSettingsFields from "./SessionSettingsFields.svelte";
-  import { currentViewportBand, defaultSessionHeadingCollapsed, installKeyboardInset, popoverPlacement } from "./mobile-viewport";
+  import { currentViewportBand, installKeyboardInset, popoverPlacement } from "./mobile-viewport";
   import { dismissOnOutside } from "./outside-dismiss";
   import { applyChromePhase, bottomChromeProgress, chromeCollapse, chromeSlide, chromeVisible, configureImmersiveChrome, immersiveChromeEnabled, revealImmersiveChrome, IMMERSIVE_END_HEADING_MIN_HEIGHT, setChromeBlocking, updateChromeDistance } from "./immersive-chrome";
   import { shouldAutoFoldSessionChrome } from "./scroll-navigation";
@@ -34,6 +39,9 @@
   import ClaudeCloudSessions from "./ClaudeCloudSessions.svelte";
   import ProjectWorkspaceSettings from "./ProjectWorkspaceSettings.svelte";
   import WorkspaceViewer from "./WorkspaceViewer.svelte";
+  import EmbeddedAppViewer from "./EmbeddedAppViewer.svelte";
+  import EmbeddedAppIcon from "./EmbeddedAppIcon.svelte";
+  import { normalizeEmbeddedApps, type EmbeddedAppInfo } from "./embedded-apps";
   import type { WorkspaceViewerLayoutState } from "./workspace-viewer-layout";
   import GitSettings from "./GitSettings.svelte";
   import McpServerSettings from "./McpServerSettings.svelte";
@@ -57,13 +65,14 @@
   import { acknowledgeDangerFullAccess, dangerFullAccessAcknowledged, requestDangerFullAccessAcknowledgement } from "./danger-confirmation";
   import CollaborationTimeline from "./CollaborationTimeline.svelte";
   import ConversationDocumentManager from "./ConversationDocumentManager.svelte";
+  import SharedComposer from "./SharedComposer.svelte";
   import MessageQueue from "./MessageQueue.svelte";
   import { newestSessionItems } from "./session-browser";
   import { sessionSearchMatch, type SessionSearchMatch } from "./session-search";
   import { DEFAULT_CHARACTERS, TONE_PRESETS, type CharacterSettings, type TonePreset } from "./character-settings";
   import { avatarDisplayMode } from "./provider-name-mark";
   import { requestJson, type ApiRequestOptions } from "./api-client";
-  import ClaudeBillingToggle from "./ClaudeBillingToggle.svelte";
+  import BillingToggle from "./BillingToggle.svelte";
   import { claudeFastModeModel } from "./claude-fast-mode";
   import SpeedCostNotice from "./SpeedCostNotice.svelte";
   import { applyIndependentRegion, summarizeLoaderFailures, type LoaderFailure } from "./independent-loader";
@@ -98,7 +107,8 @@
   import Menu from "./ui/Menu.svelte";
   import ChangedFilesChip from "./ChangedFilesChip.svelte";
   import { collectChangedFiles, readSessionPanelOpen, sessionPanelAvailable, SESSION_PANEL_ROW_LIMIT, writeSessionPanelOpen, type ChangedFileEntry } from "./session-panel";
-  import Switch from "./ui/Switch.svelte";
+  import { ChevronRight, FolderGit2, Server, TriangleAlert } from "@lucide/svelte";
+  import Button from "./ui/Button.svelte";
   import ModelPicker from "./ModelPicker.svelte";
   import SettingsView from "./settings/SettingsView.svelte";
   import GeneralDisplayPage from "./settings/GeneralDisplayPage.svelte";
@@ -137,22 +147,33 @@
   $: tasks=$taskState;
   let projects: Project[] = [];
   let hosts:Host[]=[];let workspaces:Workspace[]=[];let workspaceViewer:WorkspaceViewerContext|null=null,workspaceViewerLayout:WorkspaceViewerLayoutState={layout:"window",reversed:false};
+  // Operator-registered local apps (embedded-apps.json) open in the same frame layouts as the file viewer.
+  let embeddedApps:EmbeddedAppInfo[]=[],embeddedApp:EmbeddedAppInfo|null=null;
+  $: viewerOpen=Boolean(workspaceViewer)||Boolean(embeddedApp);
   let vscodeContext:VscodeContext|null=null;
   let selected: Task | null = null;
   let collaborationBoardOpen=false;let collaborationBoardInitialCardId:string|null=null;let collaborationBoardCardIds=new Set<string>();
+  type AssistIndex=Pick<Collaboration,"id"|"mode"|"title"|"status"|"sourceTaskId"|"workChainId"|"updatedAt">;
+  let assists:AssistIndex[]=[];
+  let collaborationListVersion="";
+  function applyCollaborationList(data:{unchanged?:boolean;version?:string;collaborations?:Collaboration[];assists?:AssistIndex[]}){
+    if(data.unchanged||!data.collaborations)return;
+    collaborations=data.collaborations;
+    assists=data.assists??[];
+    collaborationListVersion=data.version??"";
+  }
   let collaborations:Collaboration[]=[];let conversationDocuments:ConversationDocument[]=[];let conversationDocumentsOpen=false;let conversationDocumentDeleting="";let selectedCollaboration:string|null=null;let selectedAssistId:string|null=null;
   let quotaReservations:QuotaReservation[]=[];let reservationBusy:string|null=null;let reservationFocusId:string|null=null;
   let contextRequestBusy=false;
   let renameEditing=false;let renameTitle="";let renameSaving=false;
-  const defaultHeadingCollapsed=()=>defaultSessionHeadingCollapsed(typeof window==="undefined"?Number.POSITIVE_INFINITY:window.innerWidth);
-  let headingCollapsed=defaultHeadingCollapsed();
+  let headingCollapsed=false;
   let outcomeMobileExpanded=false;let outcomeMobileDismissed=false;let outcomeTaskKey="";
   // Wide screens lost the rail copy of the result; it now opens in place from
   // the work-status card or the heading menu, and closes with its own button.
   let outcomeDesktopOpen=false;
   let pullRequestOpen=false;
   let headingKey="";
-  $: {const nextHeadingKey=selected?.threadId??selected?.id??"";if(nextHeadingKey!==headingKey){headingKey=nextHeadingKey;headingCollapsed=defaultHeadingCollapsed();renameEditing=false;}}
+  $: {const nextHeadingKey=selected?.threadId??selected?.id??"";if(nextHeadingKey!==headingKey){headingKey=nextHeadingKey;headingCollapsed=false;renameEditing=false;}}
   $: {const nextOutcomeTaskKey=selected?.id??"";if(nextOutcomeTaskKey!==outcomeTaskKey){outcomeTaskKey=nextOutcomeTaskKey;outcomeMobileExpanded=false;outcomeMobileDismissed=false;outcomeDesktopOpen=false;}}
   let coarsePointer=typeof window!=="undefined"&&window.matchMedia("(pointer:coarse)").matches;
   let viewportWidth=typeof window==="undefined"?Number.POSITIVE_INFINITY:window.innerWidth;
@@ -178,7 +199,7 @@
   let sessionPanelOpen=readSessionPanelOpen(typeof localStorage==="undefined"?null:localStorage,viewportWidth);
   function toggleSessionPanel(){sessionPanelOpen=!sessionPanelOpen;writeSessionPanelOpen(localStorage,sessionPanelOpen);}
   $: sessionsListView=!selected&&!selectedCollaboration&&!codexDetailOpen&&!overviewOpen&&!collaborationBoardOpen&&!overlayViewOpen;
-  $: sessionPanelUsable=sessionPanelAvailable({compactShell,settingsOpen:globalOpen,viewerSplit:Boolean(workspaceViewer)&&(workspaceViewerLayout.layout==="columns"||workspaceViewerLayout.layout==="rows"),sessionsListView});
+  $: sessionPanelUsable=sessionPanelAvailable({compactShell,settingsOpen:globalOpen,viewerSplit:viewerOpen&&(workspaceViewerLayout.layout==="columns"||workspaceViewerLayout.layout==="rows"),sessionsListView});
   $: sessionPanelShown=sessionPanelOpen&&sessionPanelUsable;
   // A native Codex session renders without `selected`; remember the row that opened it.
   let sessionPanelCodexKey="";
@@ -219,30 +240,6 @@
     filtersOpen=true;
     requestAnimationFrame(()=>{try{filtersMenu?.showPopover();}catch{}filtersStyle=placeSheet(filtersTrigger,filtersMenu,360);});
   }
-  // The phone session actions grew past what one row can hold, and every
-  // arrangement that kept them all on screen either cut a label, hid the last
-  // button, or spent three rows of the drawer on actions nobody takes twice a
-  // session. Stop is the exception: it is the one action with a deadline, so it
-  // stays a single tap while the rest move behind the same overflow sheet the
-  // topbar already uses.
-  let sessionMenuOpen=false,sessionMenuStyle="",sessionMenuTrigger:HTMLButtonElement|undefined,sessionMenu:HTMLDivElement|undefined;
-  function placeSessionMenu(){
-    if(!sessionMenuTrigger||!sessionMenu)return;
-    const band=currentViewportBand(),rect=sessionMenuTrigger.getBoundingClientRect();
-    const width=Math.min(280,Math.max(200,band.width-24));
-    const spot=popoverPlacement({top:rect.top,bottom:rect.bottom,left:rect.left},{width,height:sessionMenu.scrollHeight},band);
-    sessionMenuStyle=`left:${spot.left}px;top:${spot.top}px;width:${width}px;max-height:${spot.maxHeight}px`;
-  }
-  const runAndCloseSessionMenu=(run:()=>void)=>{closeSessionMenu();run();};
-  function closeSessionMenu(){if(!sessionMenuOpen)return;sessionMenuOpen=false;try{sessionMenu?.hidePopover();}catch{}}
-  function toggleSessionMenu(){
-    if(sessionMenuOpen)return closeSessionMenu();
-    sessionMenuOpen=true;
-    requestAnimationFrame(()=>{try{sessionMenu?.showPopover();}catch{}placeSessionMenu();});
-  }
-  // Leaving the session, or losing the row to the reading slide, must not strand
-  // an open sheet pointing at a button that is no longer there.
-  $: if(!selected||bottomChromeHidden)closeSessionMenu();
   function closeOverflow(){if(!overflowOpen)return;overflowOpen=false;try{overflowMenu?.hidePopover();}catch{}}
   function toggleOverflow(){
     if(overflowOpen)return closeOverflow();
@@ -298,9 +295,9 @@
   let avatarSessionsError:Record<ProviderId,boolean>={codex:false,claude:false,grok:false,antigravity:false,deepseek:false,ollama:false};
   let avatarCompleted:Record<ProviderId,AgentRecentSession[]>={codex:[],claude:[],grok:[],antigravity:[],deepseek:[],ollama:[]};
   let avatarActive:Record<ProviderId,AgentRecentSession[]>={codex:[],claude:[],grok:[],antigravity:[],deepseek:[],ollama:[]};
-  let engine: "all"|"conversation"|"collaboration-work"|"conversation-linked"|ProviderId = "all";
+  type SessionEngine="all"|"conversation"|"collaboration-work"|"conversation-linked"|ProviderId;
+  let engine:SessionEngine="all";
   let overviewOpen=liveWorkRedesignEnabled();
-  let overviewExpandedTaskId:string|null=null;
   let codexMounted=false;
   $: if(engine==="codex")codexMounted=true;
   let statusFilter: ""|"active"|"waiting"|"done"|"failed" = "";
@@ -376,6 +373,40 @@
   // Passing every input keeps the chips in sync; the markup used to call
   // activeFilterChips() bare, which never re-ran, so 필터 지우기 looked broken.
   $: filterChips=activeFilterChips(engine,currentStatus,codexProjectFilter,codexSourceFilter,codexOwnershipFilter,codexModelFilter,hostFilter,workspaceFilter,ownershipFilter,sourceFilter,chainFilter,workspaces,projects,hosts,$t);
+  const sidebarStatuses=["","active","waiting","failed"] as const;
+  const sidebarStatusLabels={"":"sessions.viewTab.all",active:"sessions.shortRunning",waiting:"sessions.shortWaiting",failed:"sessions.viewTab.failed"} as const;
+  type SidebarScope="all"|"collaboration-work"|"conversation-linked"|"solo";
+  type SidebarProvider="all"|ProviderId;
+  let sidebarProvider:SidebarProvider="all",sidebarScope:SidebarScope="all";
+  let lastSidebarEngine:SessionEngine="all";
+  const sidebarProviderOrder:ProviderId[]=["claude","codex","antigravity","grok","deepseek","ollama"];
+  function followSessionEngine(next:typeof engine){
+    if(lastSidebarEngine===next)return;
+    lastSidebarEngine=next;
+    sidebarProvider=sidebarProviderOrder.includes(next as ProviderId)?next as ProviderId:"all";
+    sidebarScope=next==="collaboration-work"||next==="conversation-linked"?next:"all";
+  }
+  $: followSessionEngine(engine);
+  function applySidebarFilters(provider:SidebarProvider,scope:SidebarScope){
+    sidebarProvider=provider;
+    sidebarScope=scope;
+    const next=scope==="collaboration-work"||scope==="conversation-linked"?scope:provider;
+    const status=currentStatus;
+    lastSidebarEngine=next;
+    selectPanelEngine(next);
+    selectStatus(status);
+  }
+  $: sidebarFilterCount=Number(sidebarProvider!=="all")+Number(sidebarScope!=="all")+Number(Boolean(currentStatus))+filterChips.filter(chip=>chip.id!=="status").length+Number(Boolean(query.trim()));
+  function resetSessionList(){
+    clearAllFilters();
+    updateSearchQuery("");
+    searchOpen=false;
+    statusFilter="";
+    codexStatus="";
+    sidebarProvider="all";
+    sidebarScope="all";
+    selectPanelEngine("all");
+  }
   function clearAllFilters(){hostFilter="";workspaceFilter="";ownershipFilter="";sourceFilter="";chainFilter="";codexProjectFilter="";codexSourceFilter="";codexOwnershipFilter="";codexModelFilter="";if(currentStatus==="done")selectStatus("");}
   $: sessionEngineTabs=[["all",$t("nav.all")],["collaboration-work",$t("nav.collaborationWork")],["conversation-linked",$t("nav.linkedSessions")],["codex","Codex"],["claude","Claude"],["grok","Grok"],["antigravity","Gemini"],["deepseek","DeepSeek"],["ollama","Ollama"]] as Array<[typeof engine,string]>;
   const groupBrowserItems=(entries:BrowserListItem[])=>groupSessions(entries.map(entry=>({status:entry.kind==="task"?entry.task.status:entry.collaboration.status,updatedAt:entry.updatedAt,entry})));
@@ -403,7 +434,7 @@
     finally{quotaLoading=false;}
   }
   async function loadQuotaReservations(){const data=await api("/api/quota-reservations",{}, {caller:"App.quotaReservations"});quotaReservations=data.reservations??[];}
-  const quotaPeak = () => Math.max(quota?.claude?.fiveHour?.pct ?? 0, quota?.claude?.sevenDay?.pct ?? 0, quota?.codex?.fiveHour?.pct ?? 0, quota?.codex?.sevenDay?.pct ?? 0, ...(quota?.codex?.modelPools??[]).flatMap((pool:any)=>[pool?.fiveHour?.pct??0,pool?.sevenDay?.pct??0]), quota?.grok?.fiveHour?.pct ?? 0, quota?.grok?.sevenDay?.pct ?? 0, quota?.antigravity?.fiveHour?.pct ?? 0, quota?.antigravity?.sevenDay?.pct ?? 0, quota?.ollama?.fiveHour?.pct ?? 0, quota?.ollama?.sevenDay?.pct ?? 0);
+  const quotaPeak = () => Math.max(quota?.claude?.fiveHour?.pct ?? 0, quota?.claude?.sevenDay?.pct ?? 0, quota?.codex?.fiveHour?.pct ?? 0, quota?.codex?.sevenDay?.pct ?? 0, ...[...(quota?.codex?.modelPools??[]),...(quota?.claude?.modelPools??[]),...(quota?.antigravity?.modelPools??[])].flatMap((pool:any)=>[pool?.fiveHour?.pct??0,pool?.sevenDay?.pct??0]), quota?.grok?.fiveHour?.pct ?? 0, quota?.grok?.sevenDay?.pct ?? 0, quota?.antigravity?.fiveHour?.pct ?? 0, quota?.antigravity?.sevenDay?.pct ?? 0, quota?.ollama?.fiveHour?.pct ?? 0, quota?.ollama?.sevenDay?.pct ?? 0);
   const quotaPct=(value:unknown)=>typeof value==="number"&&Number.isFinite(value)?formatQuotaPercentage(value,$locale):"?";
   const barClass = (pct:number|null) => (pct??0) >= 90 ? "crit" : (pct??0) >= 70 ? "warn" : "ok";
   const fmtReset = (iso:string|null,label?:string|null) => {
@@ -455,8 +486,9 @@
   let claudeEfforts:Array<{id:string;displayName:string}>=[...COMPATIBLE_REASONING_EFFORTS];
   type ClaudeModelTransition={scope:string;from:string;to:string;fromName:string;toName:string};
   let claudeCatalogLoading=true;let claudeCatalogRefreshing=false;let codexCatalogRefreshing=false;let providerCatalogRefreshing:Partial<Record<ProviderId,boolean>>={};let claudeCatalogMeta:ClaudeCatalogMeta|null=null;let claudeModelTransitions:ClaudeModelTransition[]=[];
-  type RuntimeStatus={provider:ProviderId;name:string;current:string|null;latest:string|null;updateAvailable:boolean|null;managed:boolean;source:string;checkedAt:string|null;canUpdate:boolean;checksum:string|null;checksumSource?:"package"|"binary"|null;fault?:string|null;management:"managed"|"external"|"api";dependsOn:"codex"|"claude"|null;configured:boolean|null};
-  type RuntimeAutoUpdateSettings={version:1;providers:Record<"codex"|"claude"|"grok",boolean>};
+  type RuntimeStatus={provider:ProviderId|"gemini-cli";name:string;current:string|null;latest:string|null;updateAvailable:boolean|null;managed:boolean;source:string;checkedAt:string|null;canUpdate:boolean;checksum:string|null;checksumSource?:"package"|"binary"|null;fault?:string|null;management:"managed"|"external"|"api";dependsOn:"codex"|"claude"|null;configured:boolean|null};
+  type UpdatableRuntime="codex"|"claude"|"grok"|"gemini-cli"|"antigravity";
+  type RuntimeAutoUpdateSettings={version:1;providers:Record<UpdatableRuntime,boolean>};
   type ApplicationUpdateStatus={state:string;current:{version:string;installMethod:string};target:{version:string;publishedAt:string;manifestSha256:string;keyId:string}|null;updateAvailable:boolean;reason:string|null;blockers:Array<{kind:string;id:string;status:string}>;recentAttempts:Array<{id:string;state:string;sourceVersion:string;targetVersion:string;rollbackPerformed:boolean;error:string|null;updatedAt:string}>};
   type AvatarNoticeAction={type:"open-provider-models";provider:ProviderId};
   type RuntimeAvatarNotice={key:string;emotion:string;line:string;statusLine:string;action?:AvatarNoticeAction};
@@ -472,9 +504,9 @@
     {provider:"antigravity",name:"Gemini Antigravity CLI",management:"external"},{provider:"grok",name:"Grok CLI",management:"external"},
     {provider:"deepseek",name:"DeepSeek",management:"api"},{provider:"ollama",name:"Ollama Cloud",management:"api"},
   ];
-  let runtimeBusy:"check"|"codex"|"claude"|"grok"|null=null;
-  let runtimeSettingsBusy:"codex"|"claude"|"grok"|null=null;
-  let runtimeAutoUpdate:RuntimeAutoUpdateSettings={version:1,providers:{codex:false,claude:false,grok:true}};
+  let runtimeBusy:"check"|UpdatableRuntime|null=null;
+  let runtimeSettingsBusy:UpdatableRuntime|null=null;
+  let runtimeAutoUpdate:RuntimeAutoUpdateSettings={version:1,providers:{codex:false,claude:false,grok:true,"gemini-cli":true,antigravity:true}};
   let runtimeAvatarNotices:Partial<Record<ProviderId,RuntimeAvatarNotice>>={};
   let runtimeNoticeQueues:Partial<Record<ProviderId,RuntimeAvatarNotice[]>>={};
   const runtimeNoticeTimers:Partial<Record<ProviderId,ReturnType<typeof setTimeout>>>={};
@@ -493,12 +525,12 @@
   const authStreams:Partial<Record<ConnectionAuthProvider,EventSource>>={};
   const authWindows:Partial<Record<ConnectionAuthProvider,Window>>={};
   const AUTH_TERMINAL=new Set<AuthAttempt["state"]>(["completed","failed","cancelled","timeout"]);let authPollTimer:ReturnType<typeof setInterval>|null=null;let authPollBusy=false;
-  const runtimeFor=(provider:"codex"|"claude"|"grok")=>runtimes.find(item=>item.provider===provider);
+  const runtimeFor=(provider:UpdatableRuntime)=>runtimes.find(item=>item.provider===provider);
   const accountFor=(provider:ConnectionAuthProvider)=>providerAccounts.find(item=>item.provider===provider);
   // One source of truth for "may this provider take new work": the connection
   // snapshot. Session history no longer keeps a provider in any creation path,
   // while the session list and session detail stay reachable for every provider.
-  $: runtimeCards=RUNTIME_CARD_PROVIDERS.map(card=>runtimes.find(item=>item.provider===card.provider)??({provider:card.provider,name:card.name,current:null,latest:null,updateAvailable:null,managed:false,source:"",checkedAt:null,canUpdate:false,checksum:null,management:card.management,dependsOn:card.management==="api"?"claude":null,configured:null} satisfies RuntimeStatus));
+  $: runtimeCards=RUNTIME_CARD_PROVIDERS.map(card=>(runtimes.find(item=>item.provider===card.provider) as (RuntimeStatus&{provider:ProviderId})|undefined)??({provider:card.provider,name:card.name,current:null,latest:null,updateAvailable:null,managed:false,source:"",checkedAt:null,canUpdate:false,checksum:null,management:card.management,dependsOn:card.management==="api"?"claude":null,configured:null} satisfies RuntimeStatus));
   $: providerConnections=providerAvailability<ProviderId>(conversationProviders,providerAccounts,providerAccountsLoaded);
   $: creatableProviders=providerConnections.connected as ProviderId[];
   $: providerConnectionPhase=providerAvailabilityPhase(providerConnections);
@@ -511,7 +543,7 @@
     kind:createKind,
     provider:createKind==="conversation"?conversationFirstProvider:createProvider,
     participants:createKind==="single"?[createProvider]:createKind==="conversation"?conversationParticipants:activeReviewParticipants
-  },providerConnections)!==null;
+  },reconciledCreateConnections)!==null;
   const isActiveAuthAttempt=(item:AuthAttempt|null|undefined)=>Boolean(item&&!(["completed","failed","cancelled","timeout"] as string[]).includes(item.state));
   const activeAuthAttempt=(provider:ConnectionAuthProvider)=>{const item=authAttempts[provider];return isActiveAuthAttempt(item)?item!:null;};
   // Markup passes the state in explicitly: a bare helper call that reads it
@@ -630,20 +662,28 @@
     const boardProviders=(creatableProviders as CollaborationBoardProvider[]).filter(provider=>(["codex","claude","grok","antigravity","deepseek","ollama"] as string[]).includes(provider));
     return{defaultProvider:fallbackProvider(globalDefaultProvider,providerConnections),providers:boardProviders.map(providerConfig),fullAccessAcknowledged:dangerFullAccessAcknowledged()};
   }
-  function collaborationBoardSessionCandidates():CollaborationBoardAttachCandidate[]{return[...tasks.filter(item=>!item.workChainId).map(item=>({id:item.id,kind:"task" as const,title:item.title,provider:item.provider,status:item.status})),...collaborations.filter(item=>!item.workChainId).map(item=>({id:item.id,kind:"collaboration" as const,title:item.title,provider:null,status:item.status}))];}
+  function collaborationBoardSessionCandidates():CollaborationBoardAttachCandidate[]{return[...tasks.filter(item=>!item.workChainId).map(item=>({id:item.id,kind:"task" as const,title:item.title,provider:item.provider,status:item.status})),...[...collaborations,...assists].sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt)).filter(item=>!item.workChainId).map(item=>({id:item.id,kind:"collaboration" as const,title:item.title,provider:null,status:item.status}))];}
   function createWorkModeFor(provider:ProviderId){return provider==="codex"?createCodexWorkMode:provider==="claude"?createClaudeWorkMode:createCompatibleWorkModes[provider as CompatibleExecutionProvider];}
   function createAutomationFor(provider:ProviderId){return provider==="codex"?createCodexAutomation:provider==="claude"?createClaudeAutomation:createCompatibleAutomation[provider as CompatibleExecutionProvider];}
   function createPermissionFor(provider:ProviderId){return provider==="codex"?createPermission:provider==="claude"?createClaudePermission:permissionForAutomation(provider,createCompatibleAutomation[provider as CompatibleExecutionProvider]);}
+  $: composerModelCatalog=selected?[
+    ...globalModelSettings[selected.provider].models,
+    ...globalModelCandidates[selected.provider],
+    ...(selected.provider==="claude"?claudeModels:selected.provider==="codex"?catalog.models??[]:[])
+  ]:[];
   const claudeModelName=(id:string|null|undefined)=>allClaudeModelOptions().find(m=>m.id===(id??"default"))?.displayName??(id??$t("common.default"));
   let taskSettingsOpen=false;let taskSettingsNotice="";let editModel="";let editEffort="";let editTier:string|null=null;let editPermission=":workspace";let editWorkMode:WorkMode="default";let editAutomation:AutomationLevel="auto";let editDanger=false;let editProject="";let editWorkspace="";let editGoogleSearchMode:VertexGoogleSearchMode="off";
   const vertexGoogleSearchMode=(value:unknown):VertexGoogleSearchMode=>value==="auto"||value==="always"?value:"off";
   const editHost=()=>selected?.executionHostId??"local";
   const editWorkspaces=()=>workspaces.filter(item=>item.hostId===editHost()&&item.projectId===editProject);
-  const editLocations=()=>workspaces.filter(item=>item.hostId===editHost());
+  $: editLocations=workspaces.filter(item=>item.hostId===(selected?.executionHostId??"local"));
   function syncEditWorkspace(){const choices=editWorkspaces();if(!choices.some(item=>item.id===editWorkspace))editWorkspace=choices[0]?.id??"";}
   const canEditSettings=()=>Boolean(selected&&selected.threadId&&(selected.owned||selected.provider==="claude"));
-  function openTaskSettings(){
-    if(!selected)return;editDanger=dangerAcknowledged;
+  let taskSettingsAnchor:HTMLButtonElement|null=null;
+  function openTaskSettings(trigger:HTMLButtonElement){
+    if(!selected)return;
+    taskSettingsAnchor=trigger;
+    editDanger=dangerAcknowledged;
     editProject=typeof selected.metadata?.nextProjectId==="string"?selected.metadata.nextProjectId:selected.projectId;
     editWorkspace=typeof selected.metadata?.nextWorkspaceId==="string"?selected.metadata.nextWorkspaceId:selected.workspaceId??"";
     syncEditWorkspace();void loadHostData();
@@ -695,7 +735,6 @@
     dangerConfirmed=level==="full"&&dangerAcknowledged;
   }
   function recordDangerAcknowledgement(){acknowledgeDangerFullAccess();dangerAcknowledged=true;dangerConfirmed=true;editDanger=true;}
-  function ensureDangerAcknowledgement(){const confirmed=requestDangerFullAccessAcknowledgement();if(confirmed){dangerAcknowledged=true;dangerConfirmed=true;editDanger=true;}return confirmed;}
   function chooseCreateAutomation(provider:ProviderId,level:AutomationLevel){
     if(provider!=="codex"&&level==="confirm")return;
     const permission=permissionForAutomation(provider,level);
@@ -704,32 +743,37 @@
     else createCompatibleAutomation={...createCompatibleAutomation,[provider]:level};
     dangerConfirmed=level==="full"&&dangerAcknowledged;
   }
-  function chooseEditAutomation(level:AutomationLevel){if(!selected||selected.provider!=="codex"&&level==="confirm")return;editAutomation=level;editPermission=permissionForAutomation(selected.provider,level);editDanger=level==="full"&&dangerAcknowledged;}
-  async function quickSetWorkMode(mode:WorkMode){
-    if(!selected||sending||workModeOf(selected.provider,selected.permissionProfile,selected.metadata)===mode)return;
-    sending=true;
-    try{
-      const nextAutomation=mode==="plan"?"read":automationLevelOf(selected.permissionProfile,selected.metadata);const permission=mode==="plan"?permissionForAutomation(selected.provider,"read"):permissionForWorkMode(selected.provider,mode,selected.permissionProfile??(selected.provider==="claude"?":read-only":":workspace"));
-      if(selected.provider==="claude"||compatibleCreateProvider(selected.provider)){
-        const data=await api(`/api/tasks/${selected.provider}/${encodeURIComponent(selected.id)}/settings`,{method:"PATCH",body:JSON.stringify({permissionProfile:permission,workMode:mode,automationLevel:nextAutomation})});
-        selected=data.task;taskState.upsert(data.task);
-      }else if(selected.threadId&&(!selected.executionHostId||selected.executionHostId==="local")){
-        await api(`/api/codex/threads/${selected.threadId}/settings`,{method:"PATCH",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({permissionProfile:permission,workMode:mode,automationLevel:nextAutomation})});
-        selected={...selected,permissionProfile:permission,metadata:{...selected.metadata,workMode:mode,automationLevel:nextAutomation}};taskState.upsert(selected);
-      }else if(selected.provider==="codex"){
-        const data=await api(`/api/tasks/codex/${encodeURIComponent(selected.id)}/settings`,{method:"PATCH",body:JSON.stringify({permissionProfile:permission,workMode:mode,automationLevel:nextAutomation})});selected=data.task;taskState.upsert(data.task);
-      }
-    }catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}
-  }
-  async function quickSetAutomation(level:AutomationLevel){
-    if(!selected||sending||automationLevelOf(selected.permissionProfile,selected.metadata)===level||selected.provider!=="codex"&&level==="confirm")return;
-    if(level==="full"&&!ensureDangerAcknowledgement())return;
-    sending=true;try{const permission=permissionForAutomation(selected.provider,level),body={permissionProfile:permission,automationLevel:level,dangerConfirmation:level==="full",fullAccessAcknowledged:level==="full",acknowledgementVersion:level==="full"?1:undefined};let data:any;
-      if(selected.provider==="claude"||compatibleCreateProvider(selected.provider))data=await api(`/api/tasks/${selected.provider}/${encodeURIComponent(selected.id)}/settings`,{method:"PATCH",body:JSON.stringify(body)});
-      else if(selected.threadId&&(!selected.executionHostId||selected.executionHostId==="local")){await api(`/api/codex/threads/${selected.threadId}/settings`,{method:"PATCH",headers:{"Idempotency-Key":uuid()},body:JSON.stringify(body)});data={task:{...selected,permissionProfile:permission,metadata:{...selected.metadata,automationLevel:level}}};}
-      else data=await api(`/api/tasks/codex/${encodeURIComponent(selected.id)}/settings`,{method:"PATCH",body:JSON.stringify(body)});
-      selected=data.task;taskState.upsert(data.task);
-    }catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}
+  // Outside Codex, plan mode is executed as :read-only and the saved permission
+  // outranks the logical level, so a writable level must leave plan mode or the
+  // save silently falls back to read-only.
+  function chooseEditAutomation(level:AutomationLevel){if(!selected||selected.provider!=="codex"&&level==="confirm")return;if(selected.provider!=="codex"&&level!=="read"&&editWorkMode==="plan")editWorkMode="default";editAutomation=level;editPermission=permissionForAutomation(selected.provider,level);editDanger=level==="full"&&dangerAcknowledged;}
+  async function sendWithWorkMode(mode:WorkMode){
+    if(!selected||sending||active.has(selected.status)||(!followup.trim()&&!msgAttachments.length))return;
+    const current=selected;
+    if(workModeOf(current.provider,current.permissionProfile,current.metadata)!==mode){
+      const automation=mode==="plan"?"read":automationLevelOf(current.permissionProfile,current.metadata);
+      const permission=mode==="plan"?permissionForAutomation(current.provider,"read"):permissionForWorkMode(current.provider,mode,current.permissionProfile??":workspace");
+      const full=automation==="full";
+      if(full&&!requestDangerFullAccessAcknowledgement())return;
+      if(full)dangerAcknowledged=true;
+      const settings={
+        workMode:mode,permissionProfile:permission,automationLevel:automation,
+        ...(full?{dangerConfirmation:true,fullAccessAcknowledged:true,acknowledgementVersion:1}:{}),
+        ...(current.provider==="codex"?{
+          model:current.requestedModel&&current.requestedModel!=="default"?current.requestedModel:current.effectiveModel??null,
+          reasoningEffort:current.requestedReasoningEffort,serviceTier:current.requestedServiceTier
+        }:{})
+      };
+      sending=true;
+      try{
+        const {task}=await api(`/api/tasks/${current.provider}/${encodeURIComponent(current.id)}/settings`,{method:"PATCH",headers:{"Idempotency-Key":uuid()},body:JSON.stringify(settings)});
+        taskState.upsert(task);
+        if(selected?.id!==current.id)return;
+        selected=task;
+      }catch(e){error=e instanceof Error?e.message:String(e);return;}
+      finally{sending=false;}
+    }
+    await sendFollowup();
   }
   let loading = true;
   let setupRequired=false,resumeSetupAfterSettings=false,setupShowOnStartup=true,setupPreferenceBusy=false,setupPreferenceNotice="";
@@ -775,15 +819,16 @@
   let assistOpen=false;let assistPrompt="";let assistSourceContent="";let assistTargetProvider:ProviderId="claude";let assistTargetModel="";let assistTargetEffort="default";let assistTargetTier:string|null=null;let messageQueueRef:any=null;
   let handoffOpen=false;let chainOpen=false;
   let createProvider: ProviderId = globalDefaultProvider;
-  $: reviewParticipantPool=participantList(conversationProviders,reviewEnabled,providerConnections);
+  $: reviewParticipantPool=participantList(conversationProviders,reviewEnabled,reconciledCreateConnections);
   $: activeReviewParticipants=[createProvider,...reviewParticipantPool.filter(provider=>provider!==createProvider)].filter(provider=>reviewParticipantPool.includes(provider));
-  $: conversationParticipants=participantList(conversationProviders,conversationEnabled,providerConnections);
+  $: conversationParticipants=participantList(conversationProviders,conversationEnabled,reconciledCreateConnections);
   // A stored default, participant set, or first responder can name a provider
   // that is no longer connected. Reconcile once the snapshot lands so every
   // creation path keeps a usable selection instead of pointing at dead state.
-  $: if(providerConnections.loaded)reconcileProviderSelections(providerConnections);
+  // Keep the submit gate downstream of the fallback selection in Svelte's reactive order.
+  $: reconciledCreateConnections=reconcileProviderSelections(providerConnections);
   function reconcileProviderSelections(availability:ProviderAvailability<ProviderId>){
-    if(!availability.connected.length)return;
+    if(!availability.connected.length)return availability;
     const nextConversation=connectedParticipants(conversationProviders,conversationEnabled,availability,1);
     if(conversationProviders.some(provider=>nextConversation[provider]!==conversationEnabled[provider]))conversationEnabled=nextConversation;
     if(!nextConversation[conversationFirstProvider])conversationFirstProvider=conversationProviders.find(provider=>nextConversation[provider])??conversationFirstProvider;
@@ -791,6 +836,7 @@
     if(conversationProviders.some(provider=>nextReview[provider]!==reviewEnabled[provider]))reviewEnabled=nextReview;
     const primaryPool=createKind==="parallel"||createKind==="review"?conversationProviders.filter(provider=>nextReview[provider]):availability.connected;
     if(!primaryPool.includes(createProvider))createProvider=primaryPool[0]??fallbackProvider(createProvider,availability);
+    return availability;
   }
   let createProject = "";
   let createHost="local";let createWorkspace="";
@@ -875,10 +921,10 @@
   }
   const matchesQuery = (task:Task) => !taskSearchQuery.trim()||taskSearchMatches.has(task.id);
   const searchMatchLabel=(match:SessionSearchMatch)=>match.source==="result"?$t("conversation.result"):match.source==="prompt"?$t("conversation.request"):match.source==="log"?$t("conversation.process"):match.source==="error"?labels.failed:$t("common.search");
-  const matchesStatus=(task:Task)=>statusFilter===""||(statusFilter==="active"&&active.has(task.status))||(statusFilter==="waiting"&&task.status==="waiting")||(statusFilter==="done"&&task.status==="completed")||(statusFilter==="failed"&&task.status==="failed");
+  const matchesStatus=(task:Task)=>currentStatus===""||(currentStatus==="active"&&active.has(task.status))||(currentStatus==="waiting"&&task.status==="waiting")||(currentStatus==="done"&&task.status==="completed")||(currentStatus==="failed"&&task.status==="failed");
   // Group before applying the status filter. Otherwise an older completed turn
   // from a currently running Claude thread leaks into the Completed tab.
-  const grouped = () => latestThreadRows(filtered()).filter(matchesStatus).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
+  const grouped = (scope:typeof engine=engine) => latestThreadRows(filtered(scope)).filter(matchesStatus).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
   const turnCount = (task:Task) => task.threadId?tasks.filter(t=>t.provider===task.provider&&t.threadId===task.threadId).length:1;
   // The list must not open a stream per row, so the fan-out badge reads the
   // roll-up the worker already writes into task metadata.
@@ -893,10 +939,10 @@
   // Provenance for the session classifier: a collaboration id resolves to the
   // mode and work chain that produced the provider task, so managed and Assist
   // work stays visible while conversation and board executions do not.
-  $: collaborationProvenance=new Map(collaborations.map(item=>[item.id,{mode:item.mode,workChainId:item.workChainId??null}]));
+  $: collaborationProvenance=new Map([...collaborations,...assists].map(item=>[item.id,{mode:item.mode,workChainId:item.workChainId??null}]));
   $: sessionClassificationContext={collaborations:collaborationProvenance};
-  const filtered = () => tasks.filter((task) => engine!=="conversation" && engine!=="collaboration-work" && (engine === "all" || engine==="conversation-linked" || task.provider === engine) && sessionMatchesConversationScope(task,engine==="conversation-linked"?"conversation-linked":"regular",tasks,sessionClassificationContext) && (!hostFilter||(task.executionHostId??"local")===hostFilter) && (!workspaceFilter||task.workspaceId===workspaceFilter) && (!ownershipFilter||(task.ownership??(task.owned?"claudex-workhouse":"unknown"))===ownershipFilter) && (!sourceFilter||(task.source??"unknown")===sourceFilter) && (!chainFilter||task.workChainId===chainFilter) && matchesQuery(task));
-  const collaborationMatchesStatus=(item:Collaboration)=>statusFilter===""||statusFilter==="active"&&["starting","running","waiting-user","cancel-requested"].includes(item.status)||statusFilter==="waiting"&&item.status==="waiting-user"||statusFilter==="done"&&item.status==="completed"||statusFilter==="failed"&&["partial","failed","stop-unconfirmed"].includes(item.status);
+  const filtered = (scope:typeof engine=engine) => tasks.filter((task) => scope!=="conversation" && scope!=="collaboration-work" && (scope === "all" || scope==="conversation-linked" || task.provider === scope) && sessionMatchesConversationScope(task,scope==="conversation-linked"?"conversation-linked":"regular",tasks,sessionClassificationContext) && (!hostFilter||(task.executionHostId??"local")===hostFilter) && (!workspaceFilter||task.workspaceId===workspaceFilter) && (!ownershipFilter||(task.ownership??(task.owned?"claudex-workhouse":"unknown"))===ownershipFilter) && (!sourceFilter||(task.source??"unknown")===sourceFilter) && (!chainFilter||task.workChainId===chainFilter) && matchesQuery(task));
+  const collaborationMatchesStatus=(item:Collaboration,status=statusFilter)=>status===""||status==="active"&&["starting","running","waiting-user","cancel-requested"].includes(item.status)||status==="waiting"&&item.status==="waiting-user"||status==="done"&&item.status==="completed"||status==="failed"&&["partial","failed","stop-unconfirmed"].includes(item.status);
   const visibleCollaborations=(conversationOnly=false)=>collaborations.filter(item=>item.mode!=="assist"&&(!conversationOnly||item.mode==="debate")&&collaborationMatchesStatus(item)&&(!taskSearchQuery||item.title.toLowerCase().includes(taskSearchQuery.toLowerCase())));
   const visibleWorkCollaborations=()=>collaborations.filter(item=>item.mode!=="assist"&&item.mode!=="debate"&&collaborationMatchesStatus(item)&&(!taskSearchQuery||item.title.toLowerCase().includes(taskSearchQuery.toLowerCase())));
   type BrowserListItem={kind:"task";id:string;updatedAt:string;task:Task}|{kind:"collaboration";id:string;updatedAt:string;collaboration:Collaboration};
@@ -905,8 +951,40 @@
     const collaborationItems=(engine==="conversation"?visibleCollaborations(true):engine==="collaboration-work"?visibleWorkCollaborations():[]).map(collaboration=>({kind:"collaboration" as const,id:collaboration.id,updatedAt:collaboration.updatedAt,collaboration}));
     return newestSessionItems([...taskItems,...collaborationItems]);
   };
+  type SidebarItem={entry:BrowserListItem;scope:Exclude<SidebarScope,"all">;providers:string[]};
+  function sidebarItems():SidebarItem[]{
+    const items:SidebarItem[]=[];
+    if(engine!=="conversation"){
+      for(const scope of ["solo","conversation-linked"] as const){
+        for(const task of grouped(scope==="solo"?"all":scope)){
+          items.push({entry:{kind:"task",id:task.id,updatedAt:task.updatedAt,task},scope,providers:[task.provider]});
+        }
+      }
+    }
+    for(const collaboration of collaborations){
+      if(collaboration.mode==="assist"||(collaboration.mode==="debate")!==(engine==="conversation"))continue;
+      if(!collaborationMatchesStatus(collaboration,currentStatus)||taskSearchQuery&&!collaboration.title.toLowerCase().includes(taskSearchQuery.toLowerCase()))continue;
+      const roster=collaboration.metadata?.enabledProviders;
+      const providers=Array.isArray(roster)?roster:Object.keys({...collaboration.metadata?.participantNicknames,...collaboration.currentTurnCounts});
+      items.push({entry:{kind:"collaboration",id:collaboration.id,updatedAt:collaboration.updatedAt,collaboration},scope:"collaboration-work",providers});
+    }
+    return items;
+  }
+  let sidebarEntries:SidebarItem[]=[];
+  $:{engine;tasks;collaborations;currentStatus;hostFilter;workspaceFilter;ownershipFilter;sourceFilter;chainFilter;taskSearchQuery;taskSearchMatches;sessionClassificationContext;
+    sidebarEntries=sessionPanelShown?sidebarItems():[];
+  }
+  $: sidebarTypeMatches=sidebarEntries.filter(item=>sidebarScope==="all"||item.scope===sidebarScope);
+  $: sidebarProviderMatches=sidebarEntries.filter(item=>sidebarProvider==="all"||item.providers.includes(sidebarProvider));
+  $: sidebarRows=newestSessionItems(sidebarTypeMatches.filter(item=>sidebarProvider==="all"||item.providers.includes(sidebarProvider)).map(item=>item.entry));
+  $: sidebarProviderOptions=[
+    {id:"all" as const,label:$t("nav.all"),count:sidebarTypeMatches.length},
+    ...sidebarProviderOrder.map(id=>({id,label:providerDisplayName(id),count:sidebarTypeMatches.filter(item=>item.providers.includes(id)).length}))
+  ];
+  const sidebarScopeKeys={"all":"sessions.allTypes","collaboration-work":"nav.collaborationWork","conversation-linked":"nav.linkedSessions","solo":"sessions.soloSessions"} as const;
+  $: sidebarScopeOptions=(Object.keys(sidebarScopeKeys) as SidebarScope[]).map(id=>({id,label:$t(sidebarScopeKeys[id]),count:id==="all"?sidebarProviderMatches.length:sidebarProviderMatches.filter(item=>item.scope===id).length}));
   let browserRows:BrowserListItem[]=[];
-  $:{engine;tasks;collaborations;statusFilter;hostFilter;workspaceFilter;ownershipFilter;sourceFilter;chainFilter;taskSearchQuery;taskSearchMatches;browserRows=buildBrowserItems();}
+  $:{engine;tasks;collaborations;currentStatus;statusFilter;hostFilter;workspaceFilter;ownershipFilter;sourceFilter;chainFilter;taskSearchQuery;taskSearchMatches;browserRows=buildBrowserItems();}
   const pageBrowserItems=()=>{const pageCount=Math.max(1,Math.ceil(browserRows.length/PAGE_SIZE)),current=Math.min(page,pageCount);return browserRows.slice((current-1)*PAGE_SIZE,current*PAGE_SIZE);};
   let taskBulkMode=false;let taskBulkSelected=new Map<string,Task>();let taskBulkDeleteOpen=false;let taskBulkAcknowledged=false;let taskBulkDeleting=false;let taskBulkProgress="";
   const taskSessionKey=(task:Task)=>task.threadId?`${task.provider}:${task.threadId}`:task.id;
@@ -995,21 +1073,8 @@
   const AUTOMATION_ORDER:AutomationLevel[]=["read","confirm","auto","full"];
   const automationLabel=(level:AutomationLevel)=>$t(level==="full"?"permission.fullAccess":level==="auto"?"permission.automatic":level==="confirm"?"permission.confirm":"permission.readOnly");
   const automationDescription=(level:AutomationLevel)=>$t(level==="full"?"permission.fullAccessDescription":level==="auto"?"permission.automaticDescription":level==="confirm"?"permission.confirmDescription":"permission.readOnlyDescription");
-  const workModeLabel=(mode:WorkMode)=>$t(mode==="plan"?"workMode.plan":"workMode.default");
-  const createWorkspaceLabel=()=>{const found=workspaces.find(item=>item.id===createWorkspace);return found?projectName(found.projectId):$t("workspace.noRegistered");};
-  const createHostLabel=()=>{const found=hosts.find(item=>item.id===createHost);return found?executionHostName(found):createHost;};
-  const providerNames=(list:ProviderId[])=>list.map(providerDisplayName).join(", ");
-  let createLocationOpen=false,toneSheetProvider:ProviderId|null=null,toneSheetMode:"conversation"|"review"="conversation";
+  let toneSheetProvider:ProviderId|null=null,toneSheetMode:"conversation"|"review"="conversation";
   function openToneSheet(provider:ProviderId,mode:"conversation"|"review"){toneSheetProvider=provider;toneSheetMode=mode;}
-  // The panel states its own configuration as a sentence whose values are the
-  // controls. Tapping a value scrolls to the field that owns it.
-  // Svelte's legacy reactivity tracks the identifiers an expression names, not
-  // the state a called function reads. Anything derived through a helper names
-  // its inputs here so the value is recomputed when they change.
-  $: createSayParts=tracked(createKind,createProvider,createWorkspace,workspaces,conversationFirstProvider,
-    conversationEnabled,conversationFlow,debateMaxTurns,debateUnlimited,reviewEnabled,reviewDepth,reviewFinalization,
-    reviewApplyFixes,createCodexWorkMode,createClaudeWorkMode,createCompatibleWorkModes,
-    createCodexAutomation,createClaudeAutomation,createCompatibleAutomation,$t)?createSay():[];
   const tracked=(..._inputs:unknown[])=>true;
   // createAutomationFor/createWorkModeFor read state the template expression
   // never names, so a text node or {#if} built from them kept its first value
@@ -1022,7 +1087,6 @@
   $: reviewHasFullAuto=activeReviewParticipants.some(provider=>createAutomations[provider]==="full");
   $: reviewPrimaryReadOnly=createAutomations[createProvider]==="read";
   $: reviewFixesNow=createKind==="review"&&reviewFinalization==="primary"&&reviewApplyFixes&&!reviewPrimaryReadOnly;
-  $: createLocationSummary=tracked(hosts,workspaces,createHost,createWorkspace,$t)?`${createHostLabel()} · ${createWorkspaceLabel()}`:"";
   $: reviewCallCountNow=tracked(createKind,reviewDepth,reviewFinalization,reviewEnabled,createProvider)?reviewCallCount():0;
   // Each participant decides on its own whether to keep the global character
   // tone, so the row has to restate that decision after every sheet choice.
@@ -1042,58 +1106,31 @@
       scope:$t(override?"conversation.toneOverride":"conversation.toneScopeGlobal")
     }];
   })) as Record<ProviderId,{override:boolean;name:string;scope:string}>;
-  const createSay=()=>{
-    if(createKind==="conversation")return buildSay($t("create.sayConversation"),{
-      first:providerDisplayName(conversationFirstProvider),
-      others:providerNames(conversationProviders.filter(provider=>conversationEnabled[provider]&&provider!==conversationFirstProvider)),
-      flow:$t(conversationFlow==="automatic"?"collaboration.flow.automatic":"collaboration.flow.guided"),
-      turns:debateUnlimited?$t("conversation.unlimited"):$t("conversation.roundCount.other",{count:debateMaxTurns}),
-      automation:$t("permission.readOnly")
-    });
-    if(createKind==="parallel"||createKind==="review")return buildSay($t("create.sayReview"),{
-      participants:providerNames(activeReviewParticipants),
-      workspace:createWorkspaceLabel(),
-      method:$t(createKind==="review"?"collaboration.mode.crossReview":"collaboration.mode.independentReview"),
-      primary:providerDisplayName(createProvider),
-      finish:$t(reviewFixesEnabled()?"create.sayFinishFix":"create.sayFinishReport")
-    });
-    return buildSay($t("create.saySingle"),{
-      provider:providerDisplayName(createProvider),
-      workspace:createWorkspaceLabel(),
-      automation:automationLabel(createAutomationFor(createProvider)),
-      mode:workModeLabel(createWorkModeFor(createProvider))
-    });
-  };
-  function revealCreateField(name:string){
-    const target=document.getElementById(`create-${name}`);
-    if(!target)return;
-    if(name==="workspace"||name==="provider"&&createKind==="single")createLocationOpen=name==="workspace"||createLocationOpen;
-    target.scrollIntoView({block:"center",behavior:"smooth"});
-    target.classList.add("field-flash");
-    setTimeout(()=>target.classList.remove("field-flash"),900);
-  }
-  const createSayTarget=(name:string)=>name==="workspace"?"workspace":name==="provider"||name==="first"||name==="others"||name==="participants"||name==="primary"?"provider":name==="automation"?"automation":name==="mode"?"workmode":name==="turns"?"turns":name==="method"?"method":name==="flow"?"flow":name==="finish"?"finish":name;
-  // The composer states the task as one sentence whose values are the
-  // controls: <agent·model> in <workspace> with <automation>. Model, effort and
-  // tier live in per-provider variables, so these adapters pick the pair for
-  // the current agent and write back to the same variable the payload reads.
-  let createAdvancedOpen=false;
   const createModelsFor=(provider:ProviderId)=>provider==="codex"?availableCodexModels():provider==="claude"?availableClaudeModels():availableCompatibleModels(provider as CompatibleExecutionProvider);
   const createModelFor=(provider:ProviderId)=>provider==="codex"?createModel:provider==="claude"?createClaudeModel:createCompatibleModel(provider as CompatibleExecutionProvider);
   function setCreateModel(value:string){if(createProvider==="codex"){createModel=value;createModelChanged();}else if(createProvider==="claude")createClaudeModel=value;else setCreateCompatibleModel(createProvider as CompatibleExecutionProvider,value);}
   const createEffortsFor=(provider:ProviderId)=>provider==="codex"?(createModelInfo()?.supportedReasoningEfforts??[]):provider==="claude"?claudeEfforts:compatibleEffortOptions(provider as CompatibleExecutionProvider);
-  const createEffortFor=(provider:ProviderId)=>provider==="codex"?createEffort:provider==="claude"?createClaudeEffort:createCompatibleEfforts[provider as CompatibleExecutionProvider];
   function setCreateEffort(value:string){if(createProvider==="codex")createEffort=value;else if(createProvider==="claude")createClaudeEffort=value;else createCompatibleEfforts={...createCompatibleEfforts,[createProvider]:value};}
   const createHasPriority=()=>createProvider==="codex"?Boolean(createModelInfo()?.serviceTiers?.some((item:any)=>item.id==="priority")):createProvider==="claude"&&claudeFastModeModel(createClaudeModel);
-  const createTierFor=()=>createProvider==="claude"?createClaudeTier:createTier;
+  $: createSelectedTier=createProvider==="claude"?createClaudeTier:createTier;
+  $: createPriorityAvailable=tracked(createProvider,createModel,createClaudeModel,catalog)?createHasPriority():false;
+  $: createPickerEfforts=tracked(createModel,catalog,claudeEfforts,globalModelSettings)?createEffortsFor(createProvider):[];
   // The branch is whatever the workspace is on: the create payload has no
   // branch field, so the composer only shows it.
   const createBranch=()=>{const branch=workspaces.find(item=>item.id===createWorkspace)?.lastGitStatus?.branch;return typeof branch==="string"&&branch?branch:null;};
-  // Slot values only drive the Korean particles; the rendered tokens are the controls.
-  $: createComposerParts=tracked(createProvider,createWorkspace,workspaces,createAutomationNow,$t)?buildSay($t("create.composerSentence"),{agent:providerDisplayName(createProvider),workspace:createWorkspaceLabel(),automation:automationLabel(createAutomationNow)}):[];
-  $: createAdvancedSummary=tracked(createProvider,createModel,createEffort,createClaudeEffort,createCompatibleEfforts,createTier,createClaudeTier,createClaudeModel,createHost,createWorkspace,workspaces,hosts,createCodexWorkMode,createClaudeWorkMode,createCompatibleWorkModes,$t)
-    ?[createEffortFor(createProvider)?effortLabel(createEffortFor(createProvider)):"",createHasPriority()&&createTierFor()==="priority"?$t("model.fast"):"",createHostLabel(),createBranch()??"",createWorkModeFor(createProvider)==="plan"?$t("workMode.plan"):""].filter(Boolean).join(" · "):"";
-  const sameLocalDay=(iso:string)=>{const day=new Date(iso),today=new Date();return day.getFullYear()===today.getFullYear()&&day.getMonth()===today.getMonth()&&day.getDate()===today.getDate();};
+  $: createBranchName=tracked(createWorkspace,workspaces)?createBranch():null;
+  let createPickerModels:Array<{id:string;displayName:string}>;
+  $: createPickerModels=tracked(catalog,claudeModels,globalModelCandidates,globalModelSettings,globalModelsLoaded)
+    ?createModelsFor(createProvider):[];
+  $: createPickedModel=tracked(createModel,createClaudeModel,createDeepseekModel,createGrokModel,createOllamaModel,createAntigravityModel)
+    ?createModelFor(createProvider):"";
+  $: createPickedModelLabel=compactModelLabel(createPickedModel,createPickerModels,$t("common.default"));
+  $: createPickedEffort=createProvider==="codex"?createEffort:createProvider==="claude"?createClaudeEffort:createCompatibleEfforts[createProvider];
+  $: createSummaryProviders=createKind==="conversation"?conversationParticipants:activeReviewParticipants;
+  $: createSummaryModel=createKind==="single"?createPickedModelLabel:
+    $t("rev4Composer.modelCount",{count:createSummaryProviders.length})+" · "+
+    (createKind==="conversation"?$t(conversationFlow==="automatic"?"collaboration.flow.automatic":"collaboration.flow.guided"):$t(createKind==="review"?"collaboration.mode.crossReview":"collaboration.mode.independentReview"));
+
   function setCreateTurns(value:number){debateMaxTurns=Math.min(100,Math.max(1,Math.round(Number.isFinite(value)?value:1)));}
   function syncCreateWorkspace(){
     const current=createLocations().find(item=>item.id===createWorkspace);
@@ -1520,16 +1557,16 @@
   async function loadSystemDiagnostic(){diagnosticBusy=true;try{systemDiagnostic=(await api("/api/system/diagnostics")).report;}catch(e){runtimeNotice=e instanceof Error?e.message:String(e)}finally{diagnosticBusy=false;}}
   async function copySystemDiagnostic(){if(systemDiagnostic)await navigator.clipboard.writeText(JSON.stringify(systemDiagnostic,null,2));}
   async function checkUpdates(){if(runtimeBusy)return;runtimeBusy="check";runtimeNotice="";try{const data=await api("/api/runtime-updates/check",{method:"POST",body:"{}"});runtimes=data.runtimes??[];if(data.autoUpdate)runtimeAutoUpdate=data.autoUpdate;runtimeNotice=$t(runtimes.some(item=>item.updateAvailable)?"runtime.updateAvailable":"runtime.upToDate");}catch(e){runtimeNotice=e instanceof Error?e.message:String(e)}finally{runtimeBusy=null;}}
-  async function updateRuntime(provider:"codex"|"claude"|"grok"){
+  async function updateRuntime(provider:UpdatableRuntime){
     const item=runtimeFor(provider);if(runtimeBusy||!item?.canUpdate||!item.updateAvailable)return;
     if(!confirm($t("runtime.updateConfirm",{name:item.name,current:item.current??$t("runtime.currentVersion"),latest:item.latest??$t("runtime.latestVersion")})))return;
     runtimeBusy=provider;runtimeNotice=$t("runtime.updating",{name:item.name});
     try{const data=await api(`/api/runtime-updates/${provider}`,{method:"POST",body:JSON.stringify({confirm:true})});runtimes=data.runtimes??[];if(data.autoUpdate)runtimeAutoUpdate=data.autoUpdate;runtimeNotice=$t("runtime.updated",{name:item.name});}
     catch(e){runtimeNotice=e instanceof Error?e.message:String(e)}finally{runtimeBusy=null;}
   }
-  async function toggleRuntimeAutoUpdate(provider:"codex"|"claude"|"grok",enabled:boolean){
+  async function toggleRuntimeAutoUpdate(provider:UpdatableRuntime,enabled:boolean){
     if(runtimeSettingsBusy)return;runtimeSettingsBusy=provider;runtimeNotice="";const previous=runtimeAutoUpdate;runtimeAutoUpdate={...previous,providers:{...previous.providers,[provider]:enabled}};
-    try{const data=await api("/api/runtime-updates/settings",{method:"PUT",headers:{"Idempotency-Key":uuid()},body:JSON.stringify(runtimeAutoUpdate)});runtimeAutoUpdate=data.autoUpdate;runtimeNotice=$t(enabled?"runtime.autoUpdateEnabled":"runtime.autoUpdateDisabled",{name:providerName(provider)});}
+    try{const data=await api("/api/runtime-updates/settings",{method:"PUT",headers:{"Idempotency-Key":uuid()},body:JSON.stringify(runtimeAutoUpdate)});runtimeAutoUpdate=data.autoUpdate;runtimeNotice=$t(enabled?"runtime.autoUpdateEnabled":"runtime.autoUpdateDisabled",{name:provider==="gemini-cli"?"Gemini CLI":providerName(provider)});}
     catch(e){runtimeAutoUpdate=previous;runtimeNotice=e instanceof Error?e.message:String(e);}finally{runtimeSettingsBusy=null;}
   }
   function enqueueAvatarNotice(provider:ProviderId,notice:RuntimeAvatarNotice){
@@ -1545,7 +1582,7 @@
   $: if(!globalOpen&&!quotaOpen&&!createOpen){for(const provider of conversationProviders)if(runtimeAvatarNotices[provider])scheduleRuntimeNoticeClear(provider);}
   function startRuntimeUpdateEvents(){
     runtimeUpdateSource?.close();const source=new EventSource("/api/runtime-updates/events");runtimeUpdateSource=source;
-    source.addEventListener("runtime-update",message=>{try{const event=JSON.parse((message as MessageEvent).data),provider=event.provider as ProviderId;if(!conversationProviders.includes(provider))return;const name=event.name??providerDisplayName(provider),version=event.latest??event.current??$t("common.unavailable"),type=String(event.type);enqueueAvatarNotice(provider,{key:`runtime:${event.sequence}:${type}`,emotion:type==="auto_update_completed"?"happy":type==="auto_update_failed"?"sad":"confused",line:$t(type==="auto_update_completed"?"runtime.toastCompleted":type==="auto_update_failed"?"runtime.toastFailed":"runtime.toastAvailable",{name}),statusLine:$t(type==="auto_update_completed"?"runtime.toastCompletedDetail":type==="auto_update_failed"?"runtime.toastFailedDetail":"runtime.toastAvailableDetail",{version})});if(type==="auto_update_completed")void loadRuntimes();}catch{}});
+    source.addEventListener("runtime-update",message=>{try{const event=JSON.parse((message as MessageEvent).data),provider=(event.provider==="gemini-cli"?"antigravity":event.provider) as ProviderId;if(!conversationProviders.includes(provider))return;const name=event.name??providerDisplayName(provider),version=event.latest??event.current??$t("common.unavailable"),type=String(event.type);enqueueAvatarNotice(provider,{key:`runtime:${event.sequence}:${type}`,emotion:type==="auto_update_completed"?"happy":type==="auto_update_failed"?"sad":"confused",line:$t(type==="auto_update_completed"?"runtime.toastCompleted":type==="auto_update_failed"?"runtime.toastFailed":"runtime.toastAvailable",{name}),statusLine:$t(type==="auto_update_completed"?"runtime.toastCompletedDetail":type==="auto_update_failed"?"runtime.toastFailedDetail":"runtime.toastAvailableDetail",{version})});if(type==="auto_update_completed")void loadRuntimes();}catch{}});
   }
   function startModelCatalogEvents(){modelCatalogSource?.close();const source=new EventSource("/api/model-catalog/events");modelCatalogSource=source;source.addEventListener("model-catalog",message=>{try{const event=JSON.parse((message as MessageEvent).data),provider=event.provider as ProviderId;if(!conversationProviders.includes(provider)||event.type!=="models_discovered")return;const first=event.models?.[0]?.displayName??event.models?.[0]?.id??"",count=Number(event.count)||1;enqueueAvatarNotice(provider,{key:`models:${event.sequence}:${provider}`,emotion:"happy",line:$t(count===1?"model.discoveredOne":"model.discoveredMany",{provider:providerDisplayName(provider),model:first,count}),statusLine:$t("model.discoveredAction"),action:{type:"open-provider-models",provider}});}catch{}});}
   function handleAvatarNoticeAction(action:AvatarNoticeAction){if(action.type!=="open-provider-models")return;openProviderSettings(action.provider,"defaults");}
@@ -1590,7 +1627,7 @@
         await Promise.allSettled([
           codexRefresh,
           region("tasks",refreshTaskSnapshot("App.refresh.tasks"),()=>{}),
-          region("collaborations",api("/api/collaborations",{}, {caller:"App.refresh.collaborations"}),collaborationData=>collaborations=collaborationData.collaborations??collaborations),
+          region("collaborations",api(collaborationListVersion?`/api/collaborations?version=${collaborationListVersion}`:"/api/collaborations",{}, {caller:"App.refresh.collaborations"}),applyCollaborationList),
           region("conversation documents",api("/api/conversation-documents",{}, {caller:"App.refresh.conversationDocuments"}),documentData=>conversationDocuments=documentData.documents??conversationDocuments),
           region("quota reservations",loadQuotaReservations(),()=>{}),
           region("workspaces",loadWorkspaceCatalog(),workspaceData=>applyWorkspaceCatalog(workspaceData))
@@ -1598,12 +1635,12 @@
       }else{
         await Promise.allSettled([
           codexRefresh,
-          region("tasks",refreshTaskSnapshot("App.initialLoad.tasks"),()=>{}),
+          region("tasks",refreshTaskSnapshot("App.initialLoad.tasks").then(async()=>{await tick();await openInitialDeepLink();}),()=>{}),
           region("projects",api("/api/projects",{}, {caller:"App.initialLoad.projects"}),projectData=>{projects=projectData.projects;if(!projects.some(item=>item.id===createProject&&item.enabled))createProject=projects.find(item=>item.enabled)?.id??"";}),
           region("codex catalog",api("/api/providers/codex/models",{}, {caller:"App.initialLoad.codexCatalog"}),catalogData=>{catalog=catalogData.catalog??catalog;syncCodexOptions();}),
           region("hosts",api("/api/hosts",{}, {caller:"App.initialLoad.hosts"}),hostData=>hosts=hostData.hosts??hosts),
           region("workspaces",loadWorkspaceCatalog(),workspaceData=>applyWorkspaceCatalog(workspaceData)),
-          region("collaborations",api("/api/collaborations",{}, {caller:"App.initialLoad.collaborations"}),collaborationData=>collaborations=collaborationData.collaborations??collaborations),
+          region("collaborations",api(collaborationListVersion?`/api/collaborations?version=${collaborationListVersion}`:"/api/collaborations",{}, {caller:"App.initialLoad.collaborations"}),applyCollaborationList),
           region("conversation documents",api("/api/conversation-documents",{}, {caller:"App.initialLoad.conversationDocuments"}),documentData=>conversationDocuments=documentData.documents??conversationDocuments),
           region("quota reservations",loadQuotaReservations(),()=>{})
         ]);
@@ -1644,9 +1681,11 @@
   function avatarPanelOpen(provider:ProviderId|null){quotaOpen=false;avatarOpenProvider=provider;if(provider)void refreshAvatarSessions(provider);}
   function refreshVisibleTaskLists(){if(avatarOpenProvider)void refreshAvatarSessions(avatarOpenProvider);else void refresh(true).then(()=>void openInitialDeepLink());}
   async function loadEvents(task:Task,silent=false,preserveLive=false) {
+    const generation=taskOpenGeneration;
     try {
       const transcriptQuery=task.provider==="claude"?`?transcriptTurns=${transcriptTurns}`:"";
       const data=await api(`/api/tasks/${task.provider}/${encodeURIComponent(task.id)}/events${transcriptQuery}`);
+      if(generation!==taskOpenGeneration)return false;
       if(selected?.id===task.id){
         const snapshot=Array.isArray(data.events)?data.events:[];
         const live=preserveLive?liveRowsForTask(events,task.id):[];
@@ -1664,6 +1703,11 @@
   // dozens of turns and a single refresh would exhaust the global rate limit.
   async function loadThreadEvents(task:Task,silent=false,preserveLive=false){
     return loadEvents(task,silent,preserveLive);
+  }
+  async function loadTranscriptOutput(outputRef:string){
+    const task=selected;if(!task||task.provider!=="claude")return null;
+    try{const data=await api(`/api/tasks/${task.provider}/${encodeURIComponent(task.id)}/events/output?outputRef=${encodeURIComponent(outputRef)}&transcriptTurns=${transcriptTurns}`,{}, {caller:"App.loadTranscriptOutput"});return typeof data?.content==="string"?data.content:null;}
+    catch(value){error=value instanceof Error?value.message:String(value);return null;}
   }
   async function loadEarlierTranscript(){
     const task=selected;if(!task||task.provider!=="claude"||transcriptTurns>=24||transcriptHistoryLoading)return;
@@ -1697,14 +1741,38 @@
   function receiveLive(event:AgentEvent){if(event.eventId&&liveIds.has(event.eventId))return;if(event.eventId){liveIds.add(event.eventId);if(liveIds.size>2000)liveIds.delete(liveIds.values().next().value!);}lastLiveSequence=Math.max(lastLiveSequence,event.sequence??0);deltaQueue.push(event);if(!deltaTimer)deltaTimer=setTimeout(flushLive,100);if(event.terminal&&selected){const status=event.type==="task_completed"?"completed":event.type==="task_stopped"?"stopped":"failed";applySelectedSnapshot({...selected,status,updatedAt:new Date().toISOString()},true,true);}}
   function stopLive(){if(terminalDrainTimer){clearTimeout(terminalDrainTimer);terminalDrainTimer=null;}liveScope++;liveUnsubscribe?.();liveUnsubscribe=null;}
   function startLive(){stopLive();if(!selected?.owned){liveStatus="History";return;}if(!active.has(selected.status)||document.visibilityState!=="visible"){liveStatus=active.has(selected.status)?"Delayed":"History";return;}liveStatus="Delayed";const taskId=selected.id,provider=selected.provider,scope=liveScope,current=()=>liveScope===scope&&selected?.id===taskId;liveUnsubscribe=subscribeTaskLiveness({provider,taskId,after:lastLiveSequence,onChange:()=>{},onStatus:(status)=>{if(current())liveStatus=status==="live"?"Live":"Delayed";},onEvent:(event)=>{if(current())receiveLive(event);},onResync:()=>{if(!current())return;liveStatus="Delayed";if(selected)void loadThreadEvents(selected,true,true);void reconcileSelectedStatus();}});}
+  let taskOpenGeneration=0;
   async function openTask(task:Task,exact=false) {
     if(globalOpen&&!closeGlobalSettings())return;
+    const generation=++taskOpenGeneration;
     collaborationBoardOpen=false;
     // Opening a session keeps the list tab when it already holds the session
     // (전체 stays 전체), so the side panel still reaches every model in one click.
     const narrowTab=engine!=="all"&&engine!==task.provider;
     if(task.provider==="codex"&&task.threadId&&(!task.executionHostId||task.executionHostId==="local")){stopLive();discardLive();selected=null;events=[];if(narrowTab)engine="codex";codexMounted=true;await tick();await codexRef?.openTaskSession(task);return;}
-    codexRef?.closeDetail();codexDetailOpen=false;stopLive();discardLive();if(narrowTab)engine=task.provider;let latest=exact?task:latestThreadMember(tasks,task);if(latest.listProjection)try{const data=await api(`/api/tasks/${latest.provider}/${encodeURIComponent(latest.id)}/snapshot`,{}, {caller:"App.openTask.snapshot"});if(data?.task){latest=data.task;taskState.upsert(latest);}}catch(value){error=value instanceof Error?value.message:String(value);return;}selected=latest;events=[];lastLiveSequence=0;liveIds.clear();startLive();await loadThreadEvents(latest,true,true);
+    codexRef?.closeDetail();codexDetailOpen=false;stopLive();discardLive();if(narrowTab)engine=task.provider;
+    const latest=exact?task:latestThreadMember(tasks,task);
+    // Paint the selected session immediately; detail and history do not depend
+    // on each other. A slow prior selection must never reopen itself.
+    selected=latest;events=[];lastLiveSequence=0;liveIds.clear();liveStatus=latest.owned&&active.has(latest.status)?"Delayed":"History";
+    const current=()=>generation===taskOpenGeneration&&selected?.id===latest.id;
+    const detail=latest.listProjection?(async()=>{
+      try{
+        const data=await api(`/api/tasks/${latest.provider}/${encodeURIComponent(latest.id)}/snapshot`,{}, {caller:"App.openTask.snapshot"});
+        if(!current()||!data?.task)return;
+        // Live history may have already observed completion while detail was
+        // in flight. Keep that newer status when hydrating the full task.
+        const hydrated={...data.task,status:canApplySnapshotStatus(selected!.status,data.task.status)?data.task.status:selected!.status};
+        selected=hydrated;taskState.upsert(hydrated);
+      }catch(value){if(current())error=value instanceof Error?value.message:String(value);}
+    })():Promise.resolve();
+    // Subscribe from the cursor the history snapshot reports. Subscribing first
+    // replays an active session from sequence 0: up to 2,000 events delivered
+    // in one synchronous burst, each fanning out to every liveness subscriber.
+    const history=loadThreadEvents(latest,true,true).then(()=>{if(current())startLive();});
+    await Promise.all([detail,history]);
+    // Detail can reveal that a row listed as settled is still running.
+    if(current()&&!liveUnsubscribe&&selected&&active.has(selected.status))startLive();
   }
   async function openHistoryResult(result:any){
     searchOpen=false;updateSearchQuery("");
@@ -1725,7 +1793,9 @@
     if(result.provider==="codex"&&result.threadId){engine="codex";codexMounted=true;await tick();await codexRef?.openSearchResult(result);}
   }
   function relatedWorkspaceSessions(workspaceId:string){const byThread=new Map<string,Task>();for(const task of tasks.filter(item=>item.workspaceId===workspaceId)){const key=task.threadId?`${task.provider}:${task.threadId}`:task.id,current=byThread.get(key);if(!current||task.updatedAt>current.updatedAt)byThread.set(key,task);}return[...byThread.values()].sort((left,right)=>right.updatedAt.localeCompare(left.updatedAt)).slice(0,30);}
-  function openWorkspaceFiles(workspace:Workspace,initialFile?:WorkspaceViewerContext["initialFile"],sourceTaskId?:string|null,initialEdit=false){workspaceViewerLayout={layout:"window",reversed:false};workspaceViewer={workspace,initialFile,sourceTaskId,initialEdit};}
+  async function loadEmbeddedApps(){try{embeddedApps=normalizeEmbeddedApps(await api("/api/embedded-apps",{},{caller:"App.embeddedApps"}));}catch{embeddedApps=[];}}
+  function openEmbeddedApp(app:EmbeddedAppInfo){if(embeddedApp?.id===app.id)return;workspaceViewer=null;workspaceViewerLayout={layout:"window",reversed:false};embeddedApp=app;}
+  function openWorkspaceFiles(workspace:Workspace,initialFile?:WorkspaceViewerContext["initialFile"],sourceTaskId?:string|null,initialEdit=false){embeddedApp=null;workspaceViewerLayout={layout:"window",reversed:false};workspaceViewer={workspace,initialFile,sourceTaskId,initialEdit};}
   async function openConversationFile(file:{path:string;pathBase:"workspace"|"task-cwd";sourceTaskId?:string;workspaceId?:string;line?:number;initialEdit?:boolean}){
     const workspaceId=file.workspaceId??selected?.workspaceId,sourceTaskId=file.sourceTaskId??selected?.id;
     if(!workspaceId)return;
@@ -1937,7 +2007,7 @@
     return (rows.join("\n\n")||String(selected?.log??selected?.prompt??"").trim()).slice(-20000);
   }
   function openAssist(){if(!selected)return;assistSourceContent=currentAssistSource();const provider=providerDisplayName(selected.provider),activeSession=active.has(selected.status);assistPrompt=$t(activeSession?"assist.defaultActivePrompt":"assist.defaultCompletedPrompt",{provider,content:assistSourceContent});assistTargetProvider=selected.provider==="codex"?"claude":"codex";assistTargetModel="";assistTargetEffort="default";assistTargetTier=null;assistOpen=true;}
-  async function createAssist(){if(!selected||!assistTargetModel||!assistPrompt.trim()||!assistSourceContent.trim()||sending)return;sending=true;try{const data=await api(`/api/tasks/${selected.provider}/${encodeURIComponent(selected.id)}/assist`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({targetProvider:assistTargetProvider,executionHostId:selected.executionHostId??"local",workspaceId:selected.workspaceId,title:$t("assist.sessionTitle",{title:selected.title}),prompt:assistPrompt,sourceContent:assistSourceContent,model:assistTargetModel,reasoningEffort:assistTargetEffort,serviceTier:assistTargetTier})});selectedAssistId=data.session.id;collaborations=[data.session,...collaborations.filter(item=>item.id!==data.session.id)];assistOpen=false;assistPrompt="";assistSourceContent="";}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
+  async function createAssist(){if(!selected||!assistTargetModel||!assistPrompt.trim()||!assistSourceContent.trim()||sending)return;sending=true;try{const data=await api(`/api/tasks/${selected.provider}/${encodeURIComponent(selected.id)}/assist`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({targetProvider:assistTargetProvider,executionHostId:selected.executionHostId??"local",workspaceId:selected.workspaceId,title:$t("assist.sessionTitle",{title:selected.title}),prompt:assistPrompt,sourceContent:assistSourceContent,model:assistTargetModel,reasoningEffort:assistTargetEffort,serviceTier:assistTargetTier})});selectedAssistId=data.session.id;assists=[data.session,...assists.filter(item=>item.id!==data.session.id)];assistOpen=false;assistPrompt="";assistSourceContent="";}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
   // A row always belongs to the panel's current tab, so openTask keeps it.
   async function openFromSessionPanel(entry:BrowserListItem){
     if(entry.kind==="collaboration"){await openCollaboration(entry.id);return;}
@@ -1953,21 +2023,22 @@
   function submitFollowupKey(event:KeyboardEvent){if(!shouldSubmitOnEnter(event,enterToSend)||sending||(!followup.trim()&&!msgAttachments.length))return;event.preventDefault();void sendFollowup();}
   // ⌘Enter / Ctrl+Enter always starts; a bare Enter follows the "Enter to send" preference.
   function submitCreateKey(event:KeyboardEvent){const permission=createPermissionFor(createProvider),reviewDanger=(createKind==="parallel"||createKind==="review")&&reviewFullAutoSelected();const modifierEnter=event.key==="Enter"&&(event.metaKey||event.ctrlKey)&&!event.altKey&&!event.isComposing;if(!(modifierEnter||shouldSubmitOnEnter(event,enterToSend))||sending||!createPrompt.trim()||createConnectionBlocked||(createKind==="single"&&permission===":danger-full-access"&&!dangerConfirmed)||(reviewDanger&&!dangerConfirmed))return;event.preventDefault();void createTask();}
-  async function action(kind:"message"|"fork"|"stop") {
+  async function action(kind:"message"|"fork"|"stop",retryPrompt?:string) {
     if(!selected||sending)return;
     sending=true;followupStarting=kind==="message";
     try {
       const suffix=kind==="message"?"messages":kind;
-      const body=kind==="message"?JSON.stringify({prompt:withAttachments(followup,msgAttachments)}):JSON.stringify({});
+      const sent=retryPrompt??withAttachments(followup,msgAttachments);
+      const body=kind==="message"?JSON.stringify({prompt:sent}):JSON.stringify({});
       const data=await api(`/api/tasks/${selected.provider}/${encodeURIComponent(selected.id)}/${suffix}`,{method:"POST",headers:{"Idempotency-Key":uuid()},body});
       if(kind==="message"&&data.queued){
         // A turn started between the polled snapshot and this request, so the
         // server queued the message instead of opening a second process on the
         // session. The queue panel owns it now; no optimistic request card.
-        followup="";msgAttachments=[];await queuedTaskStarted(data.task);
+        if(retryPrompt===undefined){followup="";msgAttachments=[];}await queuedTaskStarted(data.task);
       }else if(kind==="message"){
         // Same session: keep the transcript, append the new user turn, stream the new worker.
-        flushLive();stopLive();discardLive();const next={...data.task,metadata:{...selected.metadata,...data.task.metadata}};taskState.upsert(next);selected=next;const sent=withAttachments(followup,msgAttachments);followup="";msgAttachments=[];
+        flushLive();stopLive();discardLive();const next={...data.task,metadata:{...selected.metadata,...data.task.metadata}};taskState.upsert(next);selected=next;if(retryPrompt===undefined){followup="";msgAttachments=[];}
         lastLiveSequence=0;
         // Stamp the optimistic request with the turn it belongs to. An anonymous
         // copy cannot be paired with the same row in the server snapshot, so the
@@ -1979,9 +2050,32 @@
     } catch(e) { error=e instanceof Error?e.message:String(e); }
     finally { sending=false;followupStarting=false; }
   }
+  // Edits an earlier input. "replace" keeps this session and drops the edited
+  // input with everything after it; "branch" opens the new forked session.
+  async function rewindInput(anchor:InputRewindAnchor,prompt:string,mode:InputRewindMode){
+    if(!selected||sending||active.has(selected.status))return false;
+    const current=selected;sending=true;followupStarting=mode==="replace";
+    try{
+      const data=await api(`/api/tasks/${current.provider}/${encodeURIComponent(current.id)}/rewind`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({prompt,mode,anchor})});
+      if(mode==="branch"){taskState.upsert(data.task);await openTask(data.task);return true;}
+      flushLive();stopLive();discardLive();
+      const next={...data.task,metadata:{...current.metadata,...data.task.metadata}};taskState.upsert(next);selected=next;
+      events=[...eventsBeforeInput(events,anchor,current.provider),{type:"message",content:prompt,timestamp:next.createdAt,taskId:next.id,metadata:{role:"user",section:"request"}} as AgentEvent];
+      lastLiveSequence=0;liveIds.clear();startLive();
+      return true;
+    }catch(e){
+      error=e instanceof Error?e.message:String(e);
+      return false;
+    }finally{sending=false;followupStarting=false;}
+  }
+  $: inputEditAvailable=Boolean(selected&&(selected.provider==="codex"||selected.provider==="claude")&&selected.owned&&selected.ownership!=="external"&&selected.threadId&&(selected.executionHostId??"local")==="local");
   async function sendFollowup(){
     if(!selected||sending||(!followup.trim()&&!msgAttachments.length))return;
     if(!active.has(selected.status))return action("message");
+    return queueFollowup();
+  }
+  async function queueFollowup(){
+    if(!selected?.threadId||sending||(!followup.trim()&&!msgAttachments.length))return;
     sending=true;try{const sent=withAttachments(followup,msgAttachments);if(await messageQueueRef?.enqueue(sent)){followup="";msgAttachments=[];}}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}
   }
   async function queuedTaskStarted(task:Task){
@@ -2001,7 +2095,7 @@
   async function toggleFollow(){if(!selected||selected.owned||sending)return;sending=true;try{const enabled=selected.metadata?.controlState!=="follow",data=await api(`/api/tasks/${selected.provider}/${encodeURIComponent(selected.id)}/follow`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({enabled})});selected=data.task;taskState.upsert(data.task);}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
   async function takeControl(){if(!selected||selected.owned||sending||!confirm($t("session.takeControlOwnedConfirm")))return;sending=true;try{const data=await api(`/api/tasks/${selected.provider}/${encodeURIComponent(selected.id)}/take-control`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirm:true})});taskState.upsert(data.task);await openTask(data.task);}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
   async function copy(value:string|null){if(value)await navigator.clipboard.writeText(value);}
-  async function copySelected(kind:"task"|"thread"){if(!selected)return;await copy(kind==="task"?selected.nativeId:selected.threadId);}
+  async function copySelected(kind:"task"|"thread"){if(!selected)return;await copy(kind==="task"?(selected.nativeId??selected.id):selected.threadId);}
   function beginRename(){if(!selected)return;renameTitle=selected.title??"";renameEditing=true;}
   function cancelRename(){renameEditing=false;renameTitle=selected?.title??"";}
   function renameKeydown(event:KeyboardEvent){if(event.isComposing)return;if(event.key==="Escape"){event.preventDefault();cancelRename();}else if(event.key==="Enter"){event.preventDefault();void saveRename();}}
@@ -2062,6 +2156,7 @@
   onMount(()=>{
     let disposed=false;
     let disposeApplication=()=>{};
+    void loadEmbeddedApps();
     let ownerCheckRunning=false;
     const colorScheme=window.matchMedia("(prefers-color-scheme: light)");
     const syncSystemTheme=()=>{if(theme==="auto")syncThemeChrome();};
@@ -2183,11 +2278,15 @@
   <div class="create-options-loading provider-connection-pending" role="status"><LoaderCircle class="spin" size={17}/><span>{$t("provider.connectionChecking")}</span></div>
 {/snippet}
 
+{#snippet promptRecommendation()}
+  {#if createPrompt.trim()}<div class="intake-recommendation"><span><strong>{$t("recommend.title")}</strong><small>{$t(`recommend.${intakeRecommendation.reason}`)} · {intakeRecommendation.kind==="review"?$t("create.review"):(intakeRecommendation.provider==="codex"?"Codex":"Claude")}</small></span><Button size="sm" onclick={applyIntakeRecommendation}>{$t("recommend.apply")}</Button></div>{/if}
+{/snippet}
+
 {#snippet providerConnectionsEmpty()}
-  <div class="provider-connection-empty" role="status">
-    <strong>{$t("provider.noneConnected")}</strong>
-    <small>{$t("provider.noneConnectedBody")}</small>
-    <button type="button" onclick={openProviderConnections}>{$t("provider.openConnections")}</button>
+  <div class="create-connection-banner" role="status">
+    <CircleAlert size={17}/>
+    <div><strong>{$t("provider.noneConnected")}</strong><small>{$t("provider.noneConnectedBody")}</small></div>
+    <Button size="sm" onclick={openProviderConnections}>{$t("provider.openConnections")}</Button>
   </div>
 {/snippet}
 
@@ -2251,89 +2350,109 @@
       {@const overviewWaiting=overviewActive.filter(task=>task.status==="waiting")}
       {@const overviewRunning=overviewActive.filter(task=>task.status!=="waiting")}
       {@const overviewCompleted=latestThreadRows(overviewTasks).filter(task=>task.status==="completed").sort((left,right)=>right.updatedAt.localeCompare(left.updatedAt)).slice(0,5)}
-      {@const overviewCompletedToday=latestThreadRows(overviewTasks).filter(task=>task.status==="completed"&&sameLocalDay(task.updatedAt)).length}
-      {@const overviewDirty=workspaces.filter(item=>Boolean(item.lastGitStatus?.dirty)).length}
+      {@const overviewDirty=workspaces.reduce((count,item)=>count+(item.lastGitStatus?.changedFiles?.length??0),0)}
       {@const overviewOnline=hosts.filter(item=>item.status==="online"||item.status==="connected").length}
-      <main class="overview-page home-page">
-        <header class="home-head">
-          <div><h1>{$t("nav.home")}</h1><p class="home-line">{$t("home.summaryLine",{running:overviewRunning.length,waiting:overviewWaiting.length})}</p></div>
-          <button type="button" class="ui-btn ui-btn-primary home-new" onclick={()=>void openCreate()}><Plus size={16}/>{$t("nav.newTask")}</button>
-        </header>
+      <main class="overview-page home-page" aria-label={$t("nav.home")}>
         <div class="home-kpis">
           <button type="button" class="home-kpi" onclick={()=>{openSessions();selectViewTab("active");}}><strong>{overviewRunning.length}</strong><span>{$t("home.kpi.running")}</span></button>
-          <button type="button" class="home-kpi" onclick={()=>{openSessions();selectViewTab("all");}}><strong>{overviewCompletedToday}</strong><span>{$t("home.kpi.completedToday")}</span></button>
-          <button type="button" class="home-kpi" class:warn={overviewDirty>0} onclick={()=>{globalTab="workspace";openGlobalSettings();}}><strong>{overviewDirty}</strong><span>{$t("home.kpi.uncommitted")}</span></button>
-          <button type="button" class="home-kpi" class:err={hosts.length>0&&overviewOnline<hosts.length} onclick={openOverviewWorker}><strong>{overviewOnline}<small>/{hosts.length}</small></strong><span>{$t("home.kpi.workers")}</span></button>
+          <button type="button" class="home-kpi" class:warn={overviewWaiting.length>0} onclick={()=>{openSessions();selectViewTab("waiting");}}><strong>{overviewWaiting.length}</strong><span>{$t("home.needsAttention")}</span></button>
+          <button type="button" class="home-kpi" onclick={()=>{globalTab="workspace";openGlobalSettings();}}><strong>{overviewDirty}</strong><span>{$t("home.kpi.uncommitted")}</span></button>
+          <button type="button" class="home-kpi" class:ok={hosts.length>0&&overviewOnline===hosts.length} class:err={hosts.length>0&&overviewOnline<hosts.length} onclick={openOverviewWorker}><strong>{overviewOnline}<small>/{hosts.length}</small></strong><span>{$t("home.kpi.workers")}</span></button>
         </div>
         <div class="overview-grid">
           <div class="overview-main">
-          {#if overviewWaiting.length}
-          <section class="overview-panel home-attention">
-            <header><div><h2>{$t("home.needsAttention")}</h2></div><span class="overview-count">{overviewWaiting.length}</span></header>
-            <div class="home-attention-list">
-              {#each overviewWaiting as task (task.id)}
-                <button type="button" onclick={()=>openTask(task)}><StatusBadge state="attention"/><span class="home-row-copy"><strong>{task.title||$t("task.untitled")}</strong><small>{providerDisplayName(task.provider)} · {workspaces.find(item=>item.id===task.workspaceId)?.displayName??projectLabel(task)} · {ago(task.updatedAt)}</small></span><span class="home-row-open">{$t("home.open")} ›</span></button>
-              {/each}
-            </div>
-          </section>
-          {/if}
-          <section class="overview-panel overview-active" class:overview-active-empty={!overviewRunning.length}>
-            <header><div><span class="overview-kicker">{$t("overview.active")}</span><h2>{$t("overview.activeTitle")}</h2></div><span class="overview-count">{$t("overview.activeCount",{count:overviewRunning.length})}</span></header>
-            {#if overviewRunning.length}
-              <div class="overview-task-stack">
-                {#each overviewRunning as task (task.id)}
-                  <TaskLivenessPanel {task} {api} density={overviewExpandedTaskId===task.id?"full":"compact"} hostName={hostName(task.executionHostId)} workspaceName={workspaces.find(item=>item.id===task.workspaceId)?.displayName??projectLabel(task)} onopen={()=>openTask(task)} onexpand={()=>overviewExpandedTaskId=task.id}/>
-                {/each}
-              </div>
+          <section class="overview-panel overview-active">
+            <header><h2>{$t("home.inProgress")}</h2><button type="button" onclick={openSessions}>{$t("overview.allSessions")} ›</button></header>
+            {#each overviewActive as task (task.id)}
+              <TaskLivenessPanel {task} {api} density="compact" hostName={hostName(task.executionHostId)} workspaceName={workspaces.find(item=>item.id===task.workspaceId)?.displayName??projectLabel(task)} onopen={()=>openTask(task)}/>
             {:else}
-              <div class="overview-empty"><Check size={22}/><strong>{$t("overview.noActive")}</strong><span>{$t("overview.noActiveBody")}</span></div>
-            {/if}
+              <div class="session-list-state" role="status">
+                <span class="session-state-icon" class:loading>{#if loading}<LoaderCircle class="spin" size={20}/>{:else}<Inbox size={20}/>{/if}</span>
+                <strong>{$t(loading?"task.loading":"overview.noActive")}</strong>
+                <small>{$t(loading?"sessions.loadingHint":"overview.noActiveBody")}</small>
+              </div>
+            {/each}
           </section>
             <section class="overview-panel overview-recent">
-              <header><div><h2>{$t("overview.recent")}</h2></div><button type="button" onclick={openSessions}>{$t("overview.allSessions")} ›</button></header>
+              <header><h2>{$t("overview.recent")}</h2><button class="home-link" type="button" onclick={openSessions}>{$t("overview.allSessions")} <ChevronRight size={13}/></button></header>
               <div class="overview-recent-list">
                 {#each overviewCompleted as task (task.id)}
-                  <button type="button" onclick={()=>openTask(task)}><span><Check size={15}/></span><span class="overview-recent-copy"><strong>{task.title||$t("task.untitled")}</strong><span class="meta"><span class="engine {task.provider}">{providerDisplayName(task.provider)}</span><SessionModelBadges provider={task.provider} modelLabel={task.provider==="claude"?claudeModelName(task.requestedModel):(task.requestedModel??$t("model.default"))} effort={task.requestedReasoningEffort} serviceTier={task.requestedServiceTier}/></span></span><small>{ago(task.updatedAt)}</small></button>
+                  <button class="home-list-row" type="button" onclick={()=>openTask(task)}>
+                    <span class="home-row-icon ok"><Check size={13}/></span>
+                    <span class="home-list-copy">
+                      <strong>{task.title||$t("task.untitled")}</strong>
+                      <span class="home-list-meta meta">
+                        <span class="engine {task.provider}">{providerDisplayName(task.provider)}</span>
+                        <SessionModelBadges provider={task.provider} modelLabel={task.provider==="claude"?claudeModelName(task.requestedModel):(task.requestedModel??$t("model.default"))} effort={task.requestedReasoningEffort} serviceTier={task.requestedServiceTier}/>
+                        <span>· {workspaces.find(item=>item.id===task.workspaceId)?.displayName??projectLabel(task)}</span>
+                      </span>
+                    </span>
+                    <time datetime={task.updatedAt}>{ago(task.updatedAt)}</time>
+                  </button>
                 {:else}
-                  <p class="overview-side-empty">{$t("overview.noRecent")}</p>
+                  <p class="home-list-row home-list-note">{$t("overview.noRecent")}</p>
                 {/each}
               </div>
             </section>
-          <CollaborationBoardPanel {api} {workspaces} executionConfig={collaborationBoardExecutionConfig()} onopen={openCollaborationBoard} onopenall={()=>openCollaborationBoard()}/>
+            <CollaborationBoardPanel {api} {workspaces} executionConfig={collaborationBoardExecutionConfig()} onopen={openCollaborationBoard} onopenall={()=>openCollaborationBoard()}/>
           </div>
           <aside class="overview-side">
             <section class="overview-panel overview-quick">
-              <header><div><h2>{$t("overview.quickCreate")}</h2></div></header>
+              <header><h2>{$t("overview.quickCreate")}</h2></header>
               <div class="overview-quick-grid">
+                {#snippet quickAction(Icon: typeof Bot, title:string, description:string, action:()=>void)}
+                  <button type="button" class="home-list-row" onclick={action}>
+                    <span class="home-row-icon"><Icon size={14}/></span>
+                    <span class="home-list-copy"><strong>{title}</strong><small>{description}</small></span>
+                    <ChevronRight class="home-chevron" size={14}/>
+                  </button>
+                {/snippet}
                 {#if providerConnectionPhase==="none"}
-                  <button type="button" onclick={openProviderConnections}><strong>{$t("provider.noneConnected")}</strong><small>{$t("provider.noneConnectedBody")}</small></button>
+                  <div class="home-list-row home-warning-row">
+                    <span class="home-row-icon warn"><TriangleAlert size={14}/></span>
+                    <span class="home-list-copy"><strong>{$t("provider.noneConnected")}</strong><small>{$t("home.connectProviderHint")}</small></span>
+                    <button type="button" class="home-tonal" onclick={openProviderConnections}>{$t("provider.connectionSettings")}</button>
+                  </div>
                 {/if}
-                {#if providerConnected(providerConnections,"codex")}<button type="button" onclick={()=>openOverviewCreate("codex")}><strong>{$t("overview.newCodex")}</strong><small>{$t("overview.newCodexBody")}</small></button>{/if}
-                {#if providerConnected(providerConnections,"claude")}<button type="button" onclick={()=>openOverviewCreate("claude")}><strong>{$t("overview.newClaude")}</strong><small>{$t("overview.newClaudeBody")}</small></button>{/if}
-                {#if creatableProviders.length}<button type="button" onclick={()=>openCollaborationBoard()}><strong>{$t("collaborationBoard.newCard")}</strong><small>{$t("collaborationBoard.quickCreateBody")}</small></button>{/if}
-                {#if creatableProviders.length>1}<button type="button" onclick={openOverviewReview}><strong>{$t("overview.startReview")}</strong><small>{$t("overview.startReviewBody")}</small></button>{/if}
-                <button type="button" onclick={openOverviewWorker}><strong>{$t("overview.connectWorker")}</strong><small>{$t("overview.connectWorkerBody")}</small></button>
+                {#if providerConnected(providerConnections,"codex")}{@render quickAction(SquareTerminal,$t("overview.newCodex"),$t("overview.newCodexBody"),()=>openOverviewCreate("codex"))}{/if}
+                {#if providerConnected(providerConnections,"claude")}{@render quickAction(Bot,$t("overview.newClaude"),$t("overview.newClaudeBody"),()=>openOverviewCreate("claude"))}{/if}
+                {#if creatableProviders.length}{@render quickAction(KanbanSquare,$t("collaborationBoard.newCard"),$t("collaborationBoard.quickCreateBody"),()=>openCollaborationBoard())}{/if}
+                {#if creatableProviders.length>1}{@render quickAction(GitPullRequest,$t("overview.startReview"),$t("overview.startReviewBody"),openOverviewReview)}{/if}
+                {@render quickAction(Server,$t("overview.connectWorker"),$t("home.addRemoteHost"),openOverviewWorker)}
               </div>
             </section>
             <section class="overview-panel home-workspaces">
-              <header><div><h2>{$t("nav.workspaces")}</h2></div><button type="button" onclick={()=>{globalTab="workspace";openGlobalSettings();}}>{$t("settings.title")} ›</button></header>
-              <div class="home-workspace-list">
-                {#each workspaces.slice(0,8) as workspace (workspace.id)}
-                  <button type="button" title={$t("home.newTaskIn")} onclick={()=>void openCreateInWorkspace(workspace)}><span class="home-row-copy"><strong>{workspace.displayName}</strong><small class="mono">{workspace.lastGitStatus?.branch??hostName(workspace.hostId)}</small></span>{#if workspace.lastGitStatus?.dirty}<span class="home-dirty warn-text">{$t("home.workspaceDirty",{count:Array.isArray(workspace.lastGitStatus?.changedFiles)?workspace.lastGitStatus.changedFiles.length:0})}</span>{:else}<span class="home-dirty">{$t("home.workspaceClean")}</span>{/if}</button>
-                {:else}
-                  <p class="overview-side-empty">{$t("home.noWorkspaces")}</p>
-                {/each}
-              </div>
+              <header><h2>{$t("nav.workspaces")}</h2><button class="home-link" type="button" onclick={()=>{globalTab="workspace";openGlobalSettings();}}>{$t("settings.title")} <ChevronRight size={13}/></button></header>
+              {#each workspaces.slice(0,8) as workspace (workspace.id)}
+                <button type="button" class="home-list-row" title={$t("home.newTaskIn")} onclick={()=>void openCreateInWorkspace(workspace)}>
+                  <span class="home-row-icon"><FolderGit2 size={14}/></span>
+                  <span class="home-list-copy"><strong>{workspace.displayName}</strong><small>{hostName(workspace.hostId)}{#if workspace.lastGitStatus?.branch} · {workspace.lastGitStatus.branch}{/if}</small></span>
+                  <span class="home-mini" class:warn={workspace.lastGitStatus?.dirty}>{workspace.lastGitStatus?.dirty?$t("home.workspaceDirty",{count:workspace.lastGitStatus.changedFiles?.length??0}):$t("home.workspaceClean")}</span>
+                </button>
+              {:else}
+                <p class="home-list-row home-list-note">{$t("home.noWorkspaces")}</p>
+              {/each}
             </section>
             <section class="overview-panel overview-workers">
-              <header><div><h2>{$t("overview.workers")}</h2></div><span class="overview-muted">{$t("overview.justUpdated")}</span></header>
+              <header><h2>{$t("overview.workers")}</h2><span class="home-list-note">{$t("overview.justUpdated")}</span></header>
               <div class="overview-worker-list">
                 {#each hosts as host}
-                  {@const hostActiveCount=latestThreadRows(tasks).filter(task=>active.has(task.status)&&(task.executionHostId??"local")===host.id).length}
-                  {@const hostProviders=[...new Set(latestThreadRows(tasks).filter(task=>(task.executionHostId??"local")===host.id).map(task=>providerDisplayName(task.provider)))]}
-                  <div class:worker-offline={host.status!=="online"&&host.status!=="connected"}><span><strong><i class:online={host.status==="online"||host.status==="connected"}></i>{host.displayName}</strong><small>{$t("overview.heartbeat",{time:host.lastSeenAt?ago(host.lastSeenAt):$t("common.unknown")})}</small><small>{hostActiveCount?$t("overview.hostActive",{count:hostActiveCount}):$t("overview.hostIdle")}{#if hostProviders.length} · {hostProviders.join(" · ")}{/if}</small></span>{#if host.status!=="online"&&host.status!=="connected"}<button type="button" onclick={openOverviewWorker}>{$t("overview.diagnoseHost")}</button>{/if}</div>
+                  {@const online=host.status==="online"||host.status==="connected"}
+                  {@const hostTasks=latestThreadRows(tasks).filter(task=>(task.executionHostId??"local")===host.id)}
+                  {@const activeCount=hostTasks.filter(task=>active.has(task.status)).length}
+                  {@const providers=[...new Set(hostTasks.map(task=>providerDisplayName(task.provider)))]}
+                  <div class="home-list-row">
+                    <i class="home-worker-dot" class:online></i>
+                    <span class="home-list-copy">
+                      <strong>{host.displayName}</strong>
+                      <small>{activeCount?$t("overview.hostActive",{count:activeCount}):$t("overview.hostIdle")}{#if providers.length} · {providers.join(" · ")}{/if}</small>
+                      <small>{host.lastSeenAt?$t("overview.heartbeat",{time:ago(host.lastSeenAt)}):$t("home.heartbeatPending")}</small>
+                    </span>
+                    {#if online}<span class="home-mini ok">{$t("status.online")}</span>
+                    {:else}<button type="button" class="home-tonal" onclick={openOverviewWorker}>{$t("overview.diagnoseHost")}</button>{/if}
+                  </div>
                 {:else}
-                  <p class="overview-side-empty">{$t("overview.noWorkers")}</p>
+                  <p class="home-list-row home-list-note">{$t("overview.noWorkers")}</p>
                 {/each}
               </div>
             </section>
@@ -2392,7 +2511,7 @@
       {/if}
     </div>
     {/if}
-    {#if codexMounted}<div class="codex-session-pane" hidden={engine!=="codex"&&!codexDetailOpen}><CodexSessions active={engine==="codex"||codexDetailOpen} {api} bind:this={codexRef} bind:status={codexStatus} bind:projectId={codexProjectFilter} bind:source={codexSourceFilter} bind:ownership={codexOwnershipFilter} bind:model={codexModelFilter} sessionScope="regular" classificationContext={sessionClassificationContext} {taskState} {query} {enterToSend} {scrollAutoSwitch} {projects} {workspaces} {hosts} modelOptions={availableCodexModels()} providerQuota={quota?.codex??null} {codexAvatar} onDetail={(o,taskId)=>{codexDetailOpen=o;codexDetailTaskId=taskId??null;}} onRecentStatus={(recent)=>codexSessionRecent=recent} onOpenTask={(task)=>openTask(task)} onOpenFile={openConversationFile}/></div>{/if}
+    {#if codexMounted}<div class="codex-session-pane" hidden={engine!=="codex"&&!codexDetailOpen}><CodexSessions onresetfilters={resetSessionList} active={engine==="codex"||codexDetailOpen} {compactShell} {api} bind:this={codexRef} bind:status={codexStatus} bind:projectId={codexProjectFilter} bind:source={codexSourceFilter} bind:ownership={codexOwnershipFilter} bind:model={codexModelFilter} sessionScope="regular" classificationContext={sessionClassificationContext} {taskState} {query} {enterToSend} {scrollAutoSwitch} {projects} {workspaces} {hosts} modelOptions={availableCodexModels()} providerQuota={quota?.codex??null} {codexAvatar} onDetail={(o,taskId)=>{codexDetailOpen=o;codexDetailTaskId=taskId??null;}} onRecentStatus={(recent)=>codexSessionRecent=recent} onOpenTask={(task)=>openTask(task)} onOpenFile={openConversationFile}/></div>{/if}
     {#if engine!=="codex"&&!codexDetailOpen}<main class="task-list session-browser-list">
       {#if searchOpen&&query.trim()}
         <HistorySearchResults {api} {query} {workspaces} initialProvider={engine==="claude"?"claude":""} onopen={openHistoryResult}/>
@@ -2419,8 +2538,7 @@
           <button class="destructive" onclick={openTaskBulkDelete} disabled={!taskBulkSelected.size}><Trash2 size={16}/>{$t("common.delete")}</button>
       </div>
       {/if}
-      {#if loading && !browserRows.length}<div class="empty"><RefreshCw class="spin" size={24}/><p>{$t("task.loading")}</p></div>
-      {:else if !browserRows.length}<div class="empty"><Bot size={28}/><p>{engine==="conversation"?$t("task.emptyConversation"):engine==="collaboration-work"?$t("task.emptyCollaborationWork"):engine==="conversation-linked"?$t("task.emptyLinked"):$t("task.emptyVisible")}</p></div>
+      {#if !browserRows.length}<SessionListState {loading} onreset={resetSessionList}/>
       {:else}
         {@const list = browserRows}
         {@const pageCount = Math.max(1, Math.ceil(list.length / PAGE_SIZE))}
@@ -2457,7 +2575,7 @@
                 <SessionModelBadges provider={task.provider} modelLabel={task.provider==="claude"?claudeModelName(task.requestedModel):(task.requestedModel??$t("model.default"))} effort={task.requestedReasoningEffort} serviceTier={task.requestedServiceTier}/>
                 {#if task.metadata?.collaborationParticipantId}<span class="assist-badge">{$t("collaboration.linked")}</span>{/if}
                 {#if fanoutSummary(task)}{@const fanout=fanoutSummary(task)!}<span class="fanout-badge" class:waiting={fanout.waiting>0}><span class="fanout-pips" aria-hidden="true">{#each Array(Math.min(fanout.total,6)) as _pip, pip}<i class:on={pip<fanout.running+fanout.waiting}></i>{/each}</span>{$t(fanout.waiting?"fanout.badgeWaiting":"fanout.badge",{running:fanout.running+fanout.waiting,total:fanout.total,waiting:fanout.waiting})}</span>{/if}
-                {#if collaborations.some(item=>item.mode==="assist"&&item.sourceTaskId===task.id)}<span class="assist-badge">{$t(task.provider==="codex"?"assist.reviewOnce":"assist.opinionOnce",{name:providerNickname(task.provider==="codex"?"claude":"codex")})}</span>{/if}
+                {#if assists.some(item=>item.sourceTaskId===task.id)}<span class="assist-badge">{$t(task.provider==="codex"?"assist.reviewOnce":"assist.opinionOnce",{name:providerNickname(task.provider==="codex"?"claude":"codex")})}</span>{/if}
                 <span class="host-badge">{hostName(task.executionHostId)}</span>
                 <span>{projectLabel(task)}</span>
                 <StatusBadge size="sm" state={taskBadgeState(task.status)}/>
@@ -2498,6 +2616,7 @@
   <!-- The former right rail's 작업 메뉴: every action keeps its old condition. -->
   <Menu label={$t("session.controls")} size="sm" class="task-heading-menu">
     {#snippet children({close})}
+      {#if compactShell}<ChangedFilesChip files={detailFileEntries} canOpen={detailFileCanOpen} onopen={(file)=>{close();openDetailFile(file);}}/>{#if task.provider==="claude"||task.provider==="codex"}{#key task.provider}<BillingToggle provider={task.provider}/>{/key}{/if}{/if}
       {#if selectedOutcomeAvailable}<button type="button" role="menuitem" onclick={()=>{close();showTaskOutcome();}}><FileText size={16}/>{$t("outcome.viewDetails")}</button>{/if}
       {#if canContinue()}<button type="button" role="menuitem" title={$t("session.fork")} onclick={()=>{close();action("fork");}} disabled={sending}><GitBranch size={16}/>{$t("session.fork")}</button>{/if}
       {#if task.owned}<button type="button" role="menuitem" title={$t("handoff.newSessionTitle")} onclick={()=>{close();handoffOpen=true;}} disabled={sending}><ArrowRightLeft size={16}/>{$t("handoff.title")}</button>{/if}
@@ -2513,18 +2632,23 @@
   <aside class="session-panel" aria-label={$t("session.panelLabel")}>
     <div class="session-panel-head">
       <label class="sessions-search session-panel-search"><Search size={15}/><input value={query} oninput={(event)=>updateSearchQuery(event.currentTarget.value)} placeholder={$t("sessions.searchPlaceholder")} aria-label={$t("sessions.searchPlaceholder")}/>{#if query}<button type="button" class="icon-button" aria-label={$t("common.clear")} onclick={()=>updateSearchQuery("")}><X size={14}/></button>{/if}</label>
-      <nav class="session-panel-engines" aria-label={$t("session.engineFilter")}>
-        {#each sessionEngineTabs as item (item[0])}<button type="button" class:active={engine===item[0]} aria-pressed={engine===item[0]} onclick={()=>selectPanelEngine(item[0])}>{item[1]}</button>{/each}
-      </nav>
       <nav class="session-panel-views" aria-label={$t("session.statusFilter")}>
-        {#each SESSION_VIEW_TABS as tab (tab)}<button type="button" class:active={viewTab===tab} aria-pressed={viewTab===tab} onclick={()=>selectViewTab(tab,selectPanelEngine)}>{$t(`sessions.viewTab.${tab}`)}</button>{/each}
+        {#each sidebarStatuses as status}
+          <button type="button" class:active={currentStatus===status} aria-pressed={currentStatus===status} onclick={()=>selectStatus(status)}>{$t(sidebarStatusLabels[status])}</button>
+        {/each}
       </nav>
+      <div class="session-panel-filters">
+        <SessionFilterPill provider label={$t("sessions.providerFilter")} value={sidebarProvider} options={sidebarProviderOptions} onselect={(value)=>applySidebarFilters(value,sidebarScope)}/>
+        <SessionFilterPill label={$t("sessions.collabFilter")} value={sidebarScope} options={sidebarScopeOptions} onselect={(value)=>applySidebarFilters(sidebarProvider,value)}/>
+      </div>
+      {#if sidebarFilterCount}
+        <div class="session-panel-applied"><span>{$t("sessions.appliedCount",{count:sidebarFilterCount})}</span><button type="button" onclick={resetSessionList}>{$t("sessions.resetApplied")}</button></div>
+      {/if}
     </div>
     <div class="session-panel-list">
-      {#if loading&&!browserRows.length}<p class="session-panel-empty"><LoaderCircle class="spin" size={15}/>{$t("task.loading")}</p>
-      {:else if !browserRows.length}<p class="session-panel-empty">{engine==="conversation"?$t("task.emptyConversation"):engine==="collaboration-work"?$t("task.emptyCollaborationWork"):engine==="conversation-linked"?$t("task.emptyLinked"):$t("task.emptyVisible")}</p>
+      {#if !sidebarRows.length}<SessionListState {loading} onreset={resetSessionList}/>
       {:else}
-        {#each browserRows.slice(0,SESSION_PANEL_ROW_LIMIT) as entry (`${entry.kind}:${entry.id}`)}
+        {#each sidebarRows.slice(0,SESSION_PANEL_ROW_LIMIT) as entry (`${entry.kind}:${entry.id}`)}
           {@const state=taskBadgeState(entry.kind==="task"?entry.task.status:entry.collaboration.status)}
           {@const key=entry.kind==="task"?taskSessionKey(entry.task):`collaboration:${entry.id}`}
           <button type="button" class="session-panel-row" class:current={key===sessionPanelCurrent} aria-current={key===sessionPanelCurrent?"page":undefined} onclick={()=>void openFromSessionPanel(entry)}>
@@ -2535,7 +2659,7 @@
             </span>
           </button>
         {/each}
-        {#if browserRows.length>SESSION_PANEL_ROW_LIMIT}<button type="button" class="ui-btn ui-btn-ghost ui-btn-sm session-panel-more" onclick={openSessions}>{$t("session.panelShowAll",{count:browserRows.length})}</button>{/if}
+        {#if sidebarRows.length>SESSION_PANEL_ROW_LIMIT}<button type="button" class="ui-btn ui-btn-ghost ui-btn-sm session-panel-more" onclick={openSessions}>{$t("session.panelShowAll",{count:sidebarRows.length})}</button>{/if}
       {/if}
     </div>
   </aside>
@@ -2546,18 +2670,32 @@
     <main class="detail">
       <div class="detail-main">
       <section class="task-heading" class:collapsed={headingCollapsed} inert={chromeHidden} use:chromeCollapse>
-        <div class="task-heading-top"><SessionBadges provider={selected.provider} status={selected.status} liveMode={liveStatus} ownership={selected.ownership}/>{#if headingCollapsed}<strong class="collapsed-title">{selected.title}</strong>{/if}<span class="task-heading-tools"><ChangedFilesChip files={detailFileEntries} canOpen={detailFileCanOpen} onopen={openDetailFile}/>{#if selected.provider==="claude"}<ClaudeBillingToggle/>{/if}{@render sessionActionsMenu(selected)}</span><button class="heading-toggle" aria-label={$t(headingCollapsed?"session.expandTitle":"session.collapseTitle")} title={$t(headingCollapsed?"session.expandTitle":"session.collapseTitle")} onclick={()=>headingCollapsed=!headingCollapsed}>{#if headingCollapsed}<ChevronDown size={18}/>{:else}<ChevronUp size={18}/>{/if}</button></div>
-        {#if !headingCollapsed}<div class="heading-expanded">{#if renameEditing}<div class="session-title-editor"><input bind:value={renameTitle} aria-label={$t("session.rename")} maxlength="100" onkeydown={renameKeydown} use:focusNode/><button type="button" class="save" aria-label={$t("common.save")} title={$t("common.save")} disabled={!renameTitle.trim()||renameSaving} onclick={saveRename}>{#if renameSaving}<LoaderCircle class="spin" size={17}/>{:else}<Check size={17}/>{/if}</button><button type="button" aria-label={$t("common.cancel")} title={$t("common.cancel")} disabled={renameSaving} onclick={cancelRename}><X size={17}/></button></div>{:else}<div class="session-title-row"><h1>{selected.title}</h1><button type="button" class="session-title-edit" aria-label={$t("session.rename")} title={$t("session.rename")} onclick={beginRename}><Pencil size={15}/></button></div>{/if}
-        <p>{hostName(selected.executionHostId)}{#if workerOnline(selected.executionHostId)===false} · <span class="err-text">{$t("status.offline")}</span>{/if} · {projectLabel(selected)}{#if executionBackendLabel(selected.metadata)} · {executionBackendLabel(selected.metadata)}{/if} · {ago(selected.updatedAt)}</p>
-        <div class="id-row"><button onclick={()=>copySelected("task")} title={$t("task.copyId")}><span>{$t("task.label")}</span><code>{shortId(selected.nativeId)}</code><Clipboard size={15}/></button><button onclick={()=>copySelected("thread")} title={$t("session.copyThreadId")}><span>{$t("session.thread")}</span><code>{shortId(selected.threadId)}</code><Clipboard size={15}/></button></div></div>{/if}
-        <ContextMeter provider={selected.provider} usage={contextUsage} canCompact={Boolean(selected.owned&&selected.threadId)} busy={active.has(selected.status)} compacting={contextRequestBusy||Boolean(selected.metadata?.operation==="context_compaction"&&active.has(selected.status))} oncompact={compactContext}/>
+        <div class="detail-heading-layout">
+          <div class="detail-heading-copy">
+            <div class="task-heading-top">
+              {#if headingCollapsed}<strong class="collapsed-title">{selected.title}</strong>{:else if renameEditing}<div class="session-title-editor"><input bind:value={renameTitle} aria-label={$t("session.rename")} maxlength="100" onkeydown={renameKeydown} use:focusNode/><button type="button" class="save" aria-label={$t("common.save")} title={$t("common.save")} disabled={!renameTitle.trim()||renameSaving} onclick={saveRename}>{#if renameSaving}<LoaderCircle class="spin" size={17}/>{:else}<Check size={17}/>{/if}</button><button type="button" aria-label={$t("common.cancel")} title={$t("common.cancel")} disabled={renameSaving} onclick={cancelRename}><X size={17}/></button></div>{:else}<div class="session-title-row"><h1>{selected.title}</h1><button type="button" class="session-title-edit" aria-label={$t("session.rename")} title={$t("session.rename")} onclick={beginRename}><Pencil size={14}/></button></div>{/if}
+              <SessionBadges provider={selected.provider} status={selected.status} liveMode={liveStatus} ownership={selected.ownership}/>
+            </div>
+            {#if !headingCollapsed}
+              <div class="detail-heading-meta">
+                <span class="detail-project" title={[hostName(selected.executionHostId),executionBackendLabel(selected.metadata),ago(selected.updatedAt)].filter(Boolean).join(" · ")}>{(compactShell&&workspaces.find(item=>item.id===selected?.workspaceId)?.displayName)||projectLabel(selected)}{#if workerOnline(selected.executionHostId)===false} · <span class="err-text">{$t("status.offline")}</span>{/if}</span>
+                <button type="button" class="inline-copy" onclick={()=>copySelected("task")} aria-label={$t("task.copyId")} title={`${$t("task.copyId")} · ${selected.nativeId??selected.id}`}>{#if !compactShell}{$t("task.label")} {/if}<code>{shortId(selected.nativeId??selected.id,compactShell)}</code><Clipboard size={12}/></button>
+                {#if selected.threadId}<button type="button" class="inline-copy" onclick={()=>copySelected("thread")} aria-label={$t("session.copyThreadId")} title={`${$t("session.copyThreadId")} · ${selected.threadId}`}>{$t("session.thread")}{#if !compactShell} <code>{shortId(selected.threadId)}</code>{/if}<Clipboard size={12}/></button>{/if}
+                <ContextMeter compact={compactShell} provider={selected.provider} usage={contextUsage} canCompact={Boolean(selected.owned&&selected.threadId)} busy={active.has(selected.status)} compacting={contextRequestBusy||Boolean(selected.metadata?.operation==="context_compaction"&&active.has(selected.status))} oncompact={compactContext}/>
+              </div>
+            {/if}
+          </div>
+          <div class="detail-heading-actions"><span class="task-heading-tools">{#if !compactShell}<ChangedFilesChip files={detailFileEntries} canOpen={detailFileCanOpen} onopen={openDetailFile}/>{#if selected.provider==="claude"||selected.provider==="codex"}{#key selected.provider}<BillingToggle provider={selected.provider}/>{/key}{/if}{/if}{@render sessionActionsMenu(selected)}</span><button class="heading-toggle" aria-label={$t(headingCollapsed?"session.expandTitle":"session.collapseTitle")} title={$t(headingCollapsed?"session.expandTitle":"session.collapseTitle")} onclick={()=>headingCollapsed=!headingCollapsed}>{#if headingCollapsed}<ChevronDown size={18}/>{:else}<ChevronUp size={18}/>{/if}</button></div>
+        </div>
       </section>
       <!-- Board membership is an action, not news: promoting a session or opening
            its card lives in the session controls below. Only an inbound handoff
            still earns a banner, because its origin is not reachable elsewhere. -->
       {#if selected.sourceSessionId}<div class="handoff-banner"><span><strong>{$t("handoff.received")}</strong><small>{$t("handoff.sourceSession",{id:shortId(selected.sourceSessionId)})}</small></span><button type="button" onclick={()=>openChainSession(selected!.sourceSessionId!)}>{$t("handoff.openSource")}</button></div>{/if}
       <ApprovalPanel {api} task={selected}/>
-      <TaskRecoveryCard {api} task={selected} onstarted={recoveredTaskStarted}/>
+      <TaskRecoveryCard {api} task={selected} onstarted={recoveredTaskStarted} {sending}
+        showFailure={!taskNeedsProviderAuth(selected)}
+        onretry={selected.owned&&selected.prompt&&selected.threadId?()=>action("message",selected!.prompt!):null}/>
       {#if taskNeedsProviderAuth(selected)}
         <div class="session-auth-recovery">
           <div><strong>{$t("auth.sessionInterruptedTitle")}</strong><small>{$t("auth.sessionInterruptedBody")}</small></div>
@@ -2567,55 +2705,39 @@
       {/if}
       {#if !followupStarting}<TaskOutcomeSummary {api} task={selected} events={visibleConversationEvents} mobileCollapsible={canContinue()&&selected.owned} mobileExpanded={outcomeMobileExpanded} mobileDismissed={outcomeMobileDismissed} hideOnWide onclose={()=>{outcomeMobileExpanded=false;outcomeMobileDismissed=true;}}/>{/if}
       {#if outcomeDesktopOpen&&selectedOutcomeAvailable}<div class="outcome-in-place"><TaskOutcomeSummary {api} task={selected} events={visibleConversationEvents} onclose={()=>outcomeDesktopOpen=false}/></div>{/if}
-      {#key selected.threadId??selected.id}<Conversation provider={selected.provider} providerModel={selected.effectiveModel??selected.requestedModel??selected.metadata?.model??null} events={visibleConversationEvents} request={selected.prompt} requestTimestamp={selected.createdAt} responseTimestamp={selected.updatedAt} busy={followupStarting||active.has(selected.status) && liveStatus!=="History"} liveMode={followupStarting?"Delayed":liveStatus} rootThreadId={selected.provider==="codex"?selected.threadId??null:null} providerQuota={quota?.[selected.provider]??null} persistedOutputUsage={selected.metadata?.outputUsage} {scrollAutoSwitch} onScrollDirection={handleConversationScroll} onRevealChrome={revealChrome} onScrollActivity={handleScrollActivity} runningHistoryVisible={Boolean(selected.provider==="claude"&&active.has(selected.status)&&selected.threadId)} runningHistoryExpanded={showRunningHistory} ontogglerunninghistory={()=>setShowRunningHistory(!showRunningHistory)} {transcriptTruncated} {transcriptHistoryLoading} transcriptCanLoadMore={transcriptTurns<24} onloadtranscripthistory={loadEarlierTranscript} workspaceId={selected.workspaceId??null} workspacePath={conversationWorkspacePath(selected)} executionHostId={selected.executionHostId??"local"} workspaceTargets={workspaces} sourceTaskId={selected.id} onopenfile={openConversationFile} onviewoutcome={selectedOutcomeAvailable?showTaskOutcome:null}/>{/key}
+      {#key selected.threadId??selected.id}<Conversation taskFailed={selected?.status==="failed"} provider={selected.provider} providerModel={selected.effectiveModel??selected.requestedModel??selected.metadata?.model??null} events={visibleConversationEvents} request={selected.prompt} requestTimestamp={selected.createdAt} responseTimestamp={selected.updatedAt} busy={followupStarting||active.has(selected.status) && liveStatus!=="History"} liveMode={followupStarting?"Delayed":liveStatus} rootThreadId={selected.provider==="codex"?selected.threadId??null:null} providerQuota={quota?.[selected.provider]??null} persistedOutputUsage={selected.metadata?.outputUsage} {scrollAutoSwitch} onScrollDirection={handleConversationScroll} onRevealChrome={revealChrome} onScrollActivity={handleScrollActivity} runningHistoryVisible={Boolean(selected.provider==="claude"&&active.has(selected.status)&&selected.threadId)} runningHistoryExpanded={showRunningHistory} ontogglerunninghistory={()=>setShowRunningHistory(!showRunningHistory)} {transcriptTruncated} {transcriptHistoryLoading} transcriptCanLoadMore={transcriptTurns<24} onloadoutput={loadTranscriptOutput} onloadtranscripthistory={loadEarlierTranscript} workspaceId={selected.workspaceId??null} workspacePath={conversationWorkspacePath(selected)} executionHostId={selected.executionHostId??"local"} workspaceTargets={workspaces} sourceTaskId={selected.id} onopenfile={openConversationFile} onviewoutcome={selectedOutcomeAvailable?showTaskOutcome:null} oneditinput={inputEditAvailable?rewindInput:null}/>{/key}
       {#if selectedAssistId}<CollaborationTimeline collaborationId={selectedAssistId} {api} {codexAvatar} quotaByProvider={quota} {enterToSend} embedded onopen={(task)=>openTask(task)} onclose={()=>selectedAssistId=null}/>{/if}
       <div class="bottom-chrome-drawer" inert={bottomChromeHidden} use:chromeSlide>
-      <div bind:this={sessionMenu} class="session-actions-sheet" popover="manual" role="menu" aria-label={$t("nav.moreActions")} style={sessionMenuStyle} use:dismissOnOutside={{onDismiss:closeSessionMenu,triggerSelector:'[data-popup-trigger="session-actions"]'}}>
-        {#if canContinue()}<button title={$t("session.fork")} onclick={()=>runAndCloseSessionMenu(()=>action("fork"))} disabled={sending}><GitBranch size={19}/><span>{$t("session.fork")}</span></button>{/if}
-        {#if selected.owned}<button title={$t("handoff.newSessionTitle")} onclick={()=>runAndCloseSessionMenu(()=>handoffOpen=true)} disabled={sending}><ArrowRightLeft size={19}/><span>{$t("handoff.title")}</span></button>{/if}
-        {#if selected.owned}<button title={$t(!selected.workspaceId?"assist.noWorkspace":active.has(selected.status)?"assist.otherRunningTitle":"assist.otherTitle")} onclick={()=>runAndCloseSessionMenu(openAssist)} disabled={sending||!selected.workspaceId}><Bot size={18}/><span>{$t("assist.chooseReviewer")}</span></button>{/if}
-        {#if selected.workChainId}<button title={$t("handoff.workChain")} onclick={()=>runAndCloseSessionMenu(()=>chainOpen=!chainOpen)}><Link2 size={18}/><span>{$t("handoff.workChain")}</span></button>{/if}
-        <button title={$t(selected.workChainId?"collaborationBoard.openLinkedCard":"collaborationBoard.promoteBody")} onclick={()=>runAndCloseSessionMenu(openOrPromoteSelectedBoard)} disabled={sending}><KanbanSquare size={18}/><span>{$t(selected.workChainId?"collaborationBoard.openLinkedCard":"collaborationBoard.addToBoard")}</span></button>
-        {#if selected.status==="completed"&&selected.workspaceId}<button title={$t("pr.title")} onclick={()=>runAndCloseSessionMenu(()=>pullRequestOpen=true)} disabled={sending}><GitPullRequest size={18}/><span>{$t("pr.action")}</span></button>{/if}
-      </div>
       {#if chainOpen&&selected.workChainId}<WorkChainTimeline {api} chainId={selected.workChainId} onopen={openChainSession}/>{/if}
       {#if selected.owned&&selected.threadId}<MessageQueue bind:this={messageQueueRef} {api} provider={selected.provider} taskId={selected.id} threadId={selected.threadId} active={active.has(selected.status)} onstarted={queuedTaskStarted}/>{/if}
       <UserInputPanel {api} task={selected}/>
       {#if canContinue()&&selected.owned}
-        <form class="composer with-attach" inert={bottomChromeHidden} onsubmit={(event)=>{event.preventDefault();sendFollowup()}}>
-          <div class="chat-settings-bar">
-            <div class="chat-settings-scroll">
-            {#if canEditSettings()}
-              <WorkModeChips provider={selected.provider} value={workModeOf(selected.provider,selected.permissionProfile,selected.metadata)} disabled={sending} onchange={quickSetWorkMode}/>
-              <AutomationLevelChips provider={selected.provider} value={automationLevelOf(selected.permissionProfile,selected.metadata)} disabled={sending} onchange={quickSetAutomation}/>
-              <button type="button" class="setting-summary tap" onclick={openTaskSettings} title={$t("session.changeModelPermission")} aria-label={$t("session.modelPermissionSettings")}>
-                <Settings size={16}/>
-                <span>{selected.provider==="claude"?claudeModelName(selected.requestedModel):(selected.requestedModel??$t("model.default"))}</span>
-                {#if selected.provider==="codex"}<span>{effortLabel(selected.requestedReasoningEffort??"medium")}</span><span>{selected.requestedServiceTier==="priority"?"Fast":"Standard"}</span>{:else if selected.requestedReasoningEffort}<span>{effortLabel(selected.requestedReasoningEffort)}</span>{/if}
-                {#if selected.provider==="antigravity"&&selected.metadata?.modelBackend==="vertex-api"}<span>{$t(`vertexSearch.${vertexGoogleSearchMode(selected.metadata?.googleSearchMode)}`)}</span>{/if}
-                <span>{automationLevelLabel(automationLevelOf(selected.permissionProfile,selected.metadata))}</span>
-              </button>
-            {/if}
+        {@const detailTask=selected}
+        <SharedComposer id="task-followup" inert={bottomChromeHidden}
+          model={compactModelLabel(selected.requestedModel,composerModelCatalog,$t("common.default"),selected.effectiveModel??selected.metadata?.model)}
+          effort={selected.requestedReasoningEffort?effortLabel(selected.requestedReasoningEffort):$t("common.default")}
+          permission={automationLevelOf(selected.permissionProfile,selected.metadata)} running={active.has(selected.status)}
+          hasDraft={Boolean(followup.trim()||msgAttachments.length)} busy={sending} canQueue={Boolean(selected.threadId)}
+          canPlan={!active.has(selected.status)} settingsDisabled={!canEditSettings()} shortcut={enterToSend?"Enter":""}
+          shortcutAction={active.has(selected.status)?"queue":workModeOf(selected.provider,selected.permissionProfile,selected.metadata)}
+          onsettings={openTaskSettings} onsend={sendFollowup} onmode={sendWithWorkMode} onqueue={queueFollowup}
+          onstop={()=>confirm($t("task.stopOnlyConfirm"))&&action("stop")}>
+          {#snippet input()}
+            <div class="composer-input" class:with-outcome={!outcomeMobileDismissed&&selectedOutcomeAvailable}>
+              <textarea bind:value={followup} placeholder={$t(active.has(detailTask.status)?"conversation.followupQueuedPlaceholder":"conversation.followupPlaceholder")} rows="1" maxlength="20000" onkeydown={submitFollowupKey} onpaste={(event)=>void msgAttachRef?.handlePaste(event)}></textarea>
+              {#if !outcomeMobileDismissed&&selectedOutcomeAvailable}
+                <button type="button" class="outcome-badge" class:failed={detailTask.status==="failed"} aria-expanded={outcomeMobileExpanded} aria-controls="mobile-task-outcome" aria-label={$t(outcomeMobileExpanded?"outcome.hide":"outcome.show")} title={$t(outcomeMobileExpanded?"outcome.hide":"outcome.show")} onclick={()=>{if(outcomeMobileExpanded){outcomeMobileExpanded=false;outcomeMobileDismissed=true;}else outcomeMobileExpanded=true;}}>
+                  {#if detailTask.status==="failed"}<CircleAlert size={14}/>{:else}<FileText size={14}/>{/if}
+                  <span>{$t(detailTask.status==="failed"?"outcome.badgeFailed":"outcome.badgeSummary")}</span>
+                  {#if outcomeMobileExpanded}<ChevronDown size={13}/>{:else}<ChevronUp size={13}/>{/if}
+                </button>
+              {/if}
             </div>
-            <button type="button" class="mobile-controls-toggle" data-popup-trigger="session-actions" bind:this={sessionMenuTrigger} aria-haspopup="menu" aria-expanded={sessionMenuOpen} aria-label={$t("nav.moreActions")} title={$t("nav.moreActions")} onclick={toggleSessionMenu}><EllipsisVertical size={15}/></button>
-          </div>
-          <AttachBar bind:this={msgAttachRef} bind:attachments={msgAttachments} disabled={sending}/>
-          <div class="composer-input" class:with-outcome={!followupStarting&&!outcomeMobileDismissed&&["completed","failed"].includes(selected.status)&&hasTaskOutcomeDetails(taskOutcomeSummary(selected,visibleConversationEvents))}>
-            <textarea bind:value={followup} placeholder={$t(active.has(selected.status)?"conversation.followupQueuedPlaceholder":"conversation.followupPlaceholder")} rows="1" maxlength="20000" onkeydown={submitFollowupKey} onpaste={(event)=>void msgAttachRef?.handlePaste(event)}></textarea>
-            {#if !followupStarting&&!outcomeMobileDismissed&&["completed","failed"].includes(selected.status)&&hasTaskOutcomeDetails(taskOutcomeSummary(selected,visibleConversationEvents))}
-              <button type="button" class="outcome-badge" class:failed={selected.status==="failed"} aria-expanded={outcomeMobileExpanded} aria-controls="mobile-task-outcome" aria-label={$t(outcomeMobileExpanded?"outcome.hide":"outcome.show")} title={$t(outcomeMobileExpanded?"outcome.hide":"outcome.show")} onclick={()=>{if(outcomeMobileExpanded){outcomeMobileExpanded=false;outcomeMobileDismissed=true;}else outcomeMobileExpanded=true;}}>
-                {#if selected.status==="failed"}<CircleAlert size={14}/>{:else}<FileText size={14}/>{/if}
-                <span>{$t(selected.status==="failed"?"outcome.badgeFailed":"outcome.badgeSummary")}</span>
-                {#if outcomeMobileExpanded}<ChevronDown size={13}/>{:else}<ChevronUp size={13}/>{/if}
-              </button>
-            {/if}
-          </div>
-          {#if active.has(selected.status)&&selected.owned&&!followup.trim()&&!msgAttachments.length}
-            <button type="button" class="send stop" aria-label={$t("common.stop")} title={$t("common.stop")} onclick={()=>confirm($t("task.stopOnlyConfirm"))&&action("stop")} disabled={sending}><Square size={19}/></button>
-          {:else}
-            <button class="send" aria-label={$t(active.has(selected.status)?"conversation.queueSend":"common.send")} title={$t(active.has(selected.status)?"conversation.queueSend":"common.send")} disabled={(!followup.trim()&&!msgAttachments.length)||sending}><Send size={20}/></button>
-          {/if}
-        </form>
+          {/snippet}
+          {#snippet attach()}
+            <AttachBar mobileMenuId="task-attach-menu" bind:this={msgAttachRef} bind:attachments={msgAttachments} disabled={sending}/>
+          {/snippet}
+        </SharedComposer>
       {:else if selected.threadId}
         <div class="external-control-card"><span><strong>{$t(selected.metadata?.controlState==="follow"?"session.following":"session.history")}</strong><small>{$t("session.externalOwnershipNoTakeover")}</small></span><div><button type="button" onclick={toggleFollow}>{$t(selected.metadata?.controlState==="follow"?"session.stopFollowing":"session.followSafely")}</button><button type="button" class="primary" disabled={!terminal.has(selected.status)} onclick={takeControl}>{$t("session.takeControl")}</button></div>{#if !terminal.has(selected.status)}<small>{$t("session.takeControlAfterExit")}</small>{/if}</div>
       {/if}
@@ -2632,7 +2754,7 @@
 {:else if ownerClaimRequired}
 <OwnerClaim {api} initialStatus={ownerClaimInitial} onclaimed={retryOwnerClaimStatus}/>
 {:else}
-<div class="shell" class:session-panel-open={sessionPanelShown} inert={Boolean(workspaceViewer)&&(workspaceViewerLayout.layout==="window"||workspaceViewerLayout.layout==="fullscreen")} class:settings-open={globalOpen} class:detail-open={!globalOpen&&(selected||selectedCollaboration||codexDetailOpen)} class:session-detail-open={!globalOpen&&(selected||codexDetailOpen)} class:chrome-drawer-enabled={immersiveActive} class:chrome-immersive={chromeHidden} style={immersiveActive?`--chrome-progress:${$bottomChromeProgress}`:""} class:overview-open={!globalOpen&&overviewOpen&&!selected&&!selectedCollaboration&&!codexDetailOpen} class:viewer-columns={Boolean(workspaceViewer)&&workspaceViewerLayout.layout==="columns"} class:viewer-rows={Boolean(workspaceViewer)&&workspaceViewerLayout.layout==="rows"} class:viewer-layout-reversed={Boolean(workspaceViewer)&&workspaceViewerLayout.reversed}>
+<div class="shell" class:session-panel-open={sessionPanelShown} inert={viewerOpen&&(workspaceViewerLayout.layout==="window"||workspaceViewerLayout.layout==="fullscreen")} class:settings-open={globalOpen} class:detail-open={!globalOpen&&(selected||selectedCollaboration||codexDetailOpen)} class:session-detail-open={!globalOpen&&(selected||codexDetailOpen)} class:chrome-drawer-enabled={immersiveActive} class:chrome-immersive={chromeHidden} style={immersiveActive?`--chrome-progress:${$bottomChromeProgress}`:""} class:overview-open={!globalOpen&&overviewOpen&&!selected&&!selectedCollaboration&&!codexDetailOpen} class:viewer-columns={viewerOpen&&workspaceViewerLayout.layout==="columns"} class:viewer-rows={viewerOpen&&workspaceViewerLayout.layout==="rows"} class:viewer-layout-reversed={viewerOpen&&workspaceViewerLayout.reversed}>
 {#snippet brandBlock()}
     <div class="brand" aria-label={$t("brand.name")}>
       <span class="brand-nav-slot">
@@ -2657,6 +2779,7 @@
   <button type="button" class:active={!globalOpen&&(!overviewOpen&&!collaborationBoardOpen&&!overlayViewOpen&&engine!=="conversation")} onclick={openSessions} aria-label={$t("nav.sessions")} title={$t("nav.sessions")}><SquareTerminal size={18}/><span class="nav-label">{$t("nav.sessions")}</span>{#if withCounts&&activeTaskCount}<b class="nav-count">{activeTaskCount}</b>{/if}</button>
   <button type="button" class:active={!globalOpen&&(!overviewOpen&&!collaborationBoardOpen&&!overlayViewOpen&&engine==="conversation")} onclick={openConversations} aria-label={$t("nav.conversation")} title={$t("nav.conversation")}><MessagesSquare size={18}/><span class="nav-label">{$t("nav.conversation")}</span>{#if withCounts&&activeConversationCount}<b class="nav-count">{activeConversationCount}</b>{/if}</button>
   <button type="button" class:active={!globalOpen&&(collaborationBoardOpen)} onclick={()=>openCollaborationBoard()} aria-label={$t("collaborationBoard.title")} title={$t("collaborationBoard.title")}><KanbanSquare size={18}/><span class="nav-label">{$t("collaborationBoard.title")}</span></button>
+  {#each embeddedApps as item (item.id)}<button type="button" class:active={embeddedApp?.id===item.id} aria-pressed={embeddedApp?.id===item.id} onclick={()=>openEmbeddedApp(item)} aria-label={item.title} title={item.title}><EmbeddedAppIcon icon={item.icon} size={18}/><span class="nav-label">{item.title}</span></button>{/each}
 {/snippet}
 
   <!-- One header at every width keeps brand, views, the agent dock, the
@@ -2695,6 +2818,7 @@
     <button type="button" class:active={!globalOpen&&(collaborationBoardOpen)} onclick={()=>openCollaborationBoard()} aria-label={$t("collaborationBoard.title")} title={$t("collaborationBoard.title")}><KanbanSquare size={19}/><span class="nav-label">{$t("collaborationBoard.title")}</span></button>
     <button type="button" class:active={!globalOpen&&(!overviewOpen&&!collaborationBoardOpen&&!overlayViewOpen&&engine!=="conversation")} onclick={openSessions} aria-label={$t("nav.sessions")} title={$t("nav.sessions")}><SquareTerminal size={19}/><span class="nav-label">{$t("nav.sessions")}</span></button>
     <button type="button" class:active={!globalOpen&&(!overviewOpen&&!collaborationBoardOpen&&!overlayViewOpen&&engine==="conversation")} onclick={openConversations} aria-label={$t("nav.conversation")} title={$t("nav.conversation")}><MessagesSquare size={19}/><span class="nav-label">{$t("nav.conversation")}</span></button>
+    {#each embeddedApps as item (item.id)}<button type="button" class:active={embeddedApp?.id===item.id} aria-pressed={embeddedApp?.id===item.id} onclick={()=>openEmbeddedApp(item)} aria-label={item.title} title={item.title}><EmbeddedAppIcon icon={item.icon} size={19}/><span class="nav-label">{item.title}</span></button>{/each}
   </nav>
   <div bind:this={overflowMenu} class="topbar-overflow more-sheet" popover="manual" role="menu" aria-label={$t("nav.moreActions")} style={overflowStyle} use:dismissOnOutside={{onDismiss:closeOverflow,triggerSelector:'[data-popup-trigger="overflow"]'}}>
     {@render shellUtilities(true)}
@@ -2778,7 +2902,7 @@
               <small>{$t("claudeBilling.quotaSpent",{spent:formatCurrency(credit.spentUsd,"USD",$locale),total:formatCurrency(credit.monthlyCreditUsd,"USD",$locale)})}</small>
             </div>
             <div class="quota-line"><span>{$t("claudeBilling.quotaCycle")}</span><div class="qbar"><i class={barClass(creditPct)} style={`width:${creditPct}%`}></i></div><span class="pct">{quotaPct(creditPct)}%</span></div>
-            <p class="quota-note">{$t(credit.source==="organization"?"claudeBilling.sourceOrganization":credit.error?"claudeBilling.sourceFallback":"claudeBilling.sourceLocal")}</p>
+            <p class="quota-note">{$t(`${cls==="codex"?"codexBilling":"claudeBilling"}.${credit.source==="organization"?"sourceOrganization":credit.error?"sourceFallback":"sourceLocal"}`)}</p>
           {/if}
           {#if q?.quotaMode==="api-credit"}{:else if q?.quotaMode==="vertex-credit"}<p class="quota-note vertex-quota-note"><strong>{$t("antigravityExecution.vertexCreditTitle")}</strong><span>{$t("antigravityExecution.vertexQuotaScope",{project:q.projectId,location:q.location})}</span><small>{$t("antigravityExecution.vertexCreditBody")}</small><a href={q.creditsUrl||`https://console.cloud.google.com/billing?project=${encodeURIComponent(String(q.projectId??""))}`} target="_blank" rel="noopener noreferrer">{$t("antigravityExecution.vertexCreditOpen")}</a></p>
           {:else if q?.limitsAvailable===false}<p class="quota-note">{$t(q?.balance?"quota.prepaidLimits":"quota.accountLimitsUnavailable")}</p>{:else if !quotaLoading && !q?.fiveHour && !q?.sevenDay && !q?.modelPools?.length}<p class="quota-note">{$t("quota.noData")}</p>{/if}
@@ -2808,7 +2932,7 @@
         <ExecutionPolicyPage providers={conversationProviders} bind:globalDefaultProvider bind:allowPaidCredits {creditUsageLoading} bind:globalCodexEffort bind:globalClaudeEffort bind:globalCompatibleEfforts {globalCodexAutomation} {globalClaudeAutomation} {globalCompatibleAutomation} codexEfforts={globalCodexModelInfo()?.supportedReasoningEfforts??[]} {claudeEfforts} {compatibleEffortOptions} {chooseGlobalAutomation} {dangerAcknowledged} bind:dangerConfirmed {recordDangerAcknowledgement} bind:delegationSettings {delegationLoading} {delegationLoaded} {globalCodexModel} {globalClaudeModel} {globalCodexTier}/>
       {:else if isProviderPage(globalTab)}
         {@const settingsProvider=providerOfPage(globalTab) as ProviderId}
-        <ProviderPage provider={settingsProvider} bind:tab={providerSettingsTab} onrefreshaccounts={()=>loadProviderAccounts()} account={accountIn(providerAccounts,settingsProvider as ConnectionAuthProvider)} {providerAccountsLoading} runtime={runtimeCards.find(item=>item.provider===settingsProvider)} {planLabel} {accountStatusLabel} runningAttempt={isConnectionAuthProvider(settingsProvider)?attemptIn(authAttempts,settingsProvider):null} onreconnect={reconnectProvider}
+        <ProviderPage provider={settingsProvider} bind:tab={providerSettingsTab} onrefreshaccounts={()=>loadProviderAccounts()} account={accountIn(providerAccounts,settingsProvider as ConnectionAuthProvider)} {providerAccountsLoading} runtime={runtimeCards.find(item=>item.provider===settingsProvider)} extraRuntimes={settingsProvider==="antigravity"?runtimes.filter(item=>item.provider==="gemini-cli"):[]} {planLabel} {accountStatusLabel} runningAttempt={isConnectionAuthProvider(settingsProvider)?attemptIn(authAttempts,settingsProvider):null} onreconnect={reconnectProvider}
           {globalModelSettings} {globalModelCandidates} {toggleGlobalModel} {dangerAcknowledged} bind:dangerConfirmed {recordDangerAcknowledgement} {chooseGlobalWorkMode} {chooseGlobalAutomation}
           bind:globalCodexWorkMode bind:globalCodexModel bind:globalCodexEffort bind:globalCodexTier {globalCodexAutomation} codexModels={availableCodexModels()} codexModelInfo={globalCodexModelInfo()} {globalCodexModelChanged} {refreshCodexModelCatalog} {codexCatalogRefreshing}
           bind:globalClaudeWorkMode bind:globalClaudeModel bind:globalClaudeEffort {globalClaudeAutomation} claudeModels={availableClaudeModels()} {claudeEfforts} bind:claudeSwitchModelsOnFlag {claudeExecutionLoading} {refreshClaudeModelCatalog} {claudeCatalogRefreshing} {claudeCatalogMeta}
@@ -2876,38 +3000,120 @@
 {/if}
 
 {#if workspaceViewer}<WorkspaceViewer {api} workspace={workspaceViewer.workspace} initialFile={workspaceViewer.initialFile??null} initialEdit={workspaceViewer.initialEdit??false} sourceTaskId={workspaceViewer.sourceTaskId??null} relatedSessions={relatedWorkspaceSessions(workspaceViewer.workspace.id)} onopensession={openViewerSession} onlayoutchange={(state)=>workspaceViewerLayout=state} onclose={()=>{workspaceViewer=null;workspaceViewerLayout={layout:"window",reversed:false};}}/>{/if}
+{#if embeddedApp}<EmbeddedAppViewer app={embeddedApp} onlayoutchange={(state)=>workspaceViewerLayout=state} onclose={()=>{embeddedApp=null;workspaceViewerLayout={layout:"window",reversed:false};}}/>{/if}
+
+{#snippet createDangerBand()}
+  <div class="create-danger-strip">
+    <TriangleAlert size={16}/><span>{$t("create.dangerBand")}</span>
+    {#if !dangerAcknowledged}<label><input type="checkbox" bind:checked={dangerConfirmed} onchange={()=>dangerConfirmed&&recordDangerAcknowledgement()}/>{$t("permission.fullAutoRiskAcknowledge")}</label>{/if}
+  </div>
+{/snippet}
+
+{#snippet participantModel(provider:ProviderId,fieldId:string)}
+  {#if createKind==="conversation"}
+    {#if provider==="codex"}
+      <ModelPicker fields={["model","effort"]} layout="row" size="sm" provider="codex" models={availableCodexModels()} efforts={conversationCodexModelInfo()?.supportedReasoningEfforts??[]} model={conversationCodexModel} effort={conversationCodexEffort} idPrefix={fieldId} onmodel={(value)=>{conversationCodexModel=value;conversationCodexModelChanged();}} oneffort={(value)=>conversationCodexEffort=value}/>
+    {:else if provider==="claude"}
+      <ModelPicker fields={["model","effort"]} layout="row" size="sm" provider="claude" models={availableClaudeModels()} efforts={claudeEfforts} model={conversationClaudeModel} effort={conversationClaudeEffort} idPrefix={fieldId} onmodel={(value)=>conversationClaudeModel=value} oneffort={(value)=>conversationClaudeEffort=value}/>
+    {:else}
+      <ModelPicker fields={["model","effort"]} layout="row" size="sm" {provider} models={availableCompatibleModels(provider)} efforts={compatibleEffortOptions(provider)} model={conversationCompatibleModels[provider]} effort={conversationCompatibleEfforts[provider]} idPrefix={fieldId} onmodel={(value)=>conversationCompatibleModels={...conversationCompatibleModels,[provider]:value}} oneffort={(value)=>conversationCompatibleEfforts={...conversationCompatibleEfforts,[provider]:value}}/>
+    {/if}
+  {:else}
+    {#if provider==="codex"}
+      <ModelPicker fields={["model","effort","tier"]} layout="row" size="sm" provider="codex" models={availableCodexModels()} efforts={createModelInfo()?.supportedReasoningEfforts??[]} model={createModel} effort={createEffort} hasPriority={Boolean(createModelInfo()?.serviceTiers?.some((item:any)=>item.id==="priority"))} tier={createTier} idPrefix={fieldId} onmodel={(value)=>{createModel=value;createModelChanged();}} oneffort={(value)=>createEffort=value} ontier={(value)=>createTier=value}/>
+    {:else if provider==="claude"}
+      <ModelPicker fields={["model","effort"]} layout="row" size="sm" provider="claude" models={availableClaudeModels()} efforts={claudeEfforts} model={createClaudeModel} effort={createClaudeEffort} idPrefix={fieldId} onmodel={(value)=>createClaudeModel=value} oneffort={(value)=>createClaudeEffort=value}/>
+    {:else}
+      {@const compatible=provider as CompatibleExecutionProvider}
+      <ModelPicker fields={["model","effort"]} layout="row" size="sm" provider={compatible} models={availableCompatibleModels(compatible)} efforts={compatibleEffortOptions(compatible)} model={createCompatibleModel(compatible)} effort={createCompatibleEfforts[compatible]} idPrefix={fieldId} onmodel={(value)=>setCreateCompatibleModel(compatible,value)} oneffort={(value)=>createCompatibleEfforts={...createCompatibleEfforts,[compatible]:value}}/>
+    {/if}
+  {/if}
+{/snippet}
 
 {#if createOpen}
-  <div class="modal-backdrop" role="presentation"
+  <div class="modal-backdrop create-backdrop" role="presentation"
     onpointerdown={(event)=>createBackdropPointer=beginBackdropPointer(event.target===event.currentTarget,event.clientX,event.clientY)}
     onpointermove={(event)=>{if(createBackdropPointer)createBackdropPointer=moveBackdropPointer(createBackdropPointer,event.clientX,event.clientY);}}
     onpointercancel={()=>createBackdropPointer=null}
     onclick={(event)=>{const dismiss=shouldDismissBackdrop(createBackdropPointer,event.target===event.currentTarget);createBackdropPointer=null;if(dismiss){createOpen=false;vscodeContext=null;}}}>
     <div class="modal create-panel create-composer" role="dialog" aria-modal="true" aria-labelledby="new-title">
-      <header><h2 id="new-title">{createKind==="parallel"||createKind==="review"?$t("create.newReview"):createKind==="conversation"?$t("create.newConversation"):$t("create.newTask")}</h2><button class="icon-button" aria-label={$t("a11y.closeDialog")} onclick={()=>{createOpen=false;vscodeContext=null;}}><X size={20}/></button></header>
-      <div class="create-kinds" role="group" aria-label={$t("create.sessionType")}>
-        <button type="button" aria-label={$t("create.single")} class:active={createKind==="single"} onclick={()=>chooseCreateKind("single")}>{$t("create.single")}</button>
-        <button type="button" aria-label={$t("create.review")} class:active={createKind==="parallel"||createKind==="review"} onclick={chooseReviewKind}>{$t("create.review")}</button>
-        <button type="button" aria-label={$t("create.conversation")} class:active={createKind==="conversation"} onclick={()=>chooseCreateKind("conversation")}>{$t("create.conversation")}</button>
-      </div>
-
+      <header class="create-head">
+        <div class="create-head-title">
+          <h2 id="new-title">{createKind==="parallel"||createKind==="review"?$t("create.newReview"):createKind==="conversation"?$t("create.newConversation"):$t("create.newTask")}</h2>
+          <small>{workspaces.find(item=>item.id===createWorkspace)?.displayName??""}{#if createBranchName} · {createBranchName}{/if}</small>
+        </div>
+        <div class="create-kinds" role="group" aria-label={$t("create.sessionType")}>
+          {#each ["single","review","conversation"] as kind}
+            {@const active=createKind===kind||(kind==="review"&&createKind==="parallel")}
+            <Button size="sm" aria-pressed={active} class={active?"active":""} onclick={()=>kind==="review"?chooseReviewKind():chooseCreateKind(kind==="single"?"single":"conversation")}>
+              {#if active}<Check size={13}/>{/if}{$t(`create.${kind}`)}
+            </Button>
+          {/each}
+        </div>
+        <button type="button" class="icon-button" aria-label={$t("a11y.closeDialog")} title={$t("a11y.closeDialog")} onclick={()=>{createOpen=false;vscodeContext=null;}}><X size={16}/></button>
+      </header>
+      <div class="create-body">
+      {#if providerConnectionPhase==="none"}{@render providerConnectionsEmpty()}{/if}
       {#if promptPresetConflict}<PromptPresetSyncNotice serverCount={promptPresetConflict.server.length} localCount={promptPresetConflict.local.length} mergedCount={promptPresetConflict.merged.length} droppedCount={promptPresetConflict.dropped.length} deletedCount={new Set([...promptPresetConflict.deletedOnServer,...promptPresetConflict.deletedOnLocal]).size} recovered={promptPresetConflict.degraded} busy={promptPresetSyncBusy} onuseserver={useServerPromptPresets} onmerge={mergePromptPresetConflict}/>{:else if promptPresetSyncNotice}<p class:preset-sync-info={promptPresetSyncNotice===$t("preset.serverRecovered")} class:preset-sync-error={promptPresetSyncNotice!==$t("preset.serverRecovered")}>{promptPresetSyncNotice}</p>{/if}
-      <label class="composer-prompt">{createKind==="parallel"||createKind==="review"?$t("create.reviewTarget"):$t("conversation.request")}<textarea class="composer-textarea" bind:value={createPrompt} rows="7" maxlength="20000" placeholder={createKind==="parallel"||createKind==="review"?$t("create.reviewPlaceholder"):$t("create.requestPlaceholder")} onkeydown={submitCreateKey} onpaste={(event)=>void createAttachRef?.handlePaste(event)}></textarea></label>
-      {#if createPrompt.trim()}<div class="intake-recommendation"><span><strong>{$t("recommend.title")}</strong><small>{$t(`recommend.${intakeRecommendation.reason}`)} · {intakeRecommendation.kind==="review"?$t("create.review"):(intakeRecommendation.provider==="codex"?"Codex":"Claude")}</small></span><button type="button" onclick={applyIntakeRecommendation}>{$t("recommend.apply")}</button></div>{/if}
-      <section class="prompt-presets"><header><strong>{$t("preset.title")}</strong><button type="button" disabled={!createPrompt.trim()||promptPresetSyncBusy||Boolean(promptPresetConflict)} onclick={savePromptPreset}>{$t("preset.saveCurrent")}</button></header><div>{#each allPromptPresets(customPromptPresets,$t) as preset}<span><button type="button" onclick={()=>createPrompt=preset.prompt}>{preset.label}</button>{#if customPromptPresets.some(item=>item.id===preset.id)}<button type="button" class="preset-delete" disabled={promptPresetSyncBusy||Boolean(promptPresetConflict)} aria-label={$t("preset.delete",{name:preset.label})} onclick={()=>deletePromptPreset(preset.id)}>×</button>{/if}</span>{/each}</div></section>
-
-      {#if createKind==="single"}
-        <section class="cblk composer-block" id="create-provider">
-          {#if providerConnectionPhase==="loading"}
-            {@render providerConnectionsPending()}
-          {:else if providerConnectionPhase==="none"}
-            {@render providerConnectionsEmpty()}
-          {:else}
-            <p class="composer-sentence">{#each createComposerParts as part}{#if part.kind==="text"}<span>{part.value}</span>{:else if part.name==="agent"}<ModelPicker fields={["provider","model"]} layout="tokens" size="sm" providers={creatableProviders} provider={createProvider} models={createOpening?[]:createModelsFor(createProvider)} model={createModelFor(createProvider)} disabled={createOpening} idPrefix="create" onprovider={(value)=>createProvider=value} onmodel={setCreateModel}/>{:else if part.name==="workspace"}<span class="ui-select ui-select-sm composer-token" class:busy={createLocationLoading}><select id="create-workspace" aria-label={$t("create.workLocation")} value={createWorkspace} disabled={createLocationLoading} onchange={(event)=>{const next=createLocations().find(item=>item.id===(event.currentTarget as HTMLSelectElement).value);if(next){createProject=next.projectId;createWorkspace=next.id;}}}>{#if !createLocations().length}<option value="">{$t(createLocationLoading?"create.loadingLocations":"workspace.noRegistered")}</option>{/if}{#each createLocations() as workspace (workspace.id)}<option value={workspace.id}>{projectName(workspace.projectId)}</option>{/each}</select><ChevronDown class="ui-select-chevron" size={14}/></span>{:else if part.name==="automation"}<span class="ui-select ui-select-sm composer-token" class:danger={createAutomationNow==="full"}><select aria-label={$t("automation.level")} value={createAutomationNow} onchange={(event)=>chooseCreateAutomation(createProvider,(event.currentTarget as HTMLSelectElement).value as AutomationLevel)}>{#each AUTOMATION_ORDER as level}<option value={level} disabled={createProvider==="claude"&&level==="confirm"}>{automationLabel(level)}</option>{/each}</select><ChevronDown class="ui-select-chevron" size={14}/></span>{/if}{/each}</p>
-            <small class="composer-path">{workspaces.find(item=>item.id===createWorkspace)?.canonicalPath??""}</small>
-            <small class="field-help composer-help">{automationDescription(createAutomationNow)}</small>
+      <SharedComposer id="create-prompt" modal={true} disabledOnly={providerConnectionPhase==="none"}
+        model={createSummaryModel} effort={createKind==="single"&&createPickedEffort?effortLabel(createPickedEffort):createKind==="conversation"?(debateUnlimited?$t("conversation.unlimited"):$t("collaboration.round",{count:debateMaxTurns})):""}
+        providers={createKind==="single"?[]:createSummaryProviders}
+        permission={createKind==="single"?createAutomationNow:createKind==="conversation"?"read":reviewHasFullAuto?"full":null}
+        showConfig={false}>
+        {#snippet input()}
+          <textarea class="composer-textarea" aria-label={createKind==="parallel"||createKind==="review"?$t("create.reviewTarget"):$t("conversation.request")}
+            bind:value={createPrompt} rows="4" maxlength="20000" disabled={providerConnectionPhase==="none"}
+            placeholder={$t(providerConnectionPhase==="none"?"polishCreate.disconnectedPrompt":createKind==="conversation"?"rev4Composer.conversationPlaceholder":createKind==="single"?"create.requestPlaceholder":"create.reviewPlaceholder")}
+            onkeydown={submitCreateKey} onpaste={(event)=>void createAttachRef?.handlePaste(event)}></textarea>
+        {/snippet}
+        {#snippet attach()}<AttachBar mobileMenuId="create-attach-menu" bind:this={createAttachRef} bind:attachments={createAttachments} disabled={sending}/>{/snippet}
+        {#snippet presets()}
+            <div class="create-presets" role="group" aria-label={$t("preset.title")}>
+              {#each allPromptPresets(customPromptPresets,$t) as preset (preset.id)}
+                <span>
+                  <Button size="sm" onclick={()=>createPrompt=preset.prompt}>{preset.label}</Button>
+                  {#if customPromptPresets.some(item=>item.id===preset.id)}
+                    <Button size="sm" variant="ghost" disabled={promptPresetSyncBusy||Boolean(promptPresetConflict)} aria-label={$t("preset.delete",{name:preset.label})} title={$t("preset.delete",{name:preset.label})} onclick={()=>deletePromptPreset(preset.id)}><X size={13}/></Button>
+                  {/if}
+                </span>
+              {/each}
+            </div>
+          <Button size="sm" variant="ghost" disabled={!createPrompt.trim()||promptPresetSyncBusy||Boolean(promptPresetConflict)} onclick={savePromptPreset}>{$t("preset.saveCurrent")}</Button>
+        {/snippet}
+      </SharedComposer>
+      {#if providerConnectionPhase!=="none"}
+      {#if providerConnectionPhase==="ready"}
+        <section class="create-settings" aria-label={$t("session.settings")}>
+          {#if createKind==="single"}
+            <div class="create-settings-row">
+              <ModelPicker fields={["provider","model","effort","tier"]} layout="row" size="sm" providers={creatableProviders} provider={createProvider} models={createPickerModels} model={createPickedModel} efforts={createPickerEfforts} effort={createPickedEffort} hasPriority={createPriorityAvailable} tier={createSelectedTier} disabled={createOpening} idPrefix="create" onprovider={(value)=>createProvider=value} onmodel={setCreateModel} oneffort={setCreateEffort} ontier={(value)=>{if(createProvider==="claude")createClaudeTier=value;else createTier=value;}}/>
+            </div>
+            <SpeedCostNotice provider={createProvider} tier={createPriorityAvailable?createSelectedTier:null}/>
           {/if}
+          <div class="create-settings-row">
+            <label class="create-settings-field create-settings-workspace"><span>{$t("create.workLocation")}</span><span class="ui-select ui-select-sm"><select id="create-workspace" aria-label={$t("create.workLocation")} title={workspaces.find(item=>item.id===createWorkspace)?.canonicalPath??""} value={createWorkspace} disabled={createLocationLoading} onchange={(event)=>{const next=createLocations().find(item=>item.id===(event.currentTarget as HTMLSelectElement).value);if(next){createProject=next.projectId;createWorkspace=next.id;}}}>{#if !createLocations().length}<option value="">{$t(createLocationLoading?"create.loadingLocations":"workspace.noRegistered")}</option>{/if}{#each createLocations() as workspace (workspace.id)}<option value={workspace.id}>{workspace.displayName||projectName(workspace.projectId)}</option>{/each}</select><ChevronDown class="ui-select-chevron" size={14}/></span></label>
+            {#if createKind==="single"}
+              <label class="create-settings-field" class:danger={createAutomationNow==="full"}><span>{$t("automation.level")}</span><span class="ui-select ui-select-sm"><select id="create-automation" aria-label={$t("automation.level")} value={createAutomationNow} onchange={(event)=>chooseCreateAutomation(createProvider,(event.currentTarget as HTMLSelectElement).value as AutomationLevel)}>{#each AUTOMATION_ORDER as level}<option value={level} disabled={createProvider==="claude"&&level==="confirm"}>{automationLabel(level)}</option>{/each}</select><ChevronDown class="ui-select-chevron" size={14}/></span></label>
+            {/if}
+          </div>
+          <small class="composer-path">{workspaces.find(item=>item.id===createWorkspace)?.canonicalPath??""}{#if createKind==="single"} · {automationDescription(createAutomationNow)}{/if}</small>
+          {#if createKind==="single"&&createAutomationNow==="full"}{@render createDangerBand()}{/if}
+          <details class="create-settings-more">
+            <summary><SlidersHorizontal size={14}/>{$t("create.advanced")}<small>{createBranchName??""}</small></summary>
+            <div class="create-settings-more-body">
+              {#if createKind==="single"}
+                <div class="cf" id="create-workmode"><span class="cf-n">{$t("workMode.label")}</span><WorkModeChips inline provider={createProvider} value={createWorkModeNow} onchange={(mode)=>chooseCreateWorkMode(createProvider,mode)}/></div>
+              {/if}
+              <div class="cf" role="group" aria-label={$t("create.executionLocation")} id="create-host"><span class="cf-n">{$t("create.executionLocation")}</span><div class="host-choice-grid">{#each hosts as item}<button type="button" class:active={createHost===item.id} disabled={createLocationLoading||item.status!=="online"} onclick={()=>{createHost=item.id;syncCreateWorkspace();}}><strong>{executionHostName(item)}</strong><small>{item.platform} · {$t(`status.${item.status}`)}{item.lastSeenAt?` · ${ago(item.lastSeenAt)}`:""}</small></button>{/each}</div></div>
+              <div class="cf" id="create-branch"><span class="cf-n">{$t("create.branch")}</span><span class="composer-branch">{createBranchName??$t("common.unknown")}</span><small>{$t("create.branchHelp")}</small></div>
+            </div>
+          </details>
+        </section>
+      {/if}
           {#if createLocationLoading}<div class="create-location-loading" role="status"><LoaderCircle class="spin" size={18}/><span><strong>{$t("create.loadingLocations")}</strong><small>{$t("create.loadingLocationsBody")}</small></span></div>{:else if createLocationError}<div class="create-location-error"><small class="field-warning" title={createLocationError}>{$t("create.locationLoadFailed")}</small><button type="button" onclick={loadCreateLocations}>{$t("common.retry")}</button></div>{/if}
+      {#if createKind==="single"}
+        <section class="cblk composer-block" id="create-config">
+          {#if providerConnectionPhase==="loading"}{@render providerConnectionsPending()}{/if}
           {#if providerConnectionPhase==="ready"}
           {#if isConnectionAuthProvider(createProvider)&&(providerAccounts.find(item=>item.provider===createProvider)?.state==="disconnected"||isActiveAuthAttempt(authAttempts[createProvider])||authFeedback[createProvider]?.tone==="success")}{@render inlineProviderAuth(createProvider,"create")}{/if}
           {#if createOpening}
@@ -2923,52 +3129,29 @@
             {#if antigravityExecution.backend==="vertex"}<div class="cf" role="group" aria-label={$t("vertexSearch.label")}><span class="cf-n">{$t("vertexSearch.label")}</span><div class="chips" role="group" aria-label={$t("vertexSearch.label")}><button type="button" class:active={createGoogleSearchMode==="off"} onclick={()=>createGoogleSearchMode="off"}>{$t("vertexSearch.off")}</button><button type="button" class:active={createGoogleSearchMode==="auto"} onclick={()=>createGoogleSearchMode="auto"}>{$t("vertexSearch.auto")}</button><button type="button" class:active={createGoogleSearchMode==="always"} onclick={()=>createGoogleSearchMode="always"}>{$t("vertexSearch.always")}</button></div></div><p class="field-help">{$t("vertexSearch.retentionNotice")}</p>{/if}
             {#if !availableCompatibleModels("antigravity").length}<p class="field-warning">{$t("provider.antigravityUnavailable")}</p>{/if}
           {/if}
-          {#if createAutomationNow==="full"&&!dangerAcknowledged}
-            <div class="chaz"><div class="chaz-stripe"></div><div class="chaz-body"><span>{$t("create.dangerBand")}</span><label class="danger-confirm"><input type="checkbox" bind:checked={dangerConfirmed} onchange={()=>dangerConfirmed&&recordDangerAcknowledgement()}/>{$t("permission.fullAutoRiskAcknowledge")}</label></div></div>
-          {/if}
-          {/if}
+                    {/if}
         </section>
 
-        {#if providerConnectionPhase==="ready"}
-        <details class="composer-advanced" id="create-automation" bind:open={createAdvancedOpen}>
-          <summary><span>{$t("create.advanced")}</span><small>{createAdvancedSummary}</small></summary>
-          <div class="composer-advanced-body">
-            <ModelPicker fields={["effort","tier"]} layout="row" provider={createProvider} efforts={createEffortsFor(createProvider)} effort={createEffortFor(createProvider)} hasPriority={createHasPriority()} tier={createTierFor()} disabled={createOpening} idPrefix="create-advanced" oneffort={setCreateEffort} ontier={(value)=>{if(createProvider==="claude")createClaudeTier=value;else createTier=value;}}/><SpeedCostNotice provider={createProvider} tier={createHasPriority()?createTierFor():null}/>
-            <div class="cf" role="group" aria-label={$t("create.executionLocation")} id="create-host"><span class="cf-n">{$t("create.executionLocation")}</span><div class="host-choice-grid">{#each hosts as item}<button type="button" class:active={createHost===item.id} disabled={createLocationLoading||item.status!=="online"} onclick={()=>{createHost=item.id;syncCreateWorkspace();}}><strong>{executionHostName(item)}</strong><small>{item.platform} · {$t(`status.${item.status}`)}{item.lastSeenAt?` · ${ago(item.lastSeenAt)}`:""}</small></button>{/each}</div></div>
-            <div class="cf" id="create-branch"><span class="cf-n">{$t("create.branch")}</span><span class="composer-branch">{createBranch()??$t("common.unknown")}</span><small>{$t("create.branchHelp")}</small></div>
-            <div class="cf composer-switch-row" id="create-workmode"><span class="cf-n">{$t("workMode.plan")}</span><Switch checked={createWorkModeNow==="plan"} label={$t("workMode.plan")} onchange={(checked)=>chooseCreateWorkMode(createProvider,checked?"plan":"default")}/><small>{$t("create.planFirstHelp")}</small></div>
-          </div>
-        </details>
-        {/if}
+        {@render promptRecommendation()}
       {:else}
-      <p class="create-say">{#each createSayParts as part}{#if part.kind==="text"}<span>{part.value}</span>{:else}<button type="button" class="say-tok" class:mono={part.name==="workspace"||part.name==="turns"} class:danger={part.name==="finish"&&reviewFixesEnabled()} onclick={()=>revealCreateField(createSayTarget(part.name))}>{part.value}</button>{/if}{/each}</p>
+        {@render promptRecommendation()}
         <div class="collaboration-create-options">
-          <p>{$t(createKind==="conversation"?"create.conversationParticipantsBody":"create.reviewParticipantsBody")}</p>
 
           {#if createKind==="conversation"}
             <section class="cblk" id="create-provider">
               <h4 class="cover">{$t("conversation.participants")}<span class="r">{$t("create.participantCount",{count:conversationParticipants.length})}</span></h4>
               {#if providerConnectionPhase==="loading"}
                 {@render providerConnectionsPending()}
-              {:else if providerConnectionPhase==="none"}
-                {@render providerConnectionsEmpty()}
               {:else}
-                <div class="chips">{#each creatableProviders as provider}<button type="button" class:active={conversationEnabled[provider]} onclick={()=>toggleConversationProvider(provider)}>{providerDisplayName(provider)}</button>{/each}</div>
+                <div class="chips">{#each creatableProviders as provider}<button type="button" class:active={conversationEnabled[provider]} onclick={()=>toggleConversationProvider(provider)}><i class="create-participant-dot" aria-hidden="true" style:background={`var(--provider-${provider})`}></i>{providerDisplayName(provider)}</button>{/each}</div>
                 <p class="debate-readonly">{$t("conversation.readOnlyBody")}</p>
                 <div class="cf" role="group" aria-label={$t("create.firstResponder")}><span class="cf-n">{$t("create.firstResponder")}</span><div class="sel">{#each conversationParticipants as provider}<button type="button" aria-label={providerDisplayName(provider)} class:active={conversationFirstProvider===provider} onclick={()=>conversationFirstProvider=provider}>{providerDisplayName(provider)}</button>{/each}</div></div>
               {/if}
-              <label class="cf">{$t("conversation.userNickname")}<span class="cinp"><span>@</span><input bind:value={conversationUserNickname} maxlength="40" placeholder={$t("conversation.userDefault")}/></span><small class="field-help">{$t("conversation.userNicknameBody")}</small></label>
 
               {#each conversationParticipants as provider}
                 <div class="cwho" data-provider={provider}>
-                  <h5>{providerDisplayName(provider)}{#if conversationFirstProvider===provider}<em>{$t("create.firstResponderBadge")}</em>{/if}</h5>
-                  {#if provider==="codex"}
-                    <ModelPicker fields={["model","effort"]} layout="row" size="sm" provider="codex" models={availableCodexModels()} efforts={conversationCodexModelInfo()?.supportedReasoningEfforts??[]} model={conversationCodexModel} effort={conversationCodexEffort} idPrefix="conversation-codex" onmodel={(value)=>{conversationCodexModel=value;conversationCodexModelChanged();}} oneffort={(value)=>conversationCodexEffort=value}/>
-                  {:else if provider==="claude"}
-                    <ModelPicker fields={["model","effort"]} layout="row" size="sm" provider="claude" models={availableClaudeModels()} efforts={claudeEfforts} model={conversationClaudeModel} effort={conversationClaudeEffort} idPrefix="conversation-claude" onmodel={(value)=>conversationClaudeModel=value} oneffort={(value)=>conversationClaudeEffort=value}/>
-                  {:else}
-                    <ModelPicker fields={["model","effort"]} layout="row" size="sm" {provider} models={availableCompatibleModels(provider)} efforts={compatibleEffortOptions(provider)} model={conversationCompatibleModels[provider]} effort={conversationCompatibleEfforts[provider]} idPrefix={`conversation-${provider}`} onmodel={(value)=>conversationCompatibleModels={...conversationCompatibleModels,[provider]:value}} oneffort={(value)=>conversationCompatibleEfforts={...conversationCompatibleEfforts,[provider]:value}}/>
-                  {/if}
+                  <h5><i class="create-participant-dot" aria-hidden="true" style:background={`var(--provider-${provider})`}></i>{providerDisplayName(provider)}{#if conversationFirstProvider===provider}<em>{$t("create.firstResponderBadge")}</em>{/if}</h5>
+                  {@render participantModel(provider, `conversation-${provider}`)}
                   <div class="cf">
                     <span class="cf-n">{$t("character.toneLabel")}</span>
                     <button type="button" class="cpick-field" aria-label={$t("character.toneLabel")} onclick={(event)=>{event.stopPropagation();openToneSheet(provider,"conversation");}}>
@@ -2979,6 +3162,7 @@
                   </div>
                 </div>
               {/each}
+              <label class="cf">{$t("conversation.userNickname")}<span class="cinp"><span>@</span><input bind:value={conversationUserNickname} maxlength="40" placeholder={$t("conversation.userDefault")}/></span><small class="field-help">{$t("conversation.userNicknameBody")}</small></label>
             </section>
 
             <section class="cblk" id="create-flow">
@@ -3016,10 +3200,8 @@
               <h4 class="cover">{$t("conversation.participants")}<span class="r">{$t("create.participantCount",{count:activeReviewParticipants.length})}</span></h4>
               {#if providerConnectionPhase==="loading"}
                 {@render providerConnectionsPending()}
-              {:else if providerConnectionPhase==="none"}
-                {@render providerConnectionsEmpty()}
               {:else}
-                <div class="chips">{#each creatableProviders as provider}<button type="button" class:active={reviewEnabled[provider]} onclick={()=>toggleReviewProvider(provider)}>{providerDisplayName(provider)}</button>{/each}</div>
+                <div class="chips">{#each creatableProviders as provider}<button type="button" class:active={reviewEnabled[provider]} onclick={()=>toggleReviewProvider(provider)}><i class="create-participant-dot" aria-hidden="true" style:background={`var(--provider-${provider})`}></i>{providerDisplayName(provider)}</button>{/each}</div>
                 <small class="field-help">{$t("review.participantsBody")}</small>
                 {#if creatableProviders.length<2}<p class="field-warning">{$t("review.needsTwoConnected")}</p>{/if}
                 <div class="cf" role="group" aria-label={$t(createKind==="review"?"create.finalPrimary":"create.firstDisplay")}><span class="cf-n">{$t(createKind==="review"?"create.finalPrimary":"create.firstDisplay")}</span><div class="sel">{#each activeReviewParticipants as provider}<button type="button" aria-label={providerDisplayName(provider)} class:active={createProvider===provider} onclick={()=>createProvider=provider}>{providerDisplayName(provider)}</button>{/each}</div></div>
@@ -3027,15 +3209,8 @@
 
               {#each activeReviewParticipants as provider}
                 <div class="cwho" data-provider={provider}>
-                  <h5>{providerDisplayName(provider)}{#if createProvider===provider}<em>{$t("create.finalPrimaryBadge")}</em>{/if}</h5>
-                  {#if provider==="codex"}
-                    <ModelPicker fields={["model","effort","tier"]} layout="row" size="sm" provider="codex" models={availableCodexModels()} efforts={createModelInfo()?.supportedReasoningEfforts??[]} model={createModel} effort={createEffort} hasPriority={Boolean(createModelInfo()?.serviceTiers?.some((item:any)=>item.id==="priority"))} tier={createTier} idPrefix="review-codex" onmodel={(value)=>{createModel=value;createModelChanged();}} oneffort={(value)=>createEffort=value} ontier={(value)=>createTier=value}/>
-                  {:else if provider==="claude"}
-                    <ModelPicker fields={["model","effort"]} layout="row" size="sm" provider="claude" models={availableClaudeModels()} efforts={claudeEfforts} model={createClaudeModel} effort={createClaudeEffort} idPrefix="review-claude" onmodel={(value)=>createClaudeModel=value} oneffort={(value)=>createClaudeEffort=value}/>
-                  {:else}
-                    {@const compatible=provider as CompatibleExecutionProvider}
-                    <ModelPicker fields={["model","effort"]} layout="row" size="sm" provider={compatible} models={availableCompatibleModels(compatible)} efforts={compatibleEffortOptions(compatible)} model={createCompatibleModel(compatible)} effort={createCompatibleEfforts[compatible]} idPrefix={`review-${compatible}`} onmodel={(value)=>setCreateCompatibleModel(compatible,value)} oneffort={(value)=>createCompatibleEfforts={...createCompatibleEfforts,[compatible]:value}}/>
-                  {/if}
+                  <h5><i class="create-participant-dot" aria-hidden="true" style:background={`var(--provider-${provider})`}></i>{providerDisplayName(provider)}{#if createProvider===provider}<em>{$t("create.finalPrimaryBadge")}</em>{/if}</h5>
+                  {@render participantModel(provider, `review-${provider}`)}
                   <div class="cf">
                     <span class="cf-n">{$t("character.toneLabel")}</span>
                     <button type="button" class="cpick-field" aria-label={$t("character.toneLabel")} onclick={(event)=>{event.stopPropagation();openToneSheet(provider,"review");}}>
@@ -3044,7 +3219,9 @@
                       <ChevronDown size={16}/>
                     </button>
                   </div>
-                  <div class="cf" role="group" aria-label={$t("automation.level")}><span class="cf-n">{$t("automation.level")}</span><div class="sel">{#each AUTOMATION_ORDER as level}<button type="button" class:active={createAutomations[provider]===level} class:danger={level==="full"} disabled={provider==="claude"&&level==="confirm"} title={provider==="claude"&&level==="confirm"?$t("permission.claudeConfirmUnavailable"):undefined} onclick={()=>chooseReviewAutomation(provider,level)}>{automationLabel(level)}</button>{/each}</div></div>
+                  <label class="ui-select ui-select-sm"><select aria-label={$t("automation.level")} value={createAutomations[provider]} onchange={(event)=>chooseReviewAutomation(provider,event.currentTarget.value as AutomationLevel)}>
+                    {#each AUTOMATION_ORDER as level}<option value={level} disabled={provider!=="codex"&&level==="confirm"}>{automationLabel(level)}</option>{/each}
+                  </select><ChevronDown class="ui-select-chevron" size={14}/></label>
                 </div>
               {/each}
             </section>
@@ -3066,22 +3243,6 @@
             </section>
           {/if}
         </div>
-      <section class="cblk" id="create-workspace" aria-busy={createLocationLoading}>
-        <h4 class="cover">{$t("create.workLocation")}</h4>
-        <button type="button" class="cpick" aria-expanded={createLocationOpen} onclick={()=>createLocationOpen=!createLocationOpen}>
-          <span><b>{createLocationSummary}</b><small class="mono">{workspaces.find(item=>item.id===createWorkspace)?.canonicalPath??""}</small></span>
-          <span class="v">{#if createLocationOpen}<ChevronUp size={16}/>{:else}<ChevronDown size={16}/>{/if}</span>
-        </button>
-        {#if createLocationOpen||createLocationLoading}
-          {#if createLocationLoading}
-            <div class="create-location-loading" role="status"><LoaderCircle class="spin" size={18}/><span><strong>{$t("create.loadingLocations")}</strong><small>{$t("create.loadingLocationsBody")}</small></span></div>
-          {:else}
-            <div class="cf" role="group" aria-label={$t("create.executionLocation")}><span class="cf-n">{$t("create.executionLocation")}</span><div class="host-choice-grid">{#each hosts as item}<button type="button" class:active={createHost===item.id} disabled={createLocationLoading||item.status!=="online"} onclick={()=>{createHost=item.id;syncCreateWorkspace();}}><strong>{executionHostName(item)}</strong><small>{item.platform} · {$t(`status.${item.status}`)}{item.lastSeenAt?` · ${ago(item.lastSeenAt)}`:""}</small></button>{/each}</div></div>
-            <div class="cf" role="group" aria-label={$t("create.workLocation")}><span class="cf-n">{$t("create.workLocation")}</span><div class="workspace-choice-grid">{#each createLocations() as workspace}<button type="button" class:active={createWorkspace===workspace.id} onclick={()=>{createProject=workspace.projectId;createWorkspace=workspace.id;}}><strong>{projectName(workspace.projectId)}</strong><small>{workspace.canonicalPath}</small></button>{/each}</div></div>
-            {#if createLocationError}<div class="create-location-error"><small class="field-warning" title={createLocationError}>{$t("create.locationLoadFailed")}</small><button type="button" onclick={loadCreateLocations}>{$t("common.retry")}</button></div>{:else if !createLocations().length}<small class="field-warning">{$t("workspace.noRegistered")}</small>{/if}
-          {/if}
-        {/if}
-      </section>
       {/if}
 
       {#if vscodeContext}
@@ -3091,10 +3252,42 @@
           <small>{$t("vscode.contextSummary",{selection:vscodeContext.selectedText.length,diagnostics:vscodeContext.diagnostics.length})}</small>
         </section>
       {/if}
-      <div class="attach-row"><AttachBar bind:this={createAttachRef} bind:attachments={createAttachments} disabled={sending}/><span class="attach-hint">{$t("attachment.hint")}</span></div>
+      {#if createKind==="single"}
+        {@const selectedQuota=quotaForProviderModel(quota?.[createProvider],createProvider,createProvider==="codex"?createModel:null).quota}
+        <div class="create-quota-strip">
+          <span><Gauge size={13}/>{providerDisplayName(createProvider)} {$t("quotaReservation.currentUsage")}</span>
+          {#if selectedQuota?.quotaMode==="vertex-credit"}
+            <span>{$t("antigravityExecution.vertexCreditTitle")} · {$t("antigravityExecution.vertexQuotaScope",{project:selectedQuota.projectId??"",location:selectedQuota.location??""})}</span>
+          {:else if selectedQuota?.fiveHour||selectedQuota?.sevenDay}
+            {#each [{label:"quota.fiveHours",window:selectedQuota.fiveHour},{label:"quota.weekly",window:selectedQuota.sevenDay}] as usage}
+              {#if usage.window}
+                <span class="create-quota-item" title={usage.window.resetsAt?fmtReset(usage.window.resetsAt,usage.window.resetLabel):undefined}>
+                  {$t(usage.label)} <b>{quotaPct(usage.window.pct)}%</b>
+                  <i aria-hidden="true"><i style:width={`${Math.min(100,Math.max(0,usage.window.pct??0))}%`}></i></i>
+                </span>
+              {/if}
+            {/each}
+          {:else if selectedQuota?.balance}
+            <span>{$t("quota.balance")} {formatCurrency(selectedQuota.balance.total,selectedQuota.balance.currency,$locale)}</span>
+          {:else}
+            <span>{$t("quota.noData")}</span>
+          {/if}
+        </div>
+      {/if}
+      {/if}
       {#if createError}<p class="create-error" role="alert">{createError}</p>{/if}
-      {#if createKind==="single"}{@const selectedQuota=quotaForProviderModel(quota?.[createProvider],createProvider,createProvider==="codex"?createModel:null).quota}<div class="quota-reservation-preview"><strong>{providerDisplayName(createProvider)} · {$t("quotaReservation.currentUsage")}</strong>{#if selectedQuota?.quotaMode==="vertex-credit"}<span>{$t("antigravityExecution.vertexCreditTitle")} · {$t("antigravityExecution.vertexQuotaScope",{project:selectedQuota.projectId??"",location:selectedQuota.location??""})}</span>{:else if selectedQuota?.fiveHour||selectedQuota?.sevenDay}{#if selectedQuota?.fiveHour}<span>{$t("quota.fiveHours")} {quotaPct(selectedQuota.fiveHour.pct)}%{#if selectedQuota.fiveHour.resetsAt} · {fmtReset(selectedQuota.fiveHour.resetsAt,selectedQuota.fiveHour.resetLabel)}{/if}</span>{/if}{#if selectedQuota?.sevenDay}<span>{$t("quota.weekly")} {quotaPct(selectedQuota.sevenDay.pct)}%{#if selectedQuota.sevenDay.resetsAt} · {fmtReset(selectedQuota.sevenDay.resetsAt,selectedQuota.sevenDay.resetLabel)}{/if}</span>{/if}{:else if selectedQuota?.balance}<span>{$t("quota.balance")} {formatCurrency(selectedQuota.balance.total,selectedQuota.balance.currency,$locale)}</span>{:else}<span>{$t("quota.noData")}</span>{/if}</div>{/if}
-      <div class="create-submit-actions"><button class="primary" onclick={()=>createTask()} disabled={!createPrompt.trim()||!createWorkspace||createOpening||sending||createConnectionBlocked||(createKind==="single"&&isConnectionAuthProvider(createProvider)&&Boolean(attemptIn(authAttempts,createProvider)))||(createKind==="single"&&createPermissionFor(createProvider)===":danger-full-access"&&!dangerConfirmed)||((createKind==="parallel"||createKind==="review")&&reviewFullAutoSelected()&&!dangerConfirmed)||(createKind==="conversation"&&(!conversationUserNickname.trim()||debateUnlimited&&!debateUnlimitedConfirmed||compatibleProviders.some(provider=>conversationEnabled[provider]&&!conversationCompatibleModels[provider])))||(createProvider==="grok"&&!createGrokModel)||(createProvider==="ollama"&&!createOllamaModel)||(createProvider==="antigravity"&&!createAntigravityModel)}><Plus size={19}/>{sending?$t("task.creating"):createKind==="single"?$t("create.start"):createKind==="conversation"?$t("conversation.start"):$t("collaboration.startReview")}</button><kbd class="composer-shortcut" aria-hidden="true">{$t("create.submitShortcut")}</kbd>{#if createKind==="single"&&(createProvider==="claude"||createProvider==="codex"&&Boolean(quotaForProviderModel(quota?.codex,"codex",createModel).quota?.fiveHour))}<button onclick={reserveTask} disabled={!createPrompt.trim()||!createWorkspace||createOpening||sending||createConnectionBlocked||(isConnectionAuthProvider(createProvider)&&Boolean(attemptIn(authAttempts,createProvider)))||createPermissionFor(createProvider)===":danger-full-access"&&!dangerConfirmed}><Clock3 size={18}/>{$t("quotaReservation.afterReset")}</button>{/if}</div>
+      </div>
+      <footer class="create-footer">
+        {#if providerConnectionPhase==="none"}
+          <small>{$t("auth.connectionRequired")}</small>
+        {:else if createKind==="single"&&(createProvider==="claude"||createProvider==="codex")}
+          <Button variant="ghost" size="sm" onclick={reserveTask} disabled={!createPrompt.trim()||!createWorkspace||createOpening||sending||createConnectionBlocked||(isConnectionAuthProvider(createProvider)&&Boolean(attemptIn(authAttempts,createProvider)))||createPermissionFor(createProvider)===":danger-full-access"&&!dangerConfirmed||(createProvider==="codex"&&!quotaForProviderModel(quota?.codex,"codex",createModel).quota?.fiveHour)}><Clock3 size={14}/>{$t("quotaReservation.afterReset")}</Button>
+        {/if}
+        <div class="create-footer-actions">
+          {#if providerConnectionPhase!=="none"}<Button size="sm" variant="ghost" onclick={()=>{createOpen=false;vscodeContext=null;}}>{$t("common.cancel")}</Button>{/if}
+          <Button size="sm" variant="primary" title={$t("create.submitShortcut")} aria-keyshortcuts="Meta+Enter Control+Enter" onclick={()=>createTask()} disabled={!createPrompt.trim()||!createWorkspace||createOpening||sending||createConnectionBlocked||(createKind==="single"&&isConnectionAuthProvider(createProvider)&&Boolean(attemptIn(authAttempts,createProvider)))||(createKind==="single"&&createPermissionFor(createProvider)===":danger-full-access"&&!dangerConfirmed)||((createKind==="parallel"||createKind==="review")&&reviewFullAutoSelected()&&!dangerConfirmed)||(createKind==="conversation"&&(!conversationUserNickname.trim()||debateUnlimited&&!debateUnlimitedConfirmed||compatibleProviders.some(provider=>conversationEnabled[provider]&&!conversationCompatibleModels[provider])))||(createProvider==="grok"&&!createGrokModel)||(createProvider==="ollama"&&!createOllamaModel)||(createProvider==="antigravity"&&!createAntigravityModel)}><Plus size={14}/>{sending?$t("task.creating"):createKind==="single"?$t("create.start"):createKind==="conversation"?$t("conversation.start"):$t("collaboration.startReview")}</Button>
+        </div>
+      </footer>
     </div>
   </div>
 {/if}
@@ -3142,19 +3335,31 @@
 {#if pullRequestOpen&&selected}<PullRequestDialog {api} task={selected} events={visibleConversationEvents} onclose={()=>pullRequestOpen=false} oncreated={(task)=>{taskState.upsert(task);selected=task;}}/>{/if}
 
 {#if taskSettingsOpen && selected}
-  <div class="modal-backdrop" role="presentation" onclick={(e)=>e.target===e.currentTarget&&(taskSettingsOpen=false)}>
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
-      <header><h2 id="settings-title">{$t("session.settings")}</h2><button class="icon-button" aria-label={$t("a11y.closeDialog")} onclick={()=>taskSettingsOpen=false}><X size={20}/></button></header>
-      <label>{$t("workMode.label")}<WorkModeChips provider={selected.provider} value={editWorkMode} onchange={(mode)=>{editWorkMode=mode;editPermission=permissionForWorkMode(selected!.provider,mode,editPermission);if(mode==="plan")chooseEditAutomation("read");}}/></label>
-      <label>{$t("permission.level")}<AutomationLevelChips provider={selected.provider} value={editAutomation} onchange={chooseEditAutomation}/></label>
-      {#if editAutomation==="full"&&!dangerAcknowledged}<label class="danger-confirm"><input type="checkbox" bind:checked={editDanger} onchange={()=>editDanger&&recordDangerAcknowledgement()}/>{$t("permission.fullAccessAcknowledge")}</label>{/if}
-      <SessionSettingsFields provider={selected.provider} models={selected.provider==="claude"?availableClaudeModels():compatibleCreateProvider(selected.provider)?availableCompatibleModels(selected.provider):availableCodexModels()} permissions={selected.provider==="claude"?claudePermissions:(catalog.permissions??[])} efforts={selected.provider==="claude"?claudeEfforts:compatibleCreateProvider(selected.provider)?compatibleEffortOptions(selected.provider):[]} bind:model={editModel} bind:effort={editEffort} bind:tier={editTier} bind:permission={editPermission} bind:danger={editDanger} showPermission={false}/>
+  <ComposerSettings title={$t("session.settings")} provider={selected.provider} anchor={taskSettingsAnchor} onclose={()=>taskSettingsOpen=false}>
+      <SessionSettingsFields composer provider={selected.provider} models={selected.provider==="claude"?availableClaudeModels():compatibleCreateProvider(selected.provider)?availableCompatibleModels(selected.provider):availableCodexModels()} permissions={selected.provider==="claude"?claudePermissions:(catalog.permissions??[])} efforts={selected.provider==="claude"?claudeEfforts:compatibleCreateProvider(selected.provider)?compatibleEffortOptions(selected.provider):[]} bind:model={editModel} bind:effort={editEffort} bind:tier={editTier} bind:permission={editPermission} bind:danger={editDanger} showPermission={false}/>
+      <div class="composer-field"><strong>{$t("workMode.label")}</strong><WorkModeChips inline provider={selected.provider} value={editWorkMode} onchange={(mode)=>{editWorkMode=mode;editPermission=permissionForWorkMode(selected!.provider,mode,editPermission);if(mode==="plan")chooseEditAutomation("read");}}/></div>
+      <div class="composer-field"><strong>{$t("permission.level")}</strong><AutomationLevelChips inline provider={selected.provider} value={editAutomation} onchange={chooseEditAutomation}/></div>
+      {#if editAutomation==="full"}
+        <div class="composer-danger"><strong>{$t("permission.fullAccess")}</strong><small>{$t("permission.unrestrictedDescription")}</small>
+          <label class="danger-confirm"><input type="checkbox" checked={editDanger} disabled={dangerAcknowledged} onchange={(event)=>{editDanger=event.currentTarget.checked;if(editDanger)recordDangerAcknowledgement();}}/>{$t("permission.fullAccessAcknowledge")}</label>
+        </div>
+      {/if}
       {#if selected.provider==="antigravity"&&selected.metadata?.modelBackend==="vertex-api"}<label>{$t("vertexSearch.label")}<div class="chips" role="group" aria-label={$t("vertexSearch.label")}><button type="button" class:active={editGoogleSearchMode==="off"} onclick={()=>editGoogleSearchMode="off"}>{$t("vertexSearch.off")}</button><button type="button" class:active={editGoogleSearchMode==="auto"} onclick={()=>editGoogleSearchMode="auto"}>{$t("vertexSearch.auto")}</button><button type="button" class:active={editGoogleSearchMode==="always"} onclick={()=>editGoogleSearchMode="always"}>{$t("vertexSearch.always")}</button></div><small>{$t("vertexSearch.nextTurnNotice")}</small></label>{/if}
-      <fieldset class="workspace-choice"><legend>{$t("workspace.nextRequest")}</legend><div class="workspace-choice-grid">{#each editLocations() as workspace}<button type="button" class:active={editWorkspace===workspace.id} onclick={()=>{editProject=workspace.projectId;editWorkspace=workspace.id;}}><strong>{projectName(workspace.projectId)}</strong><small>{workspace.canonicalPath}</small></button>{/each}</div>{#if !editLocations().length}<small class="field-warning">{$t("workspace.noRegistered")}</small>{/if}</fieldset>
+      <label class="composer-field"><strong>{$t("workspace.nextRequest")}</strong>
+        <select aria-label={$t("workspace.nextRequest")} value={editWorkspace} onchange={(event)=>{
+          const id=event.currentTarget.value;
+          const workspace=editLocations.find(item=>item.id===id);
+          if(workspace){editWorkspace=workspace.id;editProject=workspace.projectId;}
+        }}>
+          {#each editLocations as workspace}<option value={workspace.id}>{projectName(workspace.projectId)} · {workspace.canonicalPath}</option>{/each}
+        </select>
+        {#if !editLocations.length}<small class="field-warning">{$t("workspace.noRegistered")}</small>{/if}
+      </label>
+      <div class="composer-settings-footer">
       {#if active.has(selected.status)}<small class="field-warning">{$t("workspace.activeRequestUnchanged")}</small>{:else}<small>{$t("workspace.resumeNextRequestWithHandoff")}</small>{/if}
       <button class="primary" onclick={saveTaskSettings} disabled={sending||!editWorkspace||(editPermission===":danger-full-access"&&!editDanger)}>{sending?$t("common.saving"):$t("workspace.applyNextRequest")}</button>
-    </div>
-  </div>
+      </div>
+  </ComposerSettings>
 {/if}
 {#if setupRequired}<SetupWizard {api} onsettings={(tab)=>{setupRequired=false;resumeSetupAfterSettings=true;if(tab==="account")providerSettingsTab="account";globalTab=normalizeSettingsPage(tab,"general");openGlobalSettings();}} oncomplete={()=>setupRequired=false} onskip={dismissSetup}/>{/if}
 {/if}

@@ -6,10 +6,9 @@ import type { ProtonDriveCli } from "./proton-drive-cli.js";
 import { comparableSegment, protonPathSegments, type ProtonDirectoryEntry } from "./proton-drive-path.js";
 import type { ProtonDriveSettings } from "./proton-drive-settings.js";
 
-// Browser attachments are capped at 90 MiB total by the multipart limit, which is the
-// right cap for a phone upload and the wrong one for a file that already lives
-// in the user's own Drive. Importing server-side never puts those bytes on the
-// browser's path, so the same attachment plumbing carries a 58MB archive.
+// A file that already lives in the user's own Drive does not need to travel
+// through the browser. Importing server-side never puts those bytes on the
+// browser's path, so the same attachment plumbing carries a large archive.
 //
 // Only a file the user picked from the configured root is ever fetched: nothing
 // here reads a prompt, so no wording in a conversation can pull a file down.

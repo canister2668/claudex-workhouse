@@ -70,7 +70,7 @@ async function install(version) {
   if (!fs.existsSync(packageFile)) {
     fs.writeFileSync(packageFile, `${JSON.stringify({ name: "claudex-workhouse-gemini-cli-runtime", private: true, version: "1.0.0" }, null, 2)}\n`, { mode: 0o600 });
   }
-  const specifier = version ? `${PACKAGE}@${version}` : PACKAGE;
+  const specifier = `${PACKAGE}@${version || "latest"}`;
   console.log(`Installing ${specifier} into ${runtimeDir}`);
   await run(process.platform === "win32" ? "npm.cmd" : "npm", ["install", specifier, "--no-audit", "--no-fund", "--omit=dev"]);
   if (!report()) throw new Error("The Gemini CLI install completed but the expected bundle entry is missing.");

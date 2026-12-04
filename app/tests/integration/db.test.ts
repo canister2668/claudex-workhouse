@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { observedTokenUsage,mapAntigravityQuotaError } from "../../src/server/quota.js";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
-import { DeckDatabase } from "../../src/server/db/client.js";
+import { DeckDatabase,runWithDatabaseRequestTrace,type DatabaseRequestTrace } from "../../src/server/db/client.js";
 import type { DeckTask } from "../../src/server/types.js";
 
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(),"claudex-workhouse-db-test-"));
@@ -35,6 +36,19 @@ afterEach(() => {
 });
 
 describe("Claudex Workhouse SQLite worker", () => {
+  it("preserves the ping result and exposes worker execution time in the trace",async()=>{
+    const dbPath=path.join(dataDir,"worker-timing.sqlite");created.push(dbPath);
+    const db=new DeckDatabase(path.resolve("src/server/db/sqlite-worker.py"),dbPath);
+    const trace:DatabaseRequestTrace={operations:[],totalMs:0};
+    try{
+      const result=await runWithDatabaseRequestTrace(trace,()=>db.ping());
+      expect(result.journalMode).toBe("wal");
+      expect(result).not.toHaveProperty("workerMs");
+      expect(trace.operations[0].workerMs).toBeGreaterThanOrEqual(0);
+      expect(trace.operations[0].responseBytes).toBeGreaterThan(0);
+    }finally{await db.close();}
+  });
+
   it("uses WAL, stores tasks, and deduplicates idempotency keys", async () => {
     const dbPath = path.join(dataDir, `test-${process.pid}-${Date.now()}.sqlite`);
     created.push(dbPath);
@@ -44,6 +58,7 @@ describe("Claudex Workhouse SQLite worker", () => {
     const now = new Date().toISOString();
     const task: DeckTask = { id: "codex:test", provider: "codex", nativeId: "test", threadId: null, projectId: "risuai", title: "test", prompt: "read only", status: "pending", createdAt: now, updatedAt: now, result: null, error: null, log: "", owned: true, pid: null, pgid: null, processStart: null, commandMarker: null, parentThreadId: null };
     expect((await db.upsertTask(task)).id).toBe(task.id);
+    expect(await db.listUpdateBlockerRows()).toEqual({tasks:[{id:task.id,status:"pending"}],sessions:[]});
     expect(await db.listPushTasks()).toEqual([expect.objectContaining({id:task.id,provider:"codex",status:"pending"})]);
     expect(await db.listPushTasks()).not.toEqual([expect.objectContaining({prompt:expect.anything()})]);
     await db.upsertTask({...task,status:"completed"});
@@ -128,6 +143,75 @@ describe("Claudex Workhouse SQLite worker", () => {
     expect(fs.existsSync(dbPath + "-wal")).toBe(true);
     expect(fs.existsSync(dbPath + "-shm")).toBe(true);
     await db.close();
+  });
+
+  it("checks update blockers within the original latest 500 task window",async()=>{
+    const dbPath=path.join(dataDir,"blocker-window.sqlite");created.push(dbPath);
+    const db=new DeckDatabase(path.resolve("src/server/db/sqlite-worker.py"),dbPath);
+    try{
+      await db.ping();
+      await seedDatabase(dbPath,`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<501)
+        INSERT INTO tasks(id,provider,native_id,project_id,title,prompt,status,created_at,updated_at)
+        SELECT 'task-'||i,'codex','native-'||i,'p','test','',CASE WHEN i IN (1,2,499) THEN 'running' ELSE 'completed' END,
+          '2026-01-01',printf('%06d',i) FROM ids`);
+      const expected=(await db.listTasks()).filter(task=>task.status==="running").map(({id,status})=>({id,status}));
+      expect(expected.map(task=>task.id)).toEqual(["task-499","task-2"]);
+      expect(await db.listUpdateBlockerRows()).toEqual({tasks:expected,sessions:[]});
+    }finally{await db.close();}
+  });
+
+  it("preserves observed quota totals and exhausted-bucket signals with projected rows",async()=>{
+    const dbPath=path.join(dataDir,"quota-projection.sqlite");created.push(dbPath);
+    const db=new DeckDatabase(path.resolve("src/server/db/sqlite-worker.py"),dbPath);
+    try{
+      const now=new Date().toISOString(), since=new Date(Date.now()-86400000).toISOString();
+      const readings=[{conversationUsage:{inputTokens:4,outputTokens:1}},{conversationUsage:{inputTokens:8,outputTokens:2}},{outputUsage:{inputTokens:3,outputTokens:1}}];
+      for(const [i,reading] of readings.entries()){
+        await db.upsertTask({id:"quota"+i,nativeId:String(i),provider:"antigravity",threadId:"shared",projectId:"p",title:"quota",status:"completed",prompt:"heavy",result:null,error:null,log:"😀".repeat(17000)+" Individual quota reached. Resets in 2h",owned:true,createdAt:now,updatedAt:now,metadata:{...reading,modelBackend:"vertex-api",unrelated:"heavy"}} as DeckTask);
+      }
+      const old=await db.listProviderTasksSince("antigravity",since), rows=await db.listProviderQuotaRows("antigravity",since,true);
+      const usageOnly=await db.listProviderQuotaRows("antigravity",since);
+      expect(usageOnly.every(row=>row.log===""&&row.error===null)).toBe(true);
+      expect(observedTokenUsage(usageOnly)).toEqual(observedTokenUsage(old));
+      expect(observedTokenUsage(rows,"vertex-api")).toEqual(observedTokenUsage(old,"vertex-api"));
+      expect(observedTokenUsage(rows,"vertex-api")).toMatchObject({inputTokens:11,outputTokens:3,taskCount:3});
+      expect(observedTokenUsage(rows,"other").taskCount).toBe(0);
+      expect(rows.map(row=>row.id)).toEqual(old.map(row=>row.id));
+      rows.forEach((row,i)=>{
+        expect(row).not.toHaveProperty("prompt");
+        expect(row.metadata).not.toHaveProperty("unrelated");
+        expect(row.log.slice(-16384)).toBe(old[i].log.slice(-16384));
+        expect(mapAntigravityQuotaError(row.log.slice(-16384),Date.parse(now))?.exhausted).toBe(true);
+        expect(mapAntigravityQuotaError(row.log.slice(-16384),Date.parse(now))).toEqual(mapAntigravityQuotaError(old[i].log.slice(-16384),Date.parse(now)));
+      });
+    }finally{await db.close();}
+  });
+
+  it("omits heavy snapshot metadata from summary collaboration listings",async()=>{
+    const dbPath=path.join(dataDir,`test-collab-summary-${process.pid}-${Date.now()}.sqlite`);created.push(dbPath);const db=new DeckDatabase(path.resolve("src/server/db/sqlite-worker.py"),dbPath),now=new Date().toISOString(),id=crypto.randomUUID();await db.ping();
+    const metadata={participantToneSnapshots:{codex:{prompt:"x".repeat(5000)}},sourceContentSnapshot:"y".repeat(5000),conclusionMarkdown:{relativePath:"a.md"},participantNicknames:{codex:"c"}};
+    await db.upsertCollaborationSession({id,projectId:"p",title:"summary",mode:"assist",status:"completed",outcome:null,primaryParticipantId:null,maxCalls:1,currentCallCount:0,currentStep:"done",maxTurnsPerParticipant:1,currentTurnCounts:{codex:0},timeoutAt:"2099-01-01T00:00:00.000Z",controllerGeneration:1,workChainId:null,sourceTaskId:null,createdAt:now,updatedAt:now,completedAt:null,cancelledAt:null,archivedAt:null,metadata} as any);
+    const [summary]:any[]=await db.listCollaborationSessions(false,{summary:true}),[full]:any[]=await db.listCollaborationSessions(false);
+    const version=await db.collaborationListVersion(false);
+    expect(await db.listCollaborationSessions(false,{summary:true,excludeAssist:true})).toEqual([]);
+    expect(await db.listAssistIndex(false)).toEqual([{id,title:"summary",status:"completed",mode:"assist",sourceTaskId:null,workChainId:null,updatedAt:now}]);
+    expect(await db.pollCollaborationList(false,version)).toEqual({unchanged:true});
+    await seedDatabase(dbPath,`UPDATE collaboration_sessions SET work_chain_id='board' WHERE id='${id}'`);
+    expect(await db.pollCollaborationList(false,version)).toMatchObject({assists:[{id,workChainId:"board"}]});
+    expect(summary.metadata).toEqual({conclusionMarkdown:{relativePath:"a.md"},participantNicknames:{codex:"c"}});expect(summary.currentTurnCounts).toEqual({codex:0});
+    expect(await db.listConversationDocumentSessions()).toEqual([]);
+    await db.upsertCollaborationSession({...full,mode:"debate",archivedAt:now});
+    expect(await db.collaborationListVersion(false)).not.toBe(version);
+    expect(await db.listAssistIndex(true)).toEqual([]);
+    expect(await db.listConversationDocumentSessions()).toEqual([{id,title:"summary",status:"completed",updatedAt:now,metadata:{conclusionMarkdown:metadata.conclusionMarkdown}}]);
+    expect(await db.listCreditWaitingSessions()).toEqual([]);
+    await db.upsertCollaborationSession({...full,status:"running"});
+    expect(await db.listUpdateBlockerRows()).toEqual({tasks:[],sessions:[{id,status:"running"}]});
+    const waiting=await db.upsertCollaborationSession({...full,status:"waiting-user",outcome:"paid-credit-consent-required"});
+    expect(await db.listCreditWaitingSessions()).toEqual([waiting]);
+    await db.upsertCollaborationSession({...waiting,archivedAt:now});
+    expect(await db.listCreditWaitingSessions()).toEqual([]);
+    expect(full.metadata).toEqual(metadata);expect((await db.getCollaborationSession(id) as any).metadata).toEqual(metadata);await db.close();
   });
 
   it("increments one aggregate revision for session and child mutations",async()=>{

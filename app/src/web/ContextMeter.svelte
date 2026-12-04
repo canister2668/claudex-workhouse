@@ -7,6 +7,7 @@
   export let provider:"codex"|"claude"|"deepseek"|"ollama"|"antigravity"|"grok";
   export let usage:ContextUsage|null=null;
   export let canCompact=false;
+  export let compact=false;
   export let busy=false;
   export let compacting=false;
   export let oncompact:(()=>void)|null=null;
@@ -27,7 +28,7 @@
   <div class:context-detail={open}>
     <button type="button" class:context-summary={!open} class:context-window-card={open} class:context-window-toggle={open} class:warning={open&&tone==="warning"} class:critical={open&&tone==="critical"} onclick={()=>open=!open} aria-expanded={open} aria-label={open?`${providerDisplayName(provider)} ${$t("context.sessionQuota")} ${pct!==null?`${Math.round(pct)}%`:""}${toneLabel?` · ${toneLabel}`:""}`:`${providerDisplayName(provider)} ${label}${toneLabel?` · ${toneLabel}`:""}`}>
       {#if !open}
-        <Gauge size={14}/><span>{label}</span>
+        <Gauge size={compact?11:14}/><span>{compact&&!compacting?(pct===null?"—":`${Math.round(pct)}%`):label}</span>
         {#if toneLabel}<em class="context-tone">{toneLabel}</em>{/if}
         <i aria-hidden="true"><b style={`width:${pct??0}%`}></b></i>
       {:else}

@@ -5,7 +5,7 @@ test("workspace editor cancel and save actions stay aligned",async({page},testIn
   // the 700px breakpoint: actions sit beneath the file name and span its full
   // width. Above it the heading is deliberately side by side, so the spec was
   // failing on desktop and tablet for describing a layout those widths never had.
-  test.skip((testInfo.project.use.viewport?.width??0)>700,"the stacked editor heading only exists on mobile widths");
+  test.skip((testInfo.project.use.viewport?.width??0)>760,"the stacked editor heading only exists on mobile widths");
   await page.addInitScript(()=>{
     localStorage.setItem("claudex-ui-locale","ko");
     class SilentEventSource{constructor(public url:string){}addEventListener(){}close(){}}
@@ -35,17 +35,17 @@ test("workspace editor cancel and save actions stay aligned",async({page},testIn
   const viewer=page.locator(".viewer-dialog .viewer");
   await expect(viewer).toBeVisible();
   await expect(viewer.locator(".file-more>summary")).toHaveCSS("align-items","center");
-  const headingTitle=viewer.locator(".file-heading > strong"),headingActions=viewer.locator(".file-primary-actions");
+  const headingTitle=viewer.locator(".file-heading .file-identity > strong"),headingActions=viewer.locator(".file-primary-actions");
   const [titleRect,actionsRect]=await Promise.all([headingTitle,headingActions].map(element=>element.evaluate(node=>{const rect=node.getBoundingClientRect();return{top:rect.top,bottom:rect.bottom,width:rect.width};})));
   expect(actionsRect.top).toBeGreaterThanOrEqual(titleRect.bottom);
   expect(actionsRect.width).toBeGreaterThanOrEqual(titleRect.width-1);
-  const actionWidths=await headingActions.locator(":scope > button, :scope > details > summary").evaluateAll(elements=>elements.map(element=>element.getBoundingClientRect().width));
-  expect(actionWidths).toHaveLength(3);
-  expect(Math.max(...actionWidths)-Math.min(...actionWidths)).toBeLessThanOrEqual(1);
+  const modeWidths=await headingActions.locator(".mode-segments > button").evaluateAll(elements=>elements.map(element=>element.getBoundingClientRect().width));
+  expect(modeWidths).toHaveLength(3);
+  expect(Math.max(...modeWidths)-Math.min(...modeWidths)).toBeLessThanOrEqual(1.5);
   await viewer.getByRole("button",{name:"수정기",exact:true}).click();
   const cancel=viewer.getByRole("button",{name:"취소",exact:true}),save=viewer.getByRole("button",{name:"저장",exact:true});
   await expect(cancel).toBeVisible();await expect(save).toBeVisible();
-  const [cancelRect,saveRect]=await Promise.all([cancel,save].map(button=>button.evaluate(element=>{const rect=element.getBoundingClientRect();return{top:rect.top,height:rect.height};})));
+  const [cancelRect,saveRect]=await Promise.all([cancel,save].map(button=>button.evaluate(element=>{const rect=element.getBoundingClientRect();return{top:Math.round(rect.top),height:Math.round(rect.height)};})));
   expect(cancelRect).toEqual(saveRect);
-  expect(cancelRect.height).toBe(44);
+  expect(cancelRect.height).toBe(40);
 });

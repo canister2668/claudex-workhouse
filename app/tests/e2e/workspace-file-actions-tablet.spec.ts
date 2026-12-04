@@ -2,7 +2,7 @@ import {expect,test} from "@playwright/test";
 
 test("the tablet file heading keeps every action box the same height",async({page},testInfo)=>{
   const width=testInfo.project.use.viewport?.width??0;
-  test.skip(width<701||width>1180,"the collapsed overflow menu only exists in the tablet range");
+  test.skip(width<=760||width>1180,"this spec checks tablet action targets above the mobile breakpoint");
   await page.addInitScript(()=>{
     localStorage.setItem("claudex-ui-locale","ko");
     class SilentEventSource{constructor(public url:string){}addEventListener(){}close(){}}
@@ -30,9 +30,9 @@ test("the tablet file heading keeps every action box the same height",async({pag
   await page.goto("/?view=file&workspace=workspace-local&path=src%2FApp.ts");
   const viewer=page.locator(".viewer-dialog .viewer");
   await expect(viewer).toBeVisible();
-  const boxes=viewer.locator(".file-primary-actions > button, .file-primary-actions > details > summary");
-  await expect(boxes).toHaveCount(3);
+  const boxes=viewer.locator(".file-primary-actions .mode-segments > button, .file-primary-actions > .copy-code, .file-primary-actions > .file-more > summary");
+  await expect(boxes).toHaveCount(5);
   const rects=await boxes.evaluateAll(elements=>elements.map(element=>{const rect=element.getBoundingClientRect();return{top:Math.round(rect.top),height:Math.round(rect.height)};}));
-  expect(rects.map(rect=>rect.height)).toEqual([40,40,40]);
+  expect(rects.map(rect=>rect.height)).toEqual([36,36,36,36,36]);
   expect(new Set(rects.map(rect=>rect.top)).size).toBe(1);
 });

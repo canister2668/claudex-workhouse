@@ -16,9 +16,12 @@ const FAILED_REFRESH_RETRY_MS=300_000;
 export const CLAUDE_FALLBACK_MODELS:ClaudeModelCatalogItem[]=[
   {id:"default",displayName:"Default",description:"Claude Code runtime default model",source:"runtime"},
   {id:"claude-opus-5-5",displayName:"Opus 5.5",description:"Claude Code Opus 5.5",source:"runtime"},
-  {id:"claude-opus-5[1m]",displayName:"Opus 5 · 1M",description:"Claude Code Opus 5 with 1M context",source:"runtime"},
+  {id:"claude-fable-5-2",displayName:"Fable 5.2",description:"Claude Code Fable 5.2",source:"runtime"},
+  {id:"claude-sonnet-5-5",displayName:"Sonnet 5.5",description:"Claude Code Sonnet 5.5",source:"runtime"},
+  {id:"claude-haiku-5-5",displayName:"Haiku 5.5",description:"Claude Code Haiku 5.5",source:"runtime"},
   {id:"claude-fable-5-1",displayName:"Fable 5.1",description:"Claude Code Fable 5.1",source:"runtime"},
   {id:"claude-sonnet-5",displayName:"Sonnet 5",description:"Claude Code Sonnet 5",source:"runtime"},
+  {id:"claude-opus-5",displayName:"Opus 5",description:"Claude Code Opus 5",source:"runtime"},
   {id:"claude-haiku-4-5",displayName:"Haiku 4.5",description:"Claude Code Haiku 4.5",source:"runtime"}
 ];
 

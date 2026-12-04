@@ -5,7 +5,7 @@ import path from"node:path";
 import{afterEach,describe,expect,it}from"vitest";
 import{VirtualScreen}from"../../src/server/pty-helpers/virtual-screen.js";
 import{parseClaudeUsage,probeClaudeUsage}from"../../src/server/pty-helpers/claude-usage.js";
-import{parsePicker,probeClaudeModels,readRegistry}from"../../src/server/pty-helpers/claude-models.js";
+import{collapsedRow,parsePicker,probeClaudeModels,readRegistry}from"../../src/server/pty-helpers/claude-models.js";
 import{cleanTerminal,cloudFailureDetail,parseCloudCreated}from"../../src/server/pty-helpers/claude-cloud.js";
 import{runClaudeAuth}from"../../src/server/pty-helpers/claude-auth.js";
 
@@ -46,6 +46,8 @@ describe("virtual screen for ConPTY output",()=>{
 describe("Node screen helpers match the Python helpers",()=>{
   const usageFixtures=[
     `Claude Code v2.1.207\nFable 5 with medium effort · Claude Max · user@example.com's Organization\nCurrent session\n12% 12% used\nResets 11:30pm (Asia/Seoul)\nCurrent week (all models)\n30% 30% used\nResets Jul 16, 9:59pm (Asia/Seoul)\nCurrent week (Fable)\n34% 34% used`,
+    `Current week (all models)\n40% used\nCurrent week (Fable)\n100% used\nResets Jul 17, 1am (Asia/Seoul)\nCurrent week (Sonnet only)\n8% used\nWhat's contributing to your limits`,
+`Current session\n98% 98% used\nResets 11:10pm (Asia/Seoul)\nCurrent week (all models)\n71% 71% used\nResets Nov 12, 10pm (Asia/Seoul)\nWhat's contributing to your usage?\nScanning local sessions…\nRefreshing…\nEsc to cancelResets 11:09pm (Asia/Seoul)\nCurrent week (all models)\n72% 72% used\nResets Nov 12, 9:59pm (Asia/Seoul)\nCurrent week (Fable)\n14% 14% used\nResets Nov 12, 9:59pm (Asia/Seoul)\nWhat's contributing to your usage?\nUsage credits`,
     `Claude Pro\nCurrent session\n0% used\nCurrent week (all models)\n101% used\nWhat's contributing to your limits`,
     `Error: Usage endpoint is rate limited. Please try again in a moment.`,
     ``
@@ -61,11 +63,19 @@ describe("Node screen helpers match the Python helpers",()=>{
     `Select model\n1. Default (recommended) — Opus 5 with 1M context · Best\n2. (selected) Fable — Fable 5 · Most capable\n3. Sonnet — Sonnet 5 · Efficient\nSelect with numbers [1-3]. Then Enter to submit or Escape to cancel:\n1. Default (recommended) — Opus 5 with 1M context · Best\n2. (selected) Fable — Fable 5.1 · Most capable\n3. Sonnet — Sonnet 5 · Efficient\nSelect with numbers [1-3]. Then Enter to submit or Escape to cancel:\n1. Default (recommended) — Opus 5 with 1M context`,
     `Select model\n1. Default (recommended) — Opus 5 with 1M context · Best\n2. (selected) Fable — Fable 5 · Most capable\n3. Fable 5.1 (disabled) — Update to 2.1.255+ to use Fable 5.1\nSelect with numbers [1-3]. Then Enter to submit or Escape to cancel:`,
     `Select model\n1. Default (recommended) — Opus 5.5 · Best\n2. Opus 5.5 — Most capable\n3. Something New — A row this parser cannot map\nSelect with numbers [1-3]. Then Enter to submit or Escape to cancel:`,
+    "Select model\nSwitch between Claude models. Your pick becomes the default for new sessions.\nFor other/previous model names, specify with --model.\n1. Default (recommended) — Opus 5.5 · Best for everyday, complex tasks\n2. Opus 5.5 — For complex work and everyday tasks\n3. (selected) Fable 5.2 — For your toughest challenges\n4. Sonnet 5.5 — Most efficient for simpler tasks\n5. Haiku 5.5 — Fastest for quick answers\n6. More models, collapsed\nSelect with numbers [1-6]. Then Enter to submit or Escape to cancel:\n○  effort ←/→ to adjust\nEnter to set as default · s to use this session only · Esc to cancel6. More models, expanded\n7. Fable 5.1 — Most capable for your hardest and longest-running tasks\n8. Haiku 4.5 — Fastest for quick answers\n9. Sonnet 5 — Efficient for routine tasks\n10. Opus 4.6 — Best for everyday, complex tasks\n11. Sonnet 4.6 — Efficient for routine tasks\nSelect with numbers [1-11]. Then Enter to submit or Escape to cancel:",
     `no picker here`
   ];
   it.each(pickerFixtures.map((fixture,index)=>[index,fixture]))("parses /model fixture %i identically",(_index,fixture)=>{
     const parsed=parsePicker(fixture as string);
     expect({ok:parsed.complete,...parsed}).toEqual(python("claude-models.py",["parse"],fixture as string));
+  });
+
+  it("finds the collapsed 'More models' row only in the newest render",()=>{
+    const collapsed="Select model\nSwitch between Claude models. Your pick becomes the default for new sessions.\nFor other/previous model names, specify with --model.\n1. Default (recommended) — Opus 5.5 · Best for everyday, complex tasks\n2. Opus 5.5 — For complex work and everyday tasks\n3. (selected) Fable 5.2 — For your toughest challenges\n4. Sonnet 5.5 — Most efficient for simpler tasks\n5. Haiku 5.5 — Fastest for quick answers\n6. More models, collapsed\nSelect with numbers [1-6]. Then Enter to submit or Escape to cancel:";
+    expect(collapsedRow(collapsed)).toBe(6);
+    expect(collapsedRow("Select model\nSwitch between Claude models. Your pick becomes the default for new sessions.\nFor other/previous model names, specify with --model.\n1. Default (recommended) — Opus 5.5 · Best for everyday, complex tasks\n2. Opus 5.5 — For complex work and everyday tasks\n3. (selected) Fable 5.2 — For your toughest challenges\n4. Sonnet 5.5 — Most efficient for simpler tasks\n5. Haiku 5.5 — Fastest for quick answers\n6. More models, collapsed\nSelect with numbers [1-6]. Then Enter to submit or Escape to cancel:\n○  effort ←/→ to adjust\nEnter to set as default · s to use this session only · Esc to cancel6. More models, expanded\n7. Fable 5.1 — Most capable for your hardest and longest-running tasks\n8. Haiku 4.5 — Fastest for quick answers\n9. Sonnet 5 — Efficient for routine tasks\n10. Opus 4.6 — Best for everyday, complex tasks\n11. Sonnet 4.6 — Efficient for routine tasks\nSelect with numbers [1-11]. Then Enter to submit or Escape to cancel:")).toBeNull();
+    expect(collapsedRow("Select model\n1. Opus 5.5 — x\n2. More models, expanded\nSelect with numbers [1-2]. Then Enter")).toBeNull();
   });
 
   it("reads the embedded model registry identically",()=>{

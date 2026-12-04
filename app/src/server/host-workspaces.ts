@@ -10,7 +10,7 @@ import { runCommand } from "./process.js";
 import { cloneGitRepository, createGithubPullRequest, executeGitOperation, gitBranches, gitDiff as coreGitDiff, githubPullRequestPreview, gitHostStatus, gitLog, gitStatus as coreGitStatus, listGitHubRepositories, setGitIdentity, validateGitRemoteUrl } from "./git-core.js";
 import { decodeEditableText, isGitMetadataPath, resolveWorkspaceTextPath, writeEditableTextFile } from "./workspace-file-edit.js";
 import{hostPathInside,hostPathKey,localHostDisplayName,sameHostPath,type WorkhousePlatform}from"./platform.js";
-import { formatByteLimit, MAX_HTML_PREVIEW_BYTES, MAX_WORKSPACE_DOWNLOAD_BYTES } from "./workspace-limits.js";
+import { formatByteLimit, MAX_HTML_PREVIEW_BYTES } from "./workspace-limits.js";
 // re-exported so existing importers and tests keep a single source of truth
 export { MAX_HTML_PREVIEW_BYTES };
 
@@ -341,7 +341,6 @@ export class HostWorkspaceManager {
     if(link.isSymbolicLink()||!inside(workspace.canonicalPath,real))throw Object.assign(new Error("Symbolic link downloads are not allowed."),{statusCode:403});
     if(!stat.isFile())throw Object.assign(new Error("Download target must be a file."),{statusCode:400});
     const relative=path.relative(workspace.canonicalPath,real)||path.basename(real);
-    if(stat.size>MAX_WORKSPACE_DOWNLOAD_BYTES)throw Object.assign(new Error(`Download file exceeds the ${formatByteLimit(MAX_WORKSPACE_DOWNLOAD_BYTES)} limit.`),{statusCode:413,code:"WORKSPACE_DOWNLOAD_TOO_LARGE"});
     fs.accessSync(real,fs.constants.R_OK);return{workspace,real,relative,name:path.basename(real),size:stat.size,modifiedAt:stat.mtime.toISOString()};
   }
   async gitDiff(workspaceId:string,fileId?:string){const workspace=await this.requireWorkspace(workspaceId,LOCAL_HOST_ID);let relative:string|undefined;

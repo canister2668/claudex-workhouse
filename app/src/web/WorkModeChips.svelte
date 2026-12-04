@@ -6,6 +6,7 @@
   import { t } from "./i18n";
   export let provider:"codex"|"claude"|"deepseek"|"ollama"|"antigravity"|"grok";
   export let value:WorkMode="default";
+  export let inline=false;
   export let disabled=false;
   export let onchange:(mode:WorkMode)=>void=()=>{};
   $: items=[
@@ -29,6 +30,13 @@
   onMount(()=>{const outside=(event:PointerEvent)=>{if(open&&!root.contains(event.target as Node)&&!menu.contains(event.target as Node))close();},key=(event:KeyboardEvent)=>{if(open&&event.key==="Escape")close();},reposition=()=>open&&place();document.addEventListener("pointerdown",outside);document.addEventListener("keydown",key);window.addEventListener("resize",reposition);window.visualViewport?.addEventListener("resize",reposition);window.visualViewport?.addEventListener("scroll",reposition);return()=>{document.removeEventListener("pointerdown",outside);document.removeEventListener("keydown",key);window.removeEventListener("resize",reposition);window.visualViewport?.removeEventListener("resize",reposition);window.visualViewport?.removeEventListener("scroll",reposition);};});
 </script>
 
+{#if inline}
+  <div class="composer-segments" role="group" aria-label={$t("workMode.label")}>
+    {#each items as item}
+      <button type="button" {disabled} aria-pressed={value===item.id} title={item.description} onclick={()=>onchange(item.id)}>{item.label}</button>
+    {/each}
+  </div>
+{:else}
 <div bind:this={root} class="compact-choice" role="group" aria-label={$t("workMode.label")} data-provider={provider}>
   <button type="button" class="choice-trigger" {disabled} aria-label={selected.label} aria-haspopup="listbox" aria-expanded={open} onclick={toggle}><span>{selected.label}</span>{#if open}<ChevronDown size={15}/>{:else}<ChevronUp size={15}/>{/if}</button>
   <div bind:this={menu} class="choice-menu" popover="manual" role="listbox" aria-label={$t("workMode.label")} style={menuStyle}>
@@ -37,6 +45,7 @@
     {/each}
   </div>
 </div>
+{/if}
 
 <style>
   .compact-choice{display:inline-flex;position:relative;pointer-events:auto;flex:none}

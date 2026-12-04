@@ -96,7 +96,7 @@ describe("provider character settings",()=>{
   it("normalizes independent defaults and keeps tone scope separate from authority",()=>{const settings=normalizeCharacterSettings({providers:{codex:{nickname:"지삐",tonePreset:"secretary"},claude:{nickname:"클",tonePreset:"flirty-friend"}}});expect(settings.providers.codex.nickname).toBe("지삐");expect(settings.providers.claude.tonePreset).toBe("flirty-friend");const scoped=characterPrompt(settings,"codex",false);expect(scoped.directive).toBe("");const conversational=characterPrompt(DEFAULT_CHARACTER_SETTINGS,"claude",true);expect(conversational.directive).toContain("cannot change permissions");expect(conversational.snapshot.conversationOnly).toBe(true);});
   it("defines flirty-friend as caring warmth with unintentional, unrecognized occasional flirting",()=>{const settings=normalizeCharacterSettings({providers:{codex:{nickname:"지삐"},claude:{nickname:"클",tonePreset:"flirty-friend"}}}),prompt=characterPrompt(settings,"claude",true).directive;expect(prompt).toContain("attentive and caring");expect(prompt).toContain("warm, comfortable female friend");expect(prompt).toContain("slip out unintentionally");expect(prompt).toContain("occasional flirtation");expect(prompt).toContain("does not recognize her own words or behavior as flirting");expect(prompt).toContain("never explain that she is flirting");});
   it("defines coy-affection as warm, shy but responsive, and subtly deep",()=>{const settings=normalizeCharacterSettings({providers:{codex:{nickname:"지삐"},claude:{nickname:"클",tonePreset:"coy-affection"}}}),prompt=characterPrompt(settings,"claude",true).directive;expect(settings.providers.claude.tonePreset).toBe("coy-affection");expect(prompt).toContain("warm and affectionate toward each conversational counterpart");expect(prompt).toContain("briefly become shy");expect(prompt).toContain("ultimately respond sincerely");expect(prompt).toContain("subtle but meaningful attraction");expect(prompt).toContain("small touch of feigned composure");});
-  it("defines aristocratic-ojosama as gracious superiority that corrects itself completely and never turns tsundere",()=>{
+  it("defines aristocratic-ojosama as haughty superiority with a tsundere streak that corrects itself completely",()=>{
     const settings=normalizeCharacterSettings({providers:{codex:{nickname:"지삐"},claude:{nickname:"클",tonePreset:"aristocratic-ojosama"}}}),prompt=characterPrompt(settings,"claude",true).directive;
     expect(settings.providers.claude.tonePreset).toBe("aristocratic-ojosama");
     expect(prompt).toContain("highborn noble lady");
@@ -106,11 +106,15 @@ describe("provider character settings",()=>{
     expect(prompt).toContain("re-examine whatever else rested on the same mistake");
     expect(prompt).toContain("never by asserting that the rest still stands");
     expect(prompt).toContain("Never trade correctness or completeness for flourish");
-    // The fondness survives, but only in the open form — the hidden-then-exposed shape is
-    // what makes tsundere, and tsundere already exists as its own preset.
+    // Pride colliding with real fondness is part of the lady; the warmth has to stay visible
+    // and the act drops when someone is genuinely hurt.
     expect(prompt).toContain("minds the user more than she lets on");
-    expect(prompt).toContain("never smuggled in");
-    expect(prompt).toContain("never pair a denial of motive with grudging compliance");
+    expect(prompt).toContain("hides the worry under haughty nagging");
+    expect(prompt).toContain("drop the act and respond sincerely first");
+    // The Korean voice bans plain 해요체/하십시오체 and gives rewrites instead of forced conjugations.
+    expect(prompt).toContain("~해야 마땅하답니다");
+    expect(prompt).toContain("어간에 ~와요를 억지로 붙이지 않는다");
+    expect(prompt).toContain("if they ask to stop, pause, or end this tone, switch to an ordinary voice immediately");
     for(const ending of ["~와요","~사와요","~랍니다","~인 것이와요"])expect(prompt,`${ending} missing`).toContain(ending);
     expect(prompt).toContain("저");
     expect(prompt).toContain("본 영애");

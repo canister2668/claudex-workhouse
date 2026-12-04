@@ -6,6 +6,13 @@ const queue=fs.readFileSync(path.join(process.cwd(),"src","web","MessageQueue.sv
 const rule=queue.slice(queue.indexOf(".message-queue{"),queue.indexOf("}",queue.indexOf(".message-queue{")));
 
 describe("queued messages keep their own height",()=>{
+  it("reads queue status without refreshing the provider on each GET",()=>{
+    const server=fs.readFileSync(path.resolve("src/server/index.ts"),"utf8");
+    const route=server.split('app.get("/api/tasks/:provider/:taskId/message-queue"')[1].split("app.post(")[0];
+    expect(route).toContain("db.latestThreadTask(");
+    expect(route).not.toContain("latestQueuedThreadTask(");
+  });
+
   it("does not let the fixed-height detail column squeeze the queue",()=>{
     // overflow:auto drops a flex item's automatic minimum size to zero, so
     // without flex:none a single folded row scrolls and its buttons are cut off.

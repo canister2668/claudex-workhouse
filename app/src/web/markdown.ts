@@ -1,3 +1,4 @@
+import {latestUpdate} from "./latest-update";
 import DOMPurify from "dompurify";
 import { marked, Renderer, Tokenizer } from "marked";
 import type { AgentEvent } from "./events";
@@ -58,8 +59,17 @@ const directDownloadExtensions=new Set([
 const previewableImageExtensions=new Set(["avif","gif","jpeg","jpg","png","webp"]);
 const MAX_INLINE_LINKED_IMAGES=12;
 
-function workspaceFileTarget(href:string,context:MarkdownLinkContext){
+// Some agents (Gemini/Antigravity) write `file:///abs/path` links. Browsers
+// refuse to open them from a web page, so treat them as the absolute path
+// they name. Only an empty or `localhost` authority is accepted.
+export function localFileUrlPath(href:string){
+  const match=/^file:\/\/(?:localhost)?(\/[^?#]*)([?#].*)?$/i.exec(href.trim());
+  return match?`${match[1]}${match[2]??""}`:href;
+}
+
+function workspaceFileTarget(rawHref:string,context:MarkdownLinkContext){
   if(context.executionHostId&&context.executionHostId!=="local")return null;
+  const href=localFileUrlPath(rawHref);
   let forceDownload=false;
   try{const query=new URL(href,"http://claudex-workhouse.local").searchParams;forceDownload=query.get("download")==="1"||query.get("download")==="true";}catch{}
   const withoutQuery=href.split(/[?#]/,1)[0]??href;
@@ -100,7 +110,8 @@ function externalWebsiteLink(href:string){
   return /^https?:\/\//i.test(href);
 }
 
-function unresolvedLocalFileLink(href:string){
+function unresolvedLocalFileLink(rawHref:string){
+  const href=localFileUrlPath(rawHref);
   if(!href.startsWith("/")||href.startsWith("//"))return false;
   let url:URL;
   try{url=new URL(href,"http://claudex-workhouse.local");}catch{return false;}
@@ -211,7 +222,18 @@ function workspaceListKey(workspaces:MarkdownLinkContext["workspaces"]){
   return key;
 }
 
-export function renderMarkdown(source: string, context: MarkdownLinkContext = {}) {
+export function cardMarkdownRenderer(publish:(html:string)=>void){
+  const updates=latestUpdate(200);
+  return {
+    render(text:string,context:MarkdownLinkContext,streaming:boolean){
+      updates.schedule(()=>publish(renderMarkdown(text,context,!streaming)),!streaming);
+    },
+    cancel:updates.cancel
+  };
+}
+
+export function renderMarkdown(source: string, context: MarkdownLinkContext = {}, cache=true) {
+  if(!cache)return DOMPurify.sanitize(parseMarkdown(source,context),sanitizeOptions);
   const key=JSON.stringify([currentLocale(),context.workspaceId??null,context.workspacePath??null,context.executionHostId??null,Boolean(context.inlineImages),workspaceListKey(context.workspaces)])+"\u0000"+source;
   const cached=renderCache.get(key);
   if(cached!==undefined){renderCache.delete(key);renderCache.set(key,cached);return cached;}

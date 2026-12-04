@@ -11,6 +11,7 @@ type Store={
   getSystemSetting(key:string):Promise<{value:any;updatedAt:string}|null|undefined>;
   putSystemSetting(key:string,value:any,updatedAt:string):Promise<unknown>;
   putSystemSettingIfUpdated(key:string,value:any,updatedAt:string,expected:string|null):Promise<{updated:boolean}>;
+  listThreadTasks?(provider:string,threadId:string):Promise<DeckTask[]>;
 };
 // The key survives task-id changes between turns, but never crosses a host,
 // provider or native session. Historical character snapshots remain immutable.
@@ -25,7 +26,13 @@ export class SessionToneSettings {
   async select(task:DeckTask,input:z.infer<typeof sessionToneInput>){
     const key=sessionToneKey(task),{stored,state}=await this.load(task),settings=await this.settings(),profile=settings.providers[task.provider];
     if(input.tonePreset==="custom"&&!profile.customTone.trim())throw Object.assign(new Error("Save custom tone text in global settings first."),{statusCode:400,code:"TONE_CUSTOM_EMPTY"});
-    const snapshot=task.metadata?.characterSnapshot;
+    // Only the session's first task stores the snapshot; a later turn looks it
+    // up there (oldest task in the same native session that carries one).
+    let snapshot=task.metadata?.characterSnapshot;
+    if(!snapshot&&task.threadId&&this.store.listThreadTasks){
+      const members=(await this.store.listThreadTasks(task.provider,task.threadId)).filter(member=>(member.executionHostId??"local")===(task.executionHostId??"local")&&member.metadata?.characterSnapshot);
+      snapshot=members.sort((left,right)=>left.createdAt.localeCompare(right.createdAt))[0]?.metadata?.characterSnapshot;
+    }
     const historical=snapshot&&typeof snapshot==="object"?snapshot as Record<string,unknown>:null;
     // A work session with conversationOnly had no style at creation. Reset
     // restores that actual initial behavior instead of today's global default.

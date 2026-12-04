@@ -3,6 +3,7 @@ import path from "node:path";
 import process from "node:process";
 import { execFile } from "node:child_process";
 import { antigravityBinary } from "./antigravity-environment.js";
+import { antigravityCliManaged,antigravityCliRuntimeStatus } from "./antigravity-cli-update.js";
 import { compatibleProviderPublicSettings,type CompatibleProviderId } from "./compatible-provider-config.js";
 import { resolveGrokBinary } from "./config.js";
 import { versionFromOutput,type RuntimeUpdateStatus } from "./runtime-updates.js";
@@ -49,7 +50,7 @@ function apiStatus(provider:CompatibleProviderId,name:string,dataRoot:string,cla
 export async function externalRuntimeStatuses(appRoot:string,dataRoot:string,managed:RuntimeUpdateStatus[]):Promise<RuntimeUpdateStatus[]>{
   const claude=managed.find(item=>item.provider==="claude");
   const binaries:Record<"antigravity"|"grok",string>={antigravity:antigravityBinary({root:appRoot,dataRoot}),grok:resolveGrokBinary()};
-  const clis=await Promise.all(EXTERNAL_CLI_PROVIDERS.map(item=>externalCliStatus(item.provider,item.name,binaries[item.provider]).catch(()=>({
+  const clis=await Promise.all(EXTERNAL_CLI_PROVIDERS.map(item=>item.provider==="antigravity"&&antigravityCliManaged(dataRoot,appRoot)?antigravityCliRuntimeStatus(dataRoot,appRoot):externalCliStatus(item.provider,item.name,binaries[item.provider]).catch(()=>({
     provider:item.provider,name:item.name,current:null,latest:null,updateAvailable:null,managed:false,
     source:"external-cli:not-installed",checkedAt:null,canUpdate:false,checksum:null,management:"external" as const,dependsOn:null,configured:false,
   }))));

@@ -1,6 +1,8 @@
 import { afterEach,describe,expect,it,vi } from "vitest";
 import { resetTaskStreamsForTests,subscribeTaskStream,taskStreamCountForTests,taskStreamRetryDelay } from "../../src/web/task-stream.js";
 
+import { createStreamEndCheck } from "../../src/server/stream-events.js";
+
 class FakeEventSource{
   static instances:FakeEventSource[]=[];
   listeners=new Map<string,Array<(event:any)=>void>>();
@@ -15,6 +17,25 @@ class FakeEventSource{
 describe("shared task stream broker",()=>{
   afterEach(()=>{resetTaskStreamsForTests();FakeEventSource.instances=[];vi.useRealTimers();vi.unstubAllGlobals();});
 
+  it.each(["completed","failed","stopped"])("ends an empty tail for %s after checking the current row",async status=>{
+    vi.useFakeTimers();
+    const finish=vi.fn(),read=vi.fn().mockResolvedValue(status);
+    const check=createStreamEndCheck(status,read,finish);
+    check.poll();expect(read).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(2000);await check.poll();expect(finish).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a resumed task open across stale terminals and throttles idle lookups",async()=>{
+    vi.useFakeTimers();
+    const finish=vi.fn(),read=vi.fn().mockResolvedValue("running");
+    const check=createStreamEndCheck("completed",read,finish);
+    check.terminal();vi.advanceTimersByTime(2000);await check.poll();
+    vi.advanceTimersByTime(250);await check.poll();expect(read).toHaveBeenCalledOnce();
+    read.mockResolvedValue("completed");vi.advanceTimersByTime(5000);await check.poll();
+    expect(finish).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(2000);await check.poll();expect(finish).toHaveBeenCalledOnce();
+  });
+
   it("uses one EventSource for multiple subscribers and closes at refcount zero",()=>{
     vi.stubGlobal("EventSource",FakeEventSource);
     const first:any[]=[],second:any[]=[];
@@ -27,10 +48,26 @@ describe("shared task stream broker",()=>{
     stopSecond();expect(FakeEventSource.instances[0].closed).toBe(true);expect(taskStreamCountForTests()).toBe(0);
   });
 
+  it("delivers trailing events and ends retries for just the completed task",()=>{
+    vi.useFakeTimers();vi.stubGlobal("EventSource",FakeEventSource);
+    const onEvent=vi.fn();
+    const onStatus=vi.fn();
+    subscribeTaskStream({provider:"codex",taskId:"finished",onEvent,onStatus});
+    const source=FakeEventSource.instances[0];
+    source.emit("agent-event",{sequence:1,terminal:true});
+    source.emit("agent-event",{sequence:2});
+    source.emit("stream-end");source.emit("error");vi.advanceTimersByTime(30000);
+    expect(onStatus).toHaveBeenLastCalledWith("ended");
+    expect(onEvent).toHaveBeenCalledTimes(2);expect(source.closed).toBe(true);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    subscribeTaskStream({provider:"codex",taskId:"next",onEvent});
+    expect(FakeEventSource.instances[1].url).toContain("/next/");
+  });
+
   it("reconnects with exponential backoff and the broker-owned cursor",()=>{
     vi.useFakeTimers();vi.stubGlobal("EventSource",FakeEventSource);
     const stop=subscribeTaskStream({provider:"claude",taskId:"task-2",after:3,onEvent:()=>{}});
-    FakeEventSource.instances[0].emit("agent-event",{type:"tool_completed",content:"done",sequence:4,eventId:"event:4"});
+    FakeEventSource.instances[0].emit("agent-event",{type:"tool_completed",content:"done",terminal:true,sequence:4,eventId:"event:4"});
     FakeEventSource.instances[0].emit("error");
     expect(FakeEventSource.instances).toHaveLength(1);
     vi.advanceTimersByTime(taskStreamRetryDelay(0));
@@ -59,6 +96,7 @@ describe("shared task stream broker",()=>{
   it("switches a tail-only source to replay when a detail subscriber joins",()=>{
     vi.stubGlobal("EventSource",FakeEventSource);
     const tail=subscribeTaskStream({provider:"codex",taskId:"task-switch",replay:false,onEvent:()=>{}});
+    FakeEventSource.instances[0].emit("stream-end");
     const detail=subscribeTaskStream({provider:"codex",taskId:"task-switch",after:0,onEvent:()=>{}});
     expect(FakeEventSource.instances).toHaveLength(2);
     expect(FakeEventSource.instances[0].closed).toBe(true);

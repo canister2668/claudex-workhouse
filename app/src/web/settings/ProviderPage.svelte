@@ -23,6 +23,7 @@
   import SettingsSection from "./SettingsSection.svelte";
   import ProviderConnectionCard from "./ProviderConnectionCard.svelte";
   import ClaudeBillingCard from "./ClaudeBillingCard.svelte";
+  import CodexBillingCard from "./CodexBillingCard.svelte";
   import SpeedCostNotice from "../SpeedCostNotice.svelte";
   import { PROVIDER_TABS, type ProviderTab } from "./settings-nav";
 
@@ -30,7 +31,7 @@
   type CompatibleProvider = "antigravity" | "deepseek" | "ollama" | "grok";
   type ConnectionAuthProvider = "codex" | "claude" | "antigravity" | "grok";
   type ProviderAccount = { provider: ProviderId; state: "unavailable" | "disconnected" | "unknown" | "connected"; accountType: string | null; planType: string | null; emailMasked: string | null; errorCategory: string | null; checkedAt: string };
-  type RuntimeStatus = { provider: ProviderId; name: string; current: string | null; latest: string | null; updateAvailable: boolean | null; managed: boolean; source: string; checkedAt: string | null; canUpdate: boolean; checksum: string | null; checksumSource?: "package" | "binary" | null; fault?: string | null; management: "managed" | "external" | "api"; dependsOn: "codex" | "claude" | null; configured: boolean | null };
+  type RuntimeStatus = { provider: ProviderId | "gemini-cli"; name: string; current: string | null; latest: string | null; updateAvailable: boolean | null; managed: boolean; source: string; checkedAt: string | null; canUpdate: boolean; checksum: string | null; checksumSource?: "package" | "binary" | null; fault?: string | null; management: "managed" | "external" | "api"; dependsOn: "codex" | "claude" | null; configured: boolean | null };
   type AntigravityExecutionSettings = { version: 1; backend: "consumer" | "vertex" | "vertex-agent"; vertex: { projectId: string; location: string; credentialsPath: string; creditsUrl: string } };
   type GeminiCliReadiness = { installed: boolean; source: string | null; version: string | null; ripgrep: boolean; projectId: string; location: string; credentials: string };
   type DelegationSettings = { version: 3; claude: { launchMode: "managed" | "direct"; model: string; reasoningEffort: string }; codex: { launchMode: "managed" | "direct"; model: string | null; reasoningEffort: string | null; serviceTier: "priority" | null } } & Record<CompatibleProvider, { launchMode: "managed"; model: string | null; reasoningEffort: string | null }>;
@@ -41,6 +42,9 @@
   export let account: ProviderAccount | undefined = undefined;
   export let providerAccountsLoading = false;
   export let runtime: RuntimeStatus | undefined = undefined;
+  /** Runtimes a provider runs besides its own CLI (the Gemini provider's Vertex Agent Gemini CLI). */
+  export let extraRuntimes: RuntimeStatus[] = [];
+  type UpdatableRuntime = "codex" | "claude" | "grok" | "gemini-cli" | "antigravity";
   export let planLabel: (account: ProviderAccount | undefined) => string;
   export let accountStatusLabel: (provider: ConnectionAuthProvider, attempt: any, account: ProviderAccount | undefined) => string;
   export let runningAttempt: any = null;
@@ -103,6 +107,15 @@
   export let geminiCliReadiness: GeminiCliReadiness | null = null;
   export let testAntigravityExecution: () => void = () => {};
   export let uploadAntigravityCredentials: (event: Event) => void = () => {};
+  // Vertex location: the two shared endpoints get buttons, any single region is typed in.
+  const VERTEX_LOCATION_PRESETS = ["global", "us"];
+  let vertexLocationCustom = false;
+  $: vertexLocationMode = vertexLocationCustom || !VERTEX_LOCATION_PRESETS.includes(antigravityExecution.vertex.location) ? "custom" : antigravityExecution.vertex.location;
+  function chooseVertexLocation(mode: string) {
+    vertexLocationCustom = mode === "custom";
+    const location = mode === "custom" ? (VERTEX_LOCATION_PRESETS.includes(antigravityExecution.vertex.location) ? "" : antigravityExecution.vertex.location) : mode;
+    antigravityExecution = { ...antigravityExecution, vertex: { ...antigravityExecution.vertex, location } };
+  }
   // Account tab.
   export let authAttempts: Record<string, any> = {};
   export let authCodes: Record<string, string> = {};
@@ -130,13 +143,13 @@
   export let charactersLoading = false;
   export let charactersLoaded = false;
   // Runtime tab.
-  export let runtimeAutoUpdate: { version: 1; providers: Record<"codex" | "claude" | "grok", boolean> };
-  export let runtimeBusy: "check" | "codex" | "claude" | "grok" | null = null;
-  export let runtimeSettingsBusy: "codex" | "claude" | "grok" | null = null;
+  export let runtimeAutoUpdate: { version: 1; providers: Record<UpdatableRuntime, boolean> };
+  export let runtimeBusy: "check" | UpdatableRuntime | null = null;
+  export let runtimeSettingsBusy: UpdatableRuntime | null = null;
   export let runtimeNotice = "";
   export let checkUpdates: () => void;
-  export let updateRuntime: (provider: "codex" | "claude" | "grok") => void;
-  export let toggleRuntimeAutoUpdate: (provider: "codex" | "claude" | "grok", enabled: boolean) => void;
+  export let updateRuntime: (provider: UpdatableRuntime) => void;
+  export let toggleRuntimeAutoUpdate: (provider: UpdatableRuntime, enabled: boolean) => void;
   // Delegation tab.
   export let delegationSettings: DelegationSettings;
   export let delegationLoading = false;
@@ -211,7 +224,7 @@
         <p class="field-help">{$t(antigravityExecution.backend === "vertex-agent" ? "antigravityExecution.vertexAgentBody" : antigravityExecution.backend === "vertex" ? "antigravityExecution.vertexBody" : "antigravityExecution.consumerBody")}</p>
         {#if antigravityUsesVertex}
           <label>{$t("antigravityExecution.project")}<input bind:value={antigravityExecution.vertex.projectId} autocomplete="off" placeholder={$t("antigravityExecution.projectPlaceholder")}/></label>
-          <label>{$t("antigravityExecution.location")}<input bind:value={antigravityExecution.vertex.location} autocomplete="off" placeholder={$t("antigravityExecution.locationPlaceholder")}/></label>
+          <div class="vertex-location"><span>{$t("antigravityExecution.location")}</span><div class="segments three" role="group" aria-label={$t("antigravityExecution.location")}><button type="button" class:active={vertexLocationMode === "global"} onclick={() => chooseVertexLocation("global")}>{$t("antigravityExecution.locationGlobal")}</button><button type="button" class:active={vertexLocationMode === "us"} onclick={() => chooseVertexLocation("us")}>{$t("antigravityExecution.locationUs")}</button><button type="button" class:active={vertexLocationMode === "custom"} onclick={() => chooseVertexLocation("custom")}>{$t("antigravityExecution.locationCustom")}</button></div>{#if vertexLocationMode === "custom"}<input bind:value={antigravityExecution.vertex.location} autocomplete="off" aria-label={$t("antigravityExecution.locationCustom")} placeholder={$t("antigravityExecution.locationPlaceholder")}/>{/if}<small>{$t("antigravityExecution.locationHelp")}</small></div>
           <label>{$t("antigravityExecution.creditsUrl")}<input type="url" bind:value={antigravityExecution.vertex.creditsUrl} autocomplete="off" placeholder={$t("antigravityExecution.creditsUrlPlaceholder")}/><small>{$t("antigravityExecution.creditsUrlHelp")}</small></label>
           <div class="vertex-credential-upload"><span><strong>{$t("antigravityExecution.credentialsUpload")}</strong><small>{antigravityExecution.vertex.credentialsPath ? $t("antigravityExecution.credentialsConfigured") : $t("antigravityExecution.credentialsHelp")}</small></span><label class="credential-upload-button">{antigravityCredentialUploading ? $t("antigravityExecution.credentialsUploading") : $t(antigravityExecution.vertex.credentialsPath ? "antigravityExecution.credentialsReplace" : "antigravityExecution.credentialsChoose")}<input type="file" disabled={antigravityCredentialUploading} onchange={uploadAntigravityCredentials}/></label></div>
           {#if antigravityCredentialNotice}<p class="credential-upload-notice">{antigravityCredentialNotice}</p>{/if}
@@ -250,7 +263,7 @@
     <p class="provider-scope-notice">{$t("provider.connectionScope")}</p>
     {#if providerAuthNotice}<p class="runtime-notice" aria-live="polite">{providerAuthNotice}</p>{/if}
   </SettingsSection>
-  {#if provider === "claude"}<ClaudeBillingCard/>{/if}
+  {#if provider === "claude"}<ClaudeBillingCard/>{:else if provider === "codex"}<CodexBillingCard/>{/if}
 
 {:else if tab === "character"}
   <SettingsSection title={$t("settings.providerTab.character")} description={$t("character.scopeBody")}>
@@ -268,8 +281,7 @@
 {:else if tab === "runtime"}
   <SettingsSection title={$t("runtime.title")} description={$t("runtime.independentInstall")}>
     <svelte:fragment slot="actions"><button type="button" disabled={Boolean(runtimeBusy)} onclick={checkUpdates}><RefreshCw size={14} class={runtimeBusy === "check" ? "spin" : ""}/>{$t(runtimeBusy === "check" ? "status.checking" : "runtime.checkUpdates")}</button></svelte:fragment>
-    {#if runtime}
-      {@const item = runtime}
+    {#each [runtime, ...extraRuntimes].filter((value): value is RuntimeStatus => Boolean(value)) as item (item.provider)}
       <div class="runtime-card" class:verified={item.managed}>
         <span>
           <strong>{item.name} {item.current ?? $t("common.unavailable")}</strong>
@@ -285,13 +297,13 @@
         {#if item.checksum}<code title={item.checksum}>{item.checksumSource === "binary" ? "BIN SHA" : "SHA"} {item.checksum.slice(0, 12)}</code>{/if}
         {#if item.fault}<small class="runtime-fault">{item.fault}</small>{/if}
         {#if item.management === "managed" || item.canUpdate}
-          <label class="runtime-auto-toggle"><span><strong>{$t("runtime.autoUpdate")}</strong><small>{$t(item.canUpdate ? "runtime.autoUpdateBody" : "runtime.autoUpdateUnavailable")}</small></span><input type="checkbox" checked={runtimeAutoUpdate.providers[item.provider as "codex" | "claude" | "grok"]} disabled={!item.canUpdate || Boolean(runtimeSettingsBusy)} onchange={(event) => toggleRuntimeAutoUpdate(item.provider as "codex" | "claude" | "grok", (event.currentTarget as HTMLInputElement).checked)}/></label>
-          {#if item.updateAvailable}<button type="button" class="runtime-update" disabled={Boolean(runtimeBusy)} onclick={() => updateRuntime(item.provider as "codex" | "claude" | "grok")}>{$t(runtimeBusy === item.provider ? "runtime.updatingShort" : "common.update")}</button>{/if}
+          <label class="runtime-auto-toggle"><span><strong>{$t("runtime.autoUpdate")}</strong><small>{$t(item.canUpdate ? "runtime.autoUpdateBody" : "runtime.autoUpdateUnavailable")}</small></span><input type="checkbox" checked={runtimeAutoUpdate.providers[item.provider as UpdatableRuntime]} disabled={!item.canUpdate || Boolean(runtimeSettingsBusy)} onchange={(event) => toggleRuntimeAutoUpdate(item.provider as UpdatableRuntime, (event.currentTarget as HTMLInputElement).checked)}/></label>
+          {#if item.updateAvailable}<button type="button" class="runtime-update" disabled={Boolean(runtimeBusy)} onclick={() => updateRuntime(item.provider as UpdatableRuntime)}>{$t(runtimeBusy === item.provider ? "runtime.updatingShort" : "common.update")}</button>{/if}
         {:else}
           <small class="runtime-unmanaged">{$t(item.management === "external" ? "runtime.externalBody" : "runtime.apiBody")}</small>
         {/if}
       </div>
-    {/if}
+    {/each}
     {#if runtimeNotice}<p class="runtime-notice" aria-live="polite">{runtimeNotice}</p>{/if}
   </SettingsSection>
 

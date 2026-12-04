@@ -31,7 +31,7 @@ describe("HTML preview UI security contract",()=>{
     expect(viewer).toContain("grid-template-columns:0 minmax(0,1fr)");
     expect(viewer).toContain("class:html-preview-open");
     expect(viewer).toContain("height:calc(100dvh - 2rem)");
-    expect(viewer).toContain("@media(max-height:700px) and (min-width:701px)");
+    expect(viewer).toContain("@media(max-height:700px) and (min-width:761px)");
     expect(viewer).toContain('.viewer,.viewer.html-preview-open{height:var(--viewer-vh,100dvh)');
     expect(viewer).toContain('window.visualViewport?.addEventListener("resize",syncViewport)');
     expect(viewer).toContain("workspaceFileDownloadHref");
@@ -50,14 +50,11 @@ describe("HTML preview UI security contract",()=>{
     expect(preview).toContain('width:min(360px,100%)');
     expect(viewer).toContain('class="file-more"');
     expect(viewer).toContain('class="file-more-sheet"');
-    expect(viewer).toContain('.file-heading{position:static');
-    expect(viewer).toContain('grid-template-columns:minmax(0,1fr);gap:.4rem');
-    expect(viewer).toContain('.file-heading>.file-primary-actions{width:100%');
-    expect(viewer).toContain('.editor-actions{position:sticky');
-    expect(viewer).toContain('.editor-actions button.primary{width:auto;height:40px;min-height:40px;margin:0');
-    expect(viewer).toContain('.editor-actions button,.editor-actions button.primary{min-width:0;height:44px;min-height:44px;margin:0');
-    expect(viewer).toContain('@media(min-width:701px) and (max-width:1180px)');
-    expect(viewer).toContain('window.matchMedia("(min-width:1181px)")');
+    expect(viewer).toContain('@media(max-width:760px)');
+    expect(viewer).toContain('.file-heading{flex-direction:column;align-items:stretch');
+    expect(viewer).toContain('.file-primary-actions{width:100%');
+    expect(viewer).toContain('.editor-actions{position:absolute;right:var(--space-3);bottom:var(--space-3)');
+    expect(viewer).toContain('.editor-actions .editor-cancel,.editor-actions button.primary{width:100%;height:40px;min-height:40px');
   });
 
   it("reads snapshots through the JSON-only local-workspace endpoint",()=>{

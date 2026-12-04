@@ -367,7 +367,7 @@
   {@const name=providerName(provider)}
   <!-- A seen failure is settled: no red ring, like the neutral face. -->
   <span class="avatar-ring ring-{outcomeAcknowledged(phase,unseen)?'idle':phase}" aria-hidden="true"></span>
-  {#key `${provider}:${status}`}
+  {#key provider}
     <EmotionAvatar engine={provider} {codexAvatar} onMiniClick={()=>toggle(provider)} miniExpanded={openProvider===provider} miniLabel={$t("avatar.slotLabel",{provider:name,state:stateText(phase,unseen)})} acknowledged={outcomeAcknowledged(phase,unseen)} context={{provider,status,sessionId:recent?.threadId,taskId:recent?.taskId}}/>
   {/key}
   {#if unseen==="done"}<span class="avatar-unseen-dot" aria-hidden="true"></span>{/if}

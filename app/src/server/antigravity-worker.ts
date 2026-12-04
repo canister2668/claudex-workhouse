@@ -5,7 +5,7 @@ import readline from "node:readline";
 import {StreamSpool} from "./stream-events.js";
 import {sanitizeSensitiveText,sanitizeSensitiveValue} from "./sensitive-data.js";
 import {beginWorkerEmotion,updateWorkerEmotion} from "./worker-emotion.js";
-import {antigravityConversationId,antigravityTextValue} from "./antigravity-runtime.js";
+import {antigravityConversationId,antigravityStepEvent,antigravityTextValue} from "./antigravity-runtime.js";
 import {addAntigravityUsage,antigravityContextUsage,antigravityOutputUsage,antigravityStepUsage,antigravityUsageTotals,type AntigravityUsageTotals} from "./antigravity-usage.js";
 import {automationLevel} from "./automation-level.js";
 import {antigravityTurnPrompt} from "./antigravity-prompt.js";
@@ -28,7 +28,12 @@ let delegationSettings:unknown;try{delegationSettings=JSON.parse(String(process.
 const basePrompt=antigravityTurnPrompt(prompt,effectiveCwd,automationLevel(undefined,permissionProfile),runtimeProfile==="conversation"?"conversation":"default",runtimeProfile==="conversation"&&emotionMode!=="catch");
 let providerPrompt=runtimeProfile==="conversation"?basePrompt:`${delegationDeveloperInstructions(normalizeDelegationSettings(delegationSettings),"antigravity")}\n\n${basePrompt}`;
 const args=["--print",providerPrompt,"--output-format","stream-json"];
-args.push("--print-timeout","30m","--log-file",process.platform==="win32"?"NUL":"/dev/null");
+// agy's own print timeout ends a long agent turn with exit 3 (DEADLINE_EXCEEDED)
+// and kills its background tasks; a 30m cap cut real work mid-turn. Workhouse
+// stop controls and managed-task deadlines bound a run instead, as they do for
+// every other provider.
+let printTimeout="0";
+args.push("--print-timeout",printTimeout,"--log-file",process.platform==="win32"?"NUL":"/dev/null");
 if(model)args.push("--model",model);
 if(effort&&effort!=="default")args.push("--effort",effort);
 if(mode==="resume"||mode==="fork")args.push("--conversation",sessionId);
@@ -39,7 +44,7 @@ else args.push("--sandbox");
 
 const childEnvironment:NodeJS.ProcessEnv={...process.env,AGY_CLI_DISABLE_AUTO_UPDATE:"true",NO_COLOR:"1"};
 const child=spawn(binary,args,{cwd:effectiveCwd,shell:false,windowsHide:true,stdio:["ignore","pipe","pipe"],env:childEnvironment});
-let finalText="";
+let finalText="",runtimeError="";
 // Gemini only reports cumulative conversation totals in `result`, so this turn's
 // usage has to be accumulated from the per-request step counters instead.
 let turnTotals:AntigravityUsageTotals|null=null,turnRequests=0;
@@ -52,7 +57,9 @@ const consume=(line:string)=>{
     state.activity=/tool|command|file/i.test(stepType)?"tool":"thinking";
     updateWorkerEmotion(root,"antigravity",/command/i.test(stepType)?"building":/file.*(write|edit|create)/i.test(stepType)?"coding":/tool/i.test(stepType)?"searching":"thinking",state.sessionId);
     const eventType=/command/i.test(stepType)?"command_output":/file.*(write|edit|create)/i.test(stepType)?"file_change_started":/tool/i.test(stepType)?"tool_progress":"message_delta";
-    if(text)spool.append({type:eventType,content:text,threadId:state.sessionId,metadata:{stepType}});
+    const toolEvent=antigravityStepEvent(value);
+    if(toolEvent)spool.append({type:toolEvent.type,content:toolEvent.content,threadId:state.sessionId,itemId:toolEvent.itemId,toolName:toolEvent.toolName,...(toolEvent.status?{status:toolEvent.status}:{}),metadata:{stepType,nativeTool:toolEvent.toolName,...(toolEvent.isError?{isError:true}:{})}});
+    else if(text)spool.append({type:eventType,content:text,threadId:state.sessionId,metadata:{stepType}});
     const stepUsage=antigravityStepUsage(value);
     if(stepUsage){
       turnTotals=addAntigravityUsage(turnTotals,stepUsage.totals);turnRequests++;
@@ -63,6 +70,8 @@ const consume=(line:string)=>{
     }
   }else if(type==="result"){
     finalText=text||finalText;
+    const resultError=value?.result?.status==="ERROR"&&typeof value?.result?.error==="string"?value.result.error.trim():"";
+    if(resultError)runtimeError=sanitizeSensitiveText(resultError).slice(0,600);
     const cumulative=antigravityUsageTotals(value?.result?.usage??value?.usage),at=new Date().toISOString();
     state.conversationUsage=antigravityOutputUsage(cumulative,Number(value?.result?.num_turns??value?.num_turns)||null,at);
     // A first turn's cumulative total is that turn's total, so it is a safe
@@ -81,4 +90,4 @@ child.once("close",async(code,signal)=>{if(state.status==="failed")return;state.
     state.status="completed";state.activity="completed";spool.append({type:"message_completed",content:state.result,threadId:state.sessionId});spool.append({type:"task_completed",content:"Gemini task completed.",threadId:state.sessionId,terminal:true});updateWorkerEmotion(root,"antigravity","done",state.sessionId);
   }catch(error){const message=sanitizeSensitiveText(error instanceof Error?error.message:String(error));state.status="failed";state.error=message;state.activity="failed";
     spool.append({type:"task_failed",content:message,threadId:state.sessionId,terminal:true});updateWorkerEmotion(root,"antigravity","disappointed",state.sessionId);}
-}else{state.status=signal?"stopped":"failed";state.error=`Gemini Antigravity runtime exited with ${signal??code}.`;state.activity=state.status;spool.append({type:state.status==="stopped"?"task_stopped":"task_failed",content:state.error,threadId:state.sessionId,terminal:true});updateWorkerEmotion(root,"antigravity",state.status==="stopped"?"neutral":"disappointed",state.sessionId);}atomicWrite();});
+}else{state.status=signal?"stopped":"failed";state.error=runtimeError&&!signal?`Gemini Antigravity runtime exited with ${code}: ${runtimeError}`:`Gemini Antigravity runtime exited with ${signal??code}.`;state.activity=state.status;spool.append({type:state.status==="stopped"?"task_stopped":"task_failed",content:state.error,threadId:state.sessionId,terminal:true});updateWorkerEmotion(root,"antigravity",state.status==="stopped"?"neutral":"disappointed",state.sessionId);}atomicWrite();});

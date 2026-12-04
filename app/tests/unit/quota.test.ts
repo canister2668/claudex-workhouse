@@ -179,6 +179,13 @@ describe("quota mapping", () => {
     expect(quota.sevenDay?.pct).toBe(31);
     expect(quota.status).toBe("ok");
     expect(quota.plan).toBe("Max");
+    expect(quota.modelPools).toBeUndefined();
+  });
+
+  it("maps Claude per-model weekly windows to display pools without blocking the account",()=>{
+    const quota=mapClaudeQuota({five_hour:{utilization:10},seven_day:{utilization:40},model_weeks:[{label:"Fable",utilization:100,reset_label:"Jul 17, 1am (Asia/Seoul)"},{label:"",utilization:5}]});
+    expect(quota.exhausted).toBe(false);
+    expect(quota.modelPools).toEqual([{limitId:"claude-week-fable",label:"Fable",modelIds:[],fiveHour:null,sevenDay:{pct:100,resetsAt:null,resetLabel:"Jul 17, 1am (Asia/Seoul)",durationMins:10080},exhausted:true,status:"partial"}]);
   });
 
   it("maps Grok's unified weekly quota and prepaid credits",()=>{

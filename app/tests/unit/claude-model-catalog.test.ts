@@ -130,9 +130,46 @@ Select with numbers [1-3]. Then Enter to submit or Escape to cancel:`;
     }finally{fs.rmSync(appRoot,{recursive:true,force:true});}
   });
 
+  it("reads the 2.1.322 picker after expanding its collapsed 'More models' row",()=>{
+    const helper=path.resolve(import.meta.dirname,"../../../bin/claude-models.py");
+    const collapsed=`Select model
+Switch between Claude models. Your pick becomes the default for new sessions.
+For other/previous model names, specify with --model.
+1. Default (recommended) — Opus 5.5 · Best for everyday, complex tasks
+2. Opus 5.5 — For complex work and everyday tasks
+3. (selected) Fable 5.2 — For your toughest challenges
+4. Sonnet 5.5 — Most efficient for simpler tasks
+5. Haiku 5.5 — Fastest for quick answers
+6. More models, collapsed
+Select with numbers [1-6]. Then Enter to submit or Escape to cancel:`;
+    // The collapsed list alone is understood, but the probe must not stop there.
+    expect(JSON.parse(execFileSync("python3",[helper,"parse"],{input:collapsed,encoding:"utf8"})).models.map((item:any)=>item.id)).toEqual(["default","claude-opus-5-5","claude-fable-5-2","claude-sonnet-5-5","claude-haiku-5-5"]);
+    // Expanding repaints from row 6 on, glued to the hint line; rows 1-5 come from the previous render.
+    const parsed=JSON.parse(execFileSync("python3",[helper,"parse"],{input:`Select model
+Switch between Claude models. Your pick becomes the default for new sessions.
+For other/previous model names, specify with --model.
+1. Default (recommended) — Opus 5.5 · Best for everyday, complex tasks
+2. Opus 5.5 — For complex work and everyday tasks
+3. (selected) Fable 5.2 — For your toughest challenges
+4. Sonnet 5.5 — Most efficient for simpler tasks
+5. Haiku 5.5 — Fastest for quick answers
+6. More models, collapsed
+Select with numbers [1-6]. Then Enter to submit or Escape to cancel:
+○  effort ←/→ to adjust
+Enter to set as default · s to use this session only · Esc to cancel6. More models, expanded
+7. Fable 5.1 — Most capable for your hardest and longest-running tasks
+8. Haiku 4.5 — Fastest for quick answers
+9. Sonnet 5 — Efficient for routine tasks
+10. Opus 4.6 — Best for everyday, complex tasks
+11. Sonnet 4.6 — Efficient for routine tasks
+Select with numbers [1-11]. Then Enter to submit or Escape to cancel:`,encoding:"utf8"}));
+    expect(parsed.ok).toBe(true);
+    expect(parsed.models.map((item:any)=>item.id)).toEqual(["default","claude-opus-5-5","claude-fable-5-2","claude-sonnet-5-5","claude-haiku-5-5","claude-fable-5-1","claude-haiku-4-5","claude-sonnet-5","claude-opus-4-6","claude-sonnet-4-6"]);
+  });
+
   it("keeps the hardcoded fallback aligned with the current picker rows",()=>{
     const source=fs.readFileSync(path.resolve(import.meta.dirname,"../../src/server/claude-model-catalog.ts"),"utf8");
-    for(const id of ["claude-opus-5[1m]","claude-fable-5-1","claude-sonnet-5","claude-haiku-4-5"])expect(source).toContain(id);
+    for(const id of ["claude-opus-5-5","claude-fable-5-2","claude-sonnet-5-5","claude-haiku-5-5","claude-fable-5-1"])expect(source).toContain(id);
   });
 
   it("keeps the picker out of first-run onboarding and answers current trust prompts",()=>{

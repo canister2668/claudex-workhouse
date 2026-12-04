@@ -31,9 +31,33 @@ function mergeStored(stored:GlobalModelEntry[]|undefined,candidates:GlobalModelE
   return result.length?result:candidates.slice(0,1);
 }
 
+/**
+ * A runtime catalog once leaked `<id>\t<display name>` rows (agy 1.4.4) into
+ * the saved catalog. One such entry made the whole value fail the schema, and
+ * the malformed branch below then cut every provider down to one model on each
+ * read. Repair that shape in place, and drop any other entry whose id can never
+ * be valid, so one bad provider row cannot reset the other providers.
+ */
+export function repairStoredGlobalModelSettings(value:unknown):unknown{
+  if(!value||typeof value!=="object"||Array.isArray(value))return value;
+  const result:Record<string,unknown>={...(value as Record<string,unknown>)};
+  for(const[provider,section]of Object.entries(result)){
+    if(provider==="version"||!section||typeof section!=="object"||!Array.isArray((section as any).models))continue;
+    const models=((section as any).models as unknown[]).map(item=>{
+      if(!item||typeof item!=="object")return item;
+      const entry=item as Record<string,unknown>;
+      if(typeof entry.id!=="string"||!entry.id.includes("\t"))return entry;
+      const[id,...label]=entry.id.split("\t"),displayName=typeof entry.displayName==="string"&&!entry.displayName.includes("\t")?entry.displayName:label.join(" ").trim()||id.trim();
+      return{...entry,id:id.trim(),displayName:displayName.slice(0,80)};
+    }).filter(item=>!item||typeof item!=="object"||globalModelIdSchema.safeParse((item as any).id).success);
+    result[provider]={...(section as object),models};
+  }
+  return result;
+}
+
 type ModelCandidates=Record<"codex"|"claude"|"deepseek"|"ollama",GlobalModelEntry[]>&{antigravity?:GlobalModelEntry[];grok?:GlobalModelEntry[]};
-export function normalizeGlobalModelSettings(value:unknown,candidates:ModelCandidates):GlobalModelSettings{
-  const parsed=globalModelSettingsSchema.safeParse(value),previous=z.object({version:z.literal(1),claude:providerModels(),codex:providerModels(),deepseek:providerModels(),ollama:providerModels(0),antigravity:providerModels(0)}).strict().safeParse(value),legacy=z.object({version:z.literal(1),claude:providerModels(),codex:providerModels()}).strict().safeParse(value),stored=parsed.success?parsed.data:previous.success?{...previous.data,grok:{models:[]}}:legacy.success?{...legacy.data,deepseek:{models:[]},ollama:{models:[]},antigravity:{models:[]},grok:{models:[]}}:null,malformed=value!==null&&value!==undefined&&!parsed.success&&!previous.success&&!legacy.success;
+export function normalizeGlobalModelSettings(raw:unknown,candidates:ModelCandidates):GlobalModelSettings{
+  const value=repairStoredGlobalModelSettings(raw),parsed=globalModelSettingsSchema.safeParse(value),previous=z.object({version:z.literal(1),claude:providerModels(),codex:providerModels(),deepseek:providerModels(),ollama:providerModels(0),antigravity:providerModels(0)}).strict().safeParse(value),legacy=z.object({version:z.literal(1),claude:providerModels(),codex:providerModels()}).strict().safeParse(value),stored=parsed.success?parsed.data:previous.success?{...previous.data,grok:{models:[]}}:legacy.success?{...legacy.data,deepseek:{models:[]},ollama:{models:[]},antigravity:{models:[]},grok:{models:[]}}:null,malformed=value!==null&&value!==undefined&&!parsed.success&&!previous.success&&!legacy.success;
   // A missing setting means a fresh install and exposes the full runtime
   // catalog. A malformed persisted value is different: fail closed to one
   // valid runtime choice per provider instead of silently widening access.

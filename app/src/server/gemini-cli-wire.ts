@@ -48,20 +48,32 @@ export function patchGeminiWireSource(source:string):string{
   if(!source.includes("function stripToolCallIdPrefixes(contents)"))return source;
   const edits=[
     ["let isConnectionPhase = true;","let isConnectionPhase = true; let emittedOutput = false;"],
-    ["for await (const chunk of stream2) {\n              yield { type: StreamEventType.CHUNK, value: chunk };","for await (const chunk of stream2) {\n              emittedOutput = true;\n              yield { type: StreamEventType.CHUNK, value: chunk };"],
+    // 0.70.x renamed the stream binding.
+    [["for await (const chunk of stream2) {\n              yield { type: StreamEventType.CHUNK, value: chunk };","for await (const chunk of stream2) {\n              emittedOutput = true;\n              yield { type: StreamEventType.CHUNK, value: chunk };"],
+     ["for await (const chunk of stream) {\n              yield { type: StreamEventType.CHUNK, value: chunk };","for await (const chunk of stream) {\n              emittedOutput = true;\n              yield { type: StreamEventType.CHUNK, value: chunk };"]],
     ['function isRetryableError(error40, retryFetchErrors) {','function isRetryableError(error40, retryFetchErrors) {\n  const policy = globalThis[Symbol.for("workhouse.geminiFailurePolicy")](error40);\n  if ((policy.kind === "network" && policy.networkCode) || policy.kind === "cancelled") return policy.retryable;'],
     ['return fetch(url3, requestInit).catch((e2) => {\n      throw new Error(`exception ${e2} sending request`);\n    });','return globalThis[Symbol.for("workhouse.geminiApiCall")](url3, requestInit);'],
     ["const { newHistory, info: info2 } = await this.compressionService.compress(this.getChat(), prompt_id, force, model, this.config, this.hasFailedCompressionAttempt, abortSignal);",'const { newHistory, info: info2 } = await globalThis[Symbol.for("workhouse.geminiCompression")](() => this.compressionService.compress(this.getChat(), prompt_id, force, model, this.config, this.hasFailedCompressionAttempt, abortSignal), {chat:this.getChat(),force,signal:abortSignal,tokens:this.getChat().getLastPromptTokenCount(),limit:tokenLimit(model),noop:CompressionStatus.NOOP});'],
     // Keep transport backoff, including HTTP 429, independent of invalid
     // response retries that resend an already accepted full prompt.
     ["if (isRetryableContentError || isRetryable && !signal.aborted) {","if (!isContentError && !emittedOutput && isRetryable && !signal.aborted) {"],
-    ["const finalContents = stripToolCallIdPrefixes(contentsToUse);",'const finalContents = globalThis[Symbol.for("workhouse.geminiWireContents")](stripToolCallIdPrefixes(contentsToUse), modelToUse);'],
-    ["name: fc.name,\n            args: fc.args,\n            id: fc.id.substring(name3.length + 2)","...fc,\n            id: fc.id.substring(name3.length + 2)"],
-    ["name: fr.name,\n            response: fr.response,\n            id: fr.id.substring(name3.length + 2)","...fr,\n            id: fr.id.substring(name3.length + 2)"]
+    // 0.55.x passes contentsToUse; 0.67.x first runs ensureTerminalUserTurn;
+    // 0.70.x strips first and normalizes the terminal user turn afterwards.
+    [["const finalContents = stripToolCallIdPrefixes(contentsToUse);",'const finalContents = globalThis[Symbol.for("workhouse.geminiWireContents")](stripToolCallIdPrefixes(contentsToUse), modelToUse);'],
+     ["const finalContents = stripToolCallIdPrefixes(normalizedContents);",'const finalContents = globalThis[Symbol.for("workhouse.geminiWireContents")](stripToolCallIdPrefixes(normalizedContents), modelToUse);'],
+     ["const strippedContents = stripToolCallIdPrefixes(contentsToUse);",'const strippedContents = globalThis[Symbol.for("workhouse.geminiWireContents")](stripToolCallIdPrefixes(contentsToUse), modelToUse);']],
+    // Upstream adopted the spread form in 0.67.x; accept it unchanged there.
+    [["name: fc.name,\n            args: fc.args,\n            id: fc.id.substring(name3.length + 2)","...fc,\n            id: fc.id.substring(name3.length + 2)"],
+     ["newPart.functionCall = {\n            ...fc,\n            id: fc.id.substring(name3.length + 2)",null]],
+    [["name: fr.name,\n            response: fr.response,\n            id: fr.id.substring(name3.length + 2)","...fr,\n            id: fr.id.substring(name3.length + 2)"],
+     ["...fr,\n            id: fr.id.substring(name3.length + 2)",null],
+     ["...fr2,\n            id: fr2.id.substring(name3.length + 2)",null]]
   ];
-  for(const [before,after] of edits){
-    if(source.split(before).length!==2)throw new Error("GEMINI_CLI_COMPATIBILITY_UNSUPPORTED: Gemini CLI wire format changed; review the Workhouse compatibility adapter before running this version.");
-    source=source.replace(before,after);
+  for(const edit of edits){
+    const variants=(Array.isArray(edit[0])?edit:[edit]) as [string,string|null][];
+    const match=variants.find(([before])=>source.split(before).length===2);
+    if(!match)throw new Error("GEMINI_CLI_COMPATIBILITY_UNSUPPORTED: Gemini CLI wire format changed; review the Workhouse compatibility adapter before running this version.");
+    if(match[1]!==null)source=source.replace(match[0],match[1]);
   }
   return source;
 }

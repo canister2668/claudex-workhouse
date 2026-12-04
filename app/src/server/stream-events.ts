@@ -17,6 +17,8 @@ type CachedStreamFile = {
   offset:number;
   remainder:Buffer;
   events:StreamEvent[];
+  fileChanges:StreamEvent[];
+  lifecycle:StreamEvent[];
   firstSequence:number|null;
   lastUsed:number;
 };
@@ -123,10 +125,31 @@ function readCachedFile(file:string,taskId:string){
     const bytes=read===chunk.length?chunk:chunk.subarray(0,read),combined=same&&previous!.remainder.length?Buffer.concat([previous!.remainder,bytes]):bytes;
     const newline=combined.lastIndexOf(10),complete=newline>=0?combined.subarray(0,newline):Buffer.alloc(0),remainder=newline>=0?combined.subarray(newline+1):combined;
     const added=complete.length?parseLines(complete,taskId):[],events=(same?[...previous!.events,...added]:added).slice(-STREAM_REPLAY_LIMIT),now=Date.now();
-    const value:CachedStreamFile={dev:stat.dev,ino:stat.ino,offset:start+read,remainder:Buffer.from(remainder),events,firstSequence:same?(previous!.firstSequence??added[0]?.sequence??null):(added[0]?.sequence??null),lastUsed:now};
+    const fileChanges=(same?previous!.fileChanges:[]).concat(added.filter(isFileChange)).slice(-1000);
+    const lifecycle=(same?previous!.lifecycle:[]).concat(added.filter(isLifecycle)).slice(-1000);
+    const value:CachedStreamFile={fileChanges,lifecycle,dev:stat.dev,ino:stat.ino,offset:start+read,remainder:Buffer.from(remainder),events,firstSequence:same?(previous!.firstSequence??added[0]?.sequence??null):(added[0]?.sequence??null),lastUsed:now};
     streamFileCache.set(file,value);pruneStreamFileCache(now);return value;
   }catch{streamFileCache.delete(file);return null;}
   finally{if(descriptor!==undefined)try{fs.closeSync(descriptor);}catch{}}
+}
+
+export function createStreamEndCheck(initialStatus:string,readStatus:()=>Promise<string|undefined>,finish:()=>void){
+  const ended=(status?:string)=>status==="completed"||status==="failed"||status==="stopped";
+  let deadline=ended(initialStatus)?Date.now()+2000:0;
+  let nextCheck=Date.now()+5000;
+  let checking=false;
+  return {
+    terminal(){if(!deadline)deadline=Date.now()+2000;},
+    poll(){
+      if(checking||Date.now()<(deadline||nextCheck))return;
+      checking=true;
+      return readStatus().then(status=>{
+        if(!ended(status))deadline=0;
+        else if(!deadline)deadline=Date.now()+2000;
+        else if(Date.now()>=deadline)finish();
+      }).catch(()=>{deadline=0;}).finally(()=>{checking=false;nextCheck=Date.now()+5000;});
+    }
+  };
 }
 
 export function readStreamEvents(root: string, taskId: string, afterSequence = 0, limit = STREAM_REPLAY_LIMIT) {
@@ -146,24 +169,28 @@ export function readStreamEvents(root: string, taskId: string, afterSequence = 0
 // File edits are durable session artifacts, not transient progress. A noisy
 // provider can emit more than STREAM_REPLAY_LIMIT progress events after an edit,
 // so recover these sparse events from the complete bounded spool.
+function isFileChange(event:StreamEvent){return event.type==="file_change_started"||event.type==="file_change_completed";}
 export function readStreamFileChanges(root:string,taskId:string,limit=1000){
-  const file=streamFile(root,taskId),events:StreamEvent[]=[];
-  for(const candidate of [`${file}.1`,file]){
-    let content:Buffer;try{content=fs.readFileSync(candidate);}catch{continue;}
-    for(const event of parseLines(content,taskId))if(event.type==="file_change_started"||event.type==="file_change_completed")events.push(event);
-  }
+  const file=streamFile(root,taskId);
+  const events=[`${file}.1`,file].flatMap(candidate=>{
+    const cached=readCachedFile(candidate,taskId);
+    if(!cached)return [];
+    return cached.remainder.length?cached.fileChanges.concat(parseLines(cached.remainder,taskId).filter(isFileChange)):cached.fileChanges;
+  });
   return events.slice(-Math.max(1,Math.min(1000,limit)));
 }
 
 // Keep sparse child lifecycle records available after noisy progress pushes
 // them out of the normal replay window. Both files are size bounded by the
 // spool rotation policy.
+function isLifecycle(event:StreamEvent){return event.type==="agent_started"||event.type==="agent_progress"||event.type==="agent_completed"||event.type==="agent_failed";}
 export function readStreamAgentLifecycle(root:string,taskId:string,limit=1000){
-  const file=streamFile(root,taskId),events:StreamEvent[]=[];
-  for(const candidate of [`${file}.1`,file]){
-    let content:Buffer;try{content=fs.readFileSync(candidate);}catch{continue;}
-    for(const event of parseLines(content,taskId))if(event.type==="agent_started"||event.type==="agent_progress"||event.type==="agent_completed"||event.type==="agent_failed")events.push(event);
-  }
+  const file=streamFile(root,taskId);
+  const events=[`${file}.1`,file].flatMap(candidate=>{
+    const cached=readCachedFile(candidate,taskId);
+    if(!cached)return [];
+    return cached.remainder.length?cached.lifecycle.concat(parseLines(cached.remainder,taskId).filter(isLifecycle)):cached.lifecycle;
+  });
   return events.slice(-Math.max(1,Math.min(1000,limit)));
 }
 

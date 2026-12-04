@@ -181,22 +181,21 @@ describe("progress heartbeat presentation",()=>{
   it("keeps the conversation heartbeat inside the always-visible badge",()=>{
     const conversation=source("Conversation.svelte");
     const badge=conversation.indexOf('class="work-status-badge"');
-    const heartbeat=conversation.indexOf('class="work-progress-heartbeat"');
+    const heartbeat=conversation.indexOf('<ProgressClock ');
     const panel=conversation.indexOf('class="work-status-panel"');
     expect(badge).toBeGreaterThan(-1);
     expect(heartbeat).toBeGreaterThan(badge);
     // Folding the work detail must not fold the heartbeat away with it.
     expect(heartbeat).toBeLessThan(panel);
-    expect(conversation).toContain("{#if progress.visible}");
-    expect(conversation).toContain("aria-label={progressHeartbeatLabel}");
+    expect(source("ProgressClock.svelte")).toContain("{#if progress.visible}");
+    expect(source("ProgressClock.svelte")).toContain("aria-label={progressHeartbeatLabel}");
   });
 
   it("ticks the elapsed clock only while the task is busy",()=>{
     const conversation=source("Conversation.svelte");
-    expect(conversation).toContain("$: if(busy&&!progressTimer)");
-    expect(conversation).toContain("$: if(!busy)stopProgressTimer();");
-    expect(conversation).toContain("onDestroy(stopProgressTimer)");
-    expect(conversation).toContain("progressNow=Date.now();progressTimer=setInterval(()=>progressNow=Date.now(),1_000)");
+    expect(conversation).not.toContain("progressNow");
+    expect(source("ProgressClock.svelte")).toContain("activeClock=busy?clock:stoppedClock");
+    expect(source("progress-clock.ts")).toContain("return ()=>clearInterval(timer)");
     const strip=source("SessionActivityStrip.svelte");
     expect(strip).toContain("$: if(active&&streamEnabled&&!ticker)");
     expect(strip).toContain("$: if(!(active&&streamEnabled))stopTicker();");
@@ -206,9 +205,9 @@ describe("progress heartbeat presentation",()=>{
   it("keeps the folded running badge quiet and reserves counts for detail or completion evidence",()=>{
     const conversation=source("Conversation.svelte");
     expect(conversation).not.toContain("progressCountsText");
-    expect(conversation).toContain('liveMode==="Delayed"?$t("conversation.connectionDelayed")');
+    expect(source("ProgressClock.svelte")).toContain('liveMode==="Delayed"?$t("conversation.connectionDelayed")');
     expect(conversation).toContain('$t("conversation.workFinished")');
-    expect(conversation).toContain("panelOutcome.files.length?$t(\"conversation.completedFileCount\"");
+    expect(conversation).toContain("panelOutcome?.files.length?$t(\"conversation.completedFileCount\"");
     expect(conversation).toContain('<div class="work-event-summary">');
   });
 

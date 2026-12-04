@@ -7,7 +7,6 @@
 // the whole file is returned as JSON, parsed into a DOM, walked attribute by
 // attribute, then serialized again.
 export const MAX_HTML_PREVIEW_BYTES = 5 * 1024 * 1024;
-export const MAX_WORKSPACE_DOWNLOAD_BYTES = 1024 * 1024 * 1024;
 
 export function formatByteLimit(bytes: number) {
   const mib = bytes / (1024 * 1024);

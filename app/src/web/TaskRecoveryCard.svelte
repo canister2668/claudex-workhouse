@@ -1,12 +1,15 @@
 <script lang="ts">
   import { providerDisplayName } from "./provider-display";
-  import { RotateCcw, X } from "@lucide/svelte";
+  import { TriangleAlert, RotateCcw, X } from "@lucide/svelte";
   import type { ApiRequestOptions } from "./api-client";
   import { t } from "./i18n";
   import { permissionLabel } from "./session-ui";
 
   export let api:(path:string,init?:RequestInit,options?:ApiRequestOptions)=>Promise<any>;
   export let task:any;
+  export let onretry:(()=>unknown)|null=null;
+  export let sending=false;
+  export let showFailure=true;
   export let onstarted:(task:any)=>void|Promise<void>;
 
   let recovery:any=null,loading=false,open=false,prompt="",submitting=false,lastKey="",notice="";
@@ -36,7 +39,15 @@
   }
 </script>
 
-{#if recovery?.eligible||visibleBlocked(recovery)}
+{#if task?.status==="failed"&&showFailure}
+  <section class="task-failure-banner" aria-label={$t("outcome.failed")}>
+    <TriangleAlert size={17}/>
+    <div><strong>{task.error?.split("\n").find((line:string)=>line.trim())||$t("outcome.failed")}</strong>
+      {#if onretry}<small>{$t("polishDetail.retryThread")}</small>{/if}
+    </div>
+    {#if onretry}<button type="button" class="ui-btn ui-btn-primary ui-btn-sm" disabled={sending} onclick={()=>onretry?.()}>{$t("common.retry")}</button>{/if}
+  </section>
+{:else if recovery?.eligible||visibleBlocked(recovery)}
   <section class="task-recovery-card" aria-label={$t("recovery.title")}>
     <span><RotateCcw size={20}/><span><strong>{$t("recovery.title")}</strong><small>
       {#if recovery.eligible}{$t("recovery.body")}
@@ -73,6 +84,12 @@
 {/if}
 
 <style>
+  .task-failure-banner{flex:none;display:flex;align-items:center;gap:var(--space-3);margin:var(--space-3);padding:var(--space-3);border:1px solid color-mix(in srgb,var(--err) 40%,var(--line));border-radius:var(--radius-md);background:var(--err-soft)}
+  .task-failure-banner :global(svg){flex:none;color:var(--err)}
+  .task-failure-banner div{flex:1;min-width:0;overflow-wrap:anywhere}
+  .task-failure-banner strong{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;overflow:hidden;font-size:var(--text-sm);font-weight:600}
+  .task-failure-banner small{display:block;margin-top:var(--space-1);color:var(--muted);font-size:var(--text-xs)}
+  .task-failure-banner button{flex:none;border-radius:var(--radius-pill)}
   .task-recovery-card{display:flex;align-items:center;justify-content:space-between;gap:.75rem;margin:.65rem 0;padding:.75rem;border:1px solid var(--warn);border-radius:13px;background:color-mix(in srgb,var(--surface) 92%,var(--warn))}
   .task-recovery-card>span{display:flex;align-items:center;gap:.6rem;min-width:0}.task-recovery-card>span>span{display:grid;gap:.15rem}.task-recovery-card small,.note{color:var(--muted)}.task-recovery-card small em{display:block;margin-top:.2rem;color:var(--warn);font-style:normal}
   .recovery-modal dl{display:grid;grid-template-columns:1fr 1fr;gap:.45rem;margin:0}.recovery-modal dl div{min-width:0;padding:.55rem;border-radius:9px;background:var(--surface-2)}dt{font-size:.68rem;color:var(--muted)}dd{margin:.15rem 0 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.recovery-modal label{display:grid;gap:.3rem}.warning{color:var(--warn)}.note{margin:.1rem 0;font-size:.75rem}

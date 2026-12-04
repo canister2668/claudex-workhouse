@@ -1,7 +1,7 @@
 import type { AgentEvent } from "./events";
 
 export type TaskStreamProvider="codex"|"claude"|"deepseek"|"ollama"|"antigravity"|"grok";
-export type TaskStreamStatus="connecting"|"live"|"delayed";
+export type TaskStreamStatus="connecting"|"live"|"delayed"|"ended";
 export type TaskStreamResync={reason?:string;latestSequence?:number};
 export type TaskStreamSubscription={
   provider:TaskStreamProvider;
@@ -25,6 +25,7 @@ type Entry={
   retryTimer:ReturnType<typeof setTimeout>|null;
   buffer:AgentEvent[];
   subscribers:Set<Subscriber>;
+  terminal:boolean;
   tail:boolean;
 };
 
@@ -73,7 +74,7 @@ function scheduleReconnect(entry:Entry){
 }
 
 function connect(entry:Entry){
-  if(!entry.subscribers.size||entry.source)return;
+  if(entry.terminal||!entry.subscribers.size||entry.source)return;
   clearRetry(entry);
   setStatus(entry,"connecting");
   const query=entry.tail?`tail=1`:`after=${entry.cursor}`;
@@ -90,6 +91,7 @@ function connect(entry:Entry){
       const event=JSON.parse((message as MessageEvent).data) as AgentEvent,sequence=sequenceOf(event);
       if(sequence&&sequence<=entry.cursor)return;
       if(sequence)entry.cursor=sequence;
+      if(sequence)entry.tail=false;
       entry.buffer.push(event);
       if(entry.buffer.length>BUFFER_LIMIT)entry.buffer=entry.buffer.slice(-BUFFER_LIMIT);
       for(const subscriber of entry.subscribers){
@@ -109,11 +111,18 @@ function connect(entry:Entry){
     setStatus(entry,"delayed");
     for(const subscriber of entry.subscribers){subscriber.cursor=Math.max(subscriber.cursor,entry.cursor);subscriber.onResync?.(value);}
   });
+  source.addEventListener("stream-end",()=>{
+    if(entry.source!==source)return;
+    entry.terminal=true;
+    source.close();
+    entry.source=null;
+    setStatus(entry,"ended");
+  });
   source.onerror=()=>{
     if(entry.source!==source)return;
     source.close();
     entry.source=null;
-    scheduleReconnect(entry);
+    if(!entry.terminal)scheduleReconnect(entry);
   };
 }
 
@@ -121,9 +130,10 @@ export function subscribeTaskStream(options:TaskStreamSubscription){
   const key=keyFor(options.provider,options.taskId),after=Math.max(0,Number(options.after)||0),replay=options.replay!==false;
   let entry=entries.get(key);
   if(!entry){
-    entry={key,provider:options.provider,taskId:options.taskId,cursor:after,status:"connecting",source:null,retry:0,retryTimer:null,buffer:[],subscribers:new Set(),tail:!replay};
+    entry={key,provider:options.provider,taskId:options.taskId,cursor:after,status:"connecting",source:null,retry:0,retryTimer:null,buffer:[],subscribers:new Set(),terminal:false,tail:!replay};
     entries.set(key,entry);
   }
+  entry.terminal=false;
   const subscriber:Subscriber={...options,cursor:replay?after:entry.cursor};
   entry.subscribers.add(subscriber);
   const buffered=replay?entry.buffer.filter(event=>sequenceOf(event)>after):[];

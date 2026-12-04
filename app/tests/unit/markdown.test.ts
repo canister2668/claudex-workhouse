@@ -65,6 +65,16 @@ describe("agent Markdown presentation", () => {
       .toBe("/api/workspaces/workspace-1/files/download?path=releases%2Fmodule.risum");
   });
 
+  it("treats file:/// links as the absolute workspace path they name",()=>{
+    const context={workspaceId:"workspace-1",workspacePath:"/srv/claudex-workhouse",executionHostId:"local"};
+    expect(workspaceDownloadHref("file:///srv/claudex-workhouse/mock/index.html",context)).toBe(workspaceDownloadHref("/srv/claudex-workhouse/mock/index.html",context));
+    expect(workspaceDownloadHref("file:///srv/claudex-workhouse/mock/index.html",context)).toContain("/open-file?");
+    const html=parseMarkdown("[preview.png](file:///srv/claudex-workhouse/mock/preview.png)",{...context,inlineImages:true});
+    expect(html).toContain("<img");
+    expect(html).not.toContain("file://");
+    expect(workspaceDownloadHref("file://otherhost/srv/claudex-workhouse/a.html",context)).toBe("file://otherhost/srv/claudex-workhouse/a.html");
+  });
+
   it("presents source locations as viewer references and preserves line numbers",()=>{
     const context={workspaceId:"workspace-1",workspacePath:"/srv/claudex-workhouse",executionHostId:"local"};
     expect(workspaceDownloadHref("/srv/claudex-workhouse/app/src/web/markdown.ts:117",context)).toBe("/open-file?path=app%2Fsrc%2Fweb%2Fmarkdown.ts&line=117&workspace=workspace-1&view=file");

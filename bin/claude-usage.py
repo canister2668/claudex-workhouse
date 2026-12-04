@@ -53,7 +53,66 @@ def section(text: str, start: str, ends):
     return text[match.end() : finish]
 
 
+MODEL_WEEK_RE = r"Current week\s*\((?!all models)([^)]+)\)"
+MODEL_WEEK_ENDS = [r"Current week\b", r"What's contributing", r"Usage credits"]
+
+
+def model_weeks(text: str):
+    """Per-model weekly windows such as "Current week (Fable)"."""
+    weeks = []
+    seen = set()
+    for match in re.finditer(MODEL_WEEK_RE, text, re.IGNORECASE):
+        label = re.sub(r"\s+only$", "", match.group(1).strip(), flags=re.IGNORECASE)
+        if not label or label.lower() in seen:
+            continue
+        rest = text[match.end() :]
+        finish = len(rest)
+        for end in MODEL_WEEK_ENDS:
+            candidate = re.search(end, rest, re.IGNORECASE)
+            if candidate:
+                finish = min(finish, candidate.start())
+        body = rest[:finish]
+        pct = percentage(body)
+        if pct is None:
+            continue
+        seen.add(label.lower())
+        weeks.append({"label": label, "utilization": pct, "resets_at": None, "reset_label": reset_label(body)})
+    return weeks
+
+
+REFRESHING_RE = re.compile(r"Refreshing…|Refreshing\.\.\.", re.IGNORECASE)
+BREAKDOWN_DONE_RE = re.compile(r"Usage credits|Per-model breakdown unavailable|What's contributing", re.IGNORECASE)
+
+
+def refreshed_tail(text: str):
+    """Claude Code 2.1.3xx paints cached limits, then "Refreshing…", then the
+    refreshed list that carries the per-model weekly rows. Return the part
+    after the last refresh marker, or None when the screen never refreshed."""
+    matches = list(REFRESHING_RE.finditer(text))
+    return text[matches[-1].end() :] if matches else None
+
+
+def usage_complete(text: str):
+    tail = refreshed_tail(text)
+    return bool(BREAKDOWN_DONE_RE.search(text if tail is None else tail))
+
+
 def parse_usage(text: str):
+    tail = refreshed_tail(text)
+    result = parse_usage_screen(text)
+    if tail is not None:
+        refreshed = parse_usage_screen(tail)
+        if refreshed["seven_day"] is not None:
+            result["seven_day"] = refreshed["seven_day"]
+        if refreshed["five_hour"] is not None:
+            result["five_hour"] = refreshed["five_hour"]
+        if refreshed["model_weeks"]:
+            result["model_weeks"] = refreshed["model_weeks"]
+        result["ok"] = result["five_hour"] is not None or result["seven_day"] is not None
+    return result
+
+
+def parse_usage_screen(text: str):
     current = section(text, r"Current session\b", [r"Current week\b"])
     weekly = section(
         text,
@@ -73,6 +132,7 @@ def parse_usage(text: str):
         "seven_day": None
         if weekly_pct is None
         else {"utilization": weekly_pct, "resets_at": None, "reset_label": reset_label(weekly)},
+        "model_weeks": model_weeks(text),
     }
 
 
@@ -82,6 +142,11 @@ def parse_usage(text: str):
 # rather than re-probing on the short "unavailable" cadence, which is what keeps
 # the endpoint throttled in the first place.
 RATE_LIMIT_RE = re.compile(r"Usage endpoint is rate limited", re.IGNORECASE)
+
+# Upper bound on waiting for the refreshed per-model rows after the first
+# percentage renders; the refresh measured a few seconds on this host.
+USAGE_SETTLE_S = 15.0
+USAGE_QUICK_SETTLE_S = 3.0
 
 # Spacing between in-screen retries. Only the tests shorten it.
 RETRY_SPACING_S = float(os.environ.get("CLAUDE_USAGE_RETRY_SECONDS", "6"))
@@ -130,6 +195,7 @@ def probe(binary: str, cwd: str):
     rate_limited = False
     retries = 0
     retry_at = 0.0
+    first_ok_at = None
     try:
         while time.monotonic() - started < 60:
             readable, _, _ = select.select([fd], [], [], 0.25)
@@ -191,7 +257,14 @@ def probe(binary: str, cwd: str):
                 candidate = parse_usage(text)
                 if candidate["ok"]:
                     result = candidate
-                    if not exit_sent:
+                    if first_ok_at is None:
+                        first_ok_at = time.monotonic()
+                    # The screen renders progressively; leaving at the first
+                    # percentage can drop the per-model weekly rows below it.
+                    waited = time.monotonic() - first_ok_at
+                    settle = USAGE_SETTLE_S if refreshed_tail(text) is not None else USAGE_QUICK_SETTLE_S
+                    complete = usage_complete(text) or waited > settle
+                    if not exit_sent and complete:
                         os.write(fd, b"\x1b")
                         time.sleep(0.15)
                         os.write(fd, b"/exit\r")

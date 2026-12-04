@@ -64,7 +64,8 @@ describe("workhouse overview redesign",()=>{
     expect(sessionStyles).toContain("flex-wrap:nowrap;overflow:hidden;white-space:nowrap");
     expect(activityStrip).toContain("<HeartbeatBar");
     expect(activityStrip).toContain("subscribeTaskLiveness");
-    expect(conversation).toContain("processVisibility(processRows,provider,sourceTaskId,liveMode)");
+    expect(conversation).toContain("$: updateLiveness(processRows,provider,sourceTaskId,liveMode,busy)");
+    expect(conversation).toContain("livenessUpdates.schedule(()=>statusVisibility=processVisibility(rows,p,id,mode)");
     expect(conversation).toContain("statusVisibility.commandCount");
     expect(conversation).toContain('class="work-status-badge"');
     expect(conversation).toContain("buildProgressRows(processRows)");

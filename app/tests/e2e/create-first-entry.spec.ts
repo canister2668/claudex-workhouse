@@ -52,21 +52,33 @@ test("first create entry waits for a selected model and work location",async({pa
   const dialog=page.getByRole("dialog",{name:"새 작업"});
   await expect(dialog).toBeVisible();
   await expect(dialog.getByText("작업 위치를 불러오는 중…",{exact:true})).toBeVisible();
-  await expect(dialog.locator("#create-workspace")).toBeDisabled();
-  await expect(dialog.getByRole("button",{name:"시작",exact:true})).toBeDisabled();
+  await expect(dialog.getByRole("combobox",{name:"작업 위치",exact:true})).toBeDisabled();
+  await expect(dialog.getByRole("button",{name:"작업 시작",exact:true})).toBeDisabled();
   await expect(dialog.getByRole("button",{name:"한도 초기화 후 시작",exact:true})).toBeDisabled();
   await dialog.getByLabel("요청",{exact:true}).fill("위치를 기다리는 동안 먼저 입력");
   await expect(dialog.getByLabel("요청",{exact:true})).toHaveValue("위치를 기다리는 동안 먼저 입력");
 
   releaseLocation();
   await expect(dialog.getByText("작업 위치를 불러오는 중…",{exact:true})).toHaveCount(0,{timeout:15_000});
-  // The workspace token resolves to the ready project and shows its path.
-  await expect(dialog.locator("#create-workspace")).toBeEnabled();
-  await expect(dialog.locator(".composer-path")).toContainText("/workspace/ready-project");
-  await expect(dialog.getByLabel("모델",{exact:true})).toHaveValue("gpt-first-entry");
-
+  const settings=dialog.locator(".create-settings");
+  await expect(settings.locator("#create-workspace")).toBeEnabled();
+  await expect(settings.locator("#create-workspace")).toHaveValue(workspace.id);
+  await expect(settings.locator(".composer-path")).toContainText("/workspace/ready-project");
+  await expect(settings.getByLabel("모델",{exact:true})).toHaveValue("gpt-first-entry");
+  await page.setViewportSize({width:390,height:568});
+  for(const label of ["한도 초기화 후 시작","취소","작업 시작"])await expect(dialog.locator(".create-footer").getByRole("button",{name:label,exact:true})).toBeInViewport({ratio:1});
   await dialog.getByRole("button",{name:"대화",exact:true}).click();
   const conversationDialog=page.getByRole("dialog",{name:"새 대화"});
+  const body=conversationDialog.locator(".create-body"),footer=conversationDialog.locator(".create-footer");
+  await expect.poll(()=>body.evaluate(element=>element.scrollHeight-element.clientHeight)).toBeGreaterThan(0);
+  const topBefore=await footer.evaluate(element=>element.getBoundingClientRect().top);
+  await body.evaluate(element=>element.scrollTop=element.scrollHeight);
+  await expect.poll(()=>body.evaluate(element=>element.scrollTop)).toBeGreaterThan(0);
+  expect(Math.abs(await footer.evaluate(element=>element.getBoundingClientRect().top)-topBefore)).toBeLessThan(1);
+  for(const label of ["취소","대화 시작"]){
+    await expect(footer.getByRole("button",{name:label,exact:true})).toBeInViewport({ratio:1});
+  }
+
   const reviewTools=conversationDialog.getByRole("checkbox",{name:/코드·파일 리뷰 도구/});
   await expect(reviewTools).not.toBeChecked();
   await reviewTools.check();

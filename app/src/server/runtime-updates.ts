@@ -7,12 +7,15 @@ import { resolveGrokBinary } from "./config.js";
 import { applyGrokCliUpdate,checkGrokCliUpdate,grokInstallLayout } from "./grok-cli-update.js";
 import { managedCodexBinary,managedCodexRuntime,managedCodexRuntimeFault } from "./codex-runtime.js";
 import { sanitizeSensitiveText } from "./sensitive-data.js";
+import { antigravityCliRuntimeStatus,applyAntigravityCliUpdate,latestAntigravityVersion } from "./antigravity-cli-update.js";
+import { GEMINI_CLI_RUNTIME_ID,applyGeminiCliUpdate,geminiCliRuntimeStatus,latestGeminiCliVersion } from "./gemini-cli-update.js";
 import type { ProviderId } from "./types.js";
 
 export type RuntimeProvider="codex"|"claude";
 export type RuntimeManagement="managed"|"external"|"api";
 export type RuntimeUpdateStatus={
-  provider:ProviderId;name:string;current:string|null;latest:string|null;
+  /** A provider id, or `gemini-cli` for the Gemini provider's Vertex Agent runtime. */
+  provider:ProviderId|typeof GEMINI_CLI_RUNTIME_ID;name:string;current:string|null;latest:string|null;
   updateAvailable:boolean|null;managed:boolean;source:string;checkedAt:string|null;canUpdate:boolean;checksum:string|null;
   management:RuntimeManagement;dependsOn:RuntimeProvider|null;configured:boolean|null;
   /** What `checksum` digests, so a binary digest is never shown as a package digest. */
@@ -24,8 +27,8 @@ export type ManagedRuntimeUpdateStatus=RuntimeUpdateStatus&{provider:RuntimeProv
 export const MANAGED_RUNTIME_PROVIDERS:readonly RuntimeProvider[]=["codex","claude"];
 export const isManagedRuntimeStatus=(item:RuntimeUpdateStatus):item is ManagedRuntimeUpdateStatus=>item.provider==="codex"||item.provider==="claude";
 /** Runtimes Workhouse can update: its managed ones plus external CLIs that update themselves. */
-export type UpdatableRuntimeProvider=RuntimeProvider|"grok";
-export const UPDATABLE_RUNTIME_PROVIDERS:readonly UpdatableRuntimeProvider[]=["codex","claude","grok"];
+export type UpdatableRuntimeProvider=RuntimeProvider|"grok"|typeof GEMINI_CLI_RUNTIME_ID|"antigravity";
+export const UPDATABLE_RUNTIME_PROVIDERS:readonly UpdatableRuntimeProvider[]=["codex","claude","grok","gemini-cli","antigravity"];
 export type UpdatableRuntimeUpdateStatus=RuntimeUpdateStatus&{provider:UpdatableRuntimeProvider};
 export const isUpdatableRuntimeStatus=(item:RuntimeUpdateStatus):item is UpdatableRuntimeUpdateStatus=>(UPDATABLE_RUNTIME_PROVIDERS as readonly string[]).includes(item.provider);
 
@@ -94,16 +97,25 @@ export async function grokRuntimeCheck(binary=resolveGrokBinary(),checkedAt=new 
 
 export async function checkRuntimeUpdates(appRoot:string,dataRoot=appRoot):Promise<RuntimeUpdateStatus[]>{
   const local=await localRuntimeStatuses(appRoot,dataRoot);const checkedAt=new Date().toISOString();
-  const[latest,grok]=await Promise.all([Promise.allSettled([latestCodex(),latestClaude(appRoot)]),grokRuntimeCheck(resolveGrokBinary(),checkedAt)]);
+  const[latest,grok,gemini,antigravity]=await Promise.all([Promise.allSettled([latestCodex(),latestClaude(appRoot)]),grokRuntimeCheck(resolveGrokBinary(),checkedAt),latestGeminiCliVersion().then(version=>geminiCliRuntimeStatus(dataRoot,version,checkedAt),()=>geminiCliRuntimeStatus(dataRoot,null,checkedAt,true)),antigravityRuntimeCheck(appRoot,dataRoot,checkedAt)]);
   return[...local.map((item,index)=>{
     const result=latest[index];
     if(result.status==="rejected")return{...item,checkedAt,source:`${item.source}:check-failed`};
     return{...item,latest:result.value,updateAvailable:updateAvailable(item.current,result.value),checkedAt};
-  }),...(grok?[grok]:[])];
+  }),...(grok?[grok]:[]),gemini,...(antigravity?[antigravity]:[])];
+}
+
+/** Only a Workhouse-managed `runtime/bin/agy` is checked; an external install stays external. */
+async function antigravityRuntimeCheck(appRoot:string,dataRoot:string,checkedAt:string){
+  const status=await antigravityCliRuntimeStatus(dataRoot,appRoot).catch(()=>null);
+  if(!status?.managed)return null;
+  return latestAntigravityVersion().then(version=>({...status,latest:version,updateAvailable:updateAvailable(status.current,version),checkedAt}),()=>({...status,checkedAt,source:`${status.source}:check-failed`}));
 }
 
 export async function applyRuntimeUpdate(appRoot:string,provider:UpdatableRuntimeProvider,dataRoot=appRoot){
   if(provider==="grok"){await applyGrokCliUpdate(resolveGrokBinary());return checkRuntimeUpdates(appRoot,dataRoot);}
+  if(provider===GEMINI_CLI_RUNTIME_ID){await applyGeminiCliUpdate(dataRoot);return checkRuntimeUpdates(appRoot,dataRoot);}
+  if(provider==="antigravity"){await applyAntigravityCliUpdate(dataRoot,appRoot);return checkRuntimeUpdates(appRoot,dataRoot);}
   if(updating.has(provider))throw Object.assign(new Error(`${provider} update is already running.`),{statusCode:409});
   updating.add(provider);
   try{

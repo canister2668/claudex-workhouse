@@ -40,7 +40,7 @@ const PAGE_KEYWORDS: Record<SettingsPageId, string[]> = {
   notifications: ["display.completionNotifications", "display.approvalNotifications", "display.userInputNotifications", "display.failureNotifications", "display.hostOfflineNotifications", "display.handoffNotifications", "display.vibration", "display.quietHours"],
   policy: ["execution.defaultAgent", "billing.allowPaidCredits", "delegation.toOtherProvider", "policy.defaultEffort", "policy.defaultAutomation", "automation.level", "model.reasoningEffort"],
   "provider-claude": ["model.claudeModels", "claudeExecution.switchModelsOnFlag", "auth.connectClaudeSubscription", "claudeBilling.useApi", "character.toneLabel", "runtime.title"],
-  "provider-codex": ["model.codexModels", "auth.connectCodex", "model.speed", "character.toneLabel", "runtime.title"],
+  "provider-codex": ["model.codexModels", "auth.connectCodex", "codexBilling.useApi", "model.speed", "character.toneLabel", "runtime.title"],
   "provider-antigravity": ["antigravityExecution.backend", "auth.connectAntigravity", "provider.antigravity", "character.toneLabel"],
   "provider-grok": ["auth.connectGrok", "provider.grok", "character.toneLabel"],
   "provider-deepseek": ["auth.deepseekApiKey", "auth.deepseekBaseUrl", "provider.deepseek"],

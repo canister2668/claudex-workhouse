@@ -38,9 +38,9 @@
     return()=>window.removeEventListener("resize",update);
   });
   onDestroy(stopCountdown);
-  $: summary=taskOutcomeSummary(task,events);
+  $: summary=protonUploadOpen||["completed","failed"].includes(task.status)?taskOutcomeSummary(task,events):null;
 </script>
-{#if ["completed","failed"].includes(task.status)&&hasTaskOutcomeDetails(summary)}
+{#if ["completed","failed"].includes(task.status)&&summary&&hasTaskOutcomeDetails(summary)}
 <section id={mobileCollapsible?"mobile-task-outcome":undefined} class="task-outcome" class:failed={task.status==="failed"} class:mobile-collapsible={mobileCollapsible} class:mobile-expanded={mobileExpanded} class:mobile-dismissed={mobileDismissed} class:hide-on-wide={hideOnWide} role={mobileCollapsible&&mobileExpanded&&!mobileDismissed?"dialog":undefined} aria-label={$t("outcome.title")}>
   <header>{#if task.status==="failed"}<CircleAlert size={18}/>{:else}<Check size={18}/>{/if}<strong>{$t(task.status==="failed"?"outcome.failed":"outcome.title")}</strong>{#if task.status==="completed"&&api&&task.id&&task.workspaceId&&(task.executionHostId??"local")==="local"}<button type="button" class="proton-upload-action" title={$t("proton.uploadAction")} onclick={()=>{stopCountdown();protonUploadOpen=true;}}><CloudUpload size={15}/><span>{$t("proton.uploadAction")}</span></button>{/if}<button type="button" class="outcome-close" aria-label={$t("outcome.hide")} title={$t("outcome.hide")} data-remaining-seconds={Math.ceil(countdown*autoCloseMs/1000)} onclick={()=>onclose?.()}><svg class="outcome-close-gauge" viewBox="0 0 30 30" aria-hidden="true"><circle class="track" cx="15" cy="15" r="12"/><circle class="progress" cx="15" cy="15" r="12" stroke-dasharray={gaugeLength} stroke-dashoffset={gaugeLength*(1-countdown)}/></svg><X size={15}/></button></header>
   {#if summary.failure}<div class="failure-summary"><strong>{summary.failure.reasonKey?$t(summary.failure.reasonKey):summary.failure.reason}</strong><small>{$t(summary.failure.actionKey)}</small></div>{/if}
@@ -51,4 +51,4 @@
   </div>
 </section>
 {/if}
-{#if protonUploadOpen&&api}<ProtonUploadDialog {api} {task} candidates={summary.uploadCandidates} onclose={()=>protonUploadOpen=false}/>{/if}
+{#if protonUploadOpen&&api&&summary}<ProtonUploadDialog {api} {task} candidates={summary.uploadCandidates} onclose={()=>protonUploadOpen=false}/>{/if}

@@ -23,7 +23,7 @@ test("scroll chrome stays stable across responsive boundaries",async({page},test
   // describes a layout the pointer-fine desktop project never renders.
   test.skip(!(testInfo.project.use.hasTouch??false),"the immersive bottom chrome requires a touch context");
 
-  test.setTimeout(150_000);
+  test.setTimeout(viewports.length*30_000);
   await page.addInitScript(()=>{
     localStorage.setItem("claudex-ui-locale","ko");
     class SilentEventSource{onerror:null|(()=>void)=null;constructor(public url:string){}addEventListener(){}close(){}}
@@ -91,11 +91,10 @@ test("scroll chrome stays stable across responsive boundaries",async({page},test
     await page.waitForTimeout(250);
     await expect(drawer).toHaveCSS("opacity","1");
 
-    const localAttach=composer.getByRole("button",{name:"첨부 추가"}),protonAttach=composer.getByRole("button",{name:"Proton Drive에서 첨부"});
-    await expect(localAttach).toBeVisible();
-    await expect(protonAttach).toBeVisible();
-    const [localAttachBox,protonAttachBox]=await Promise.all([localAttach.boundingBox(),protonAttach.boundingBox()]);
-    expect(localAttachBox!.x+localAttachBox!.width).toBeLessThanOrEqual(protonAttachBox!.x);
+    await composer.getByRole("button",{name:"첨부 메뉴"}).click();
+    await expect(composer.getByRole("button",{name:"파일 · 스크린샷 첨부"})).toBeVisible();
+    await expect(composer.getByRole("button",{name:"클라우드에서 가져오기"})).toBeVisible();
+    await page.keyboard.press("Escape");
 
     if(viewport.width<=599){
       await expect(shell).not.toHaveClass(/chrome-immersive/);
@@ -118,18 +117,18 @@ test("scroll chrome stays stable across responsive boundaries",async({page},test
     }
 
     if(viewport.width<=600){
-      const toggle=page.locator(".mobile-controls-toggle");
+      await composer.locator("textarea").fill("대기열 메뉴 확인");
+      const toggle=composer.locator(".composer-split-toggle");
       await expect(toggle).toBeVisible();
       await toggle.click();
-      // The labelled action row this once collapsed was replaced by a popover
-      // menu, so the toggle now opens and closes a sheet instead of adding a
-      // class to a row that no longer exists.
-      const sessionMenu=page.locator(".session-actions-sheet");
+      const sessionMenu=composer.locator(".composer-send-menu");
       await expect(sessionMenu).toBeVisible();
       await page.waitForTimeout(300);
       await expect(sessionMenu).toBeVisible();
-      await toggle.click();
+      await page.keyboard.press("Escape");
+      await expect(toggle).toHaveAttribute("aria-expanded","false");
       await expect(sessionMenu).not.toBeVisible();
+      await composer.locator("textarea").fill("");
       await page.waitForTimeout(300);
     }
 

@@ -50,7 +50,8 @@ test("legacy presets migrate once and appear on desktop, phone, and tablet",asyn
       if(pathname==="/api/providers/claude/permissions")return json({permissions:[{id:":read-only"}],models:[],efforts:[],catalog:{models:[]}});
       if(pathname==="/api/collaborations")return json({collaborations:[]});
       if(pathname==="/api/quota-reservations")return json({reservations:[]});
-      if(pathname==="/api/provider-connections"||pathname==="/api/provider-connections/attempts")return json({singleUser:true,accounts:[],attempts:[]});
+      if(pathname==="/api/provider-connections")return json({singleUser:true,accounts:[{provider:"codex",state:"connected",checkedAt:now}],attempts:[]});
+      if(pathname==="/api/provider-connections/attempts")return json({attempts:[]});
       if(pathname==="/api/quota")return json({claude:{},codex:{}});
       if(pathname==="/api/emotion")return json({state:null,codexState:null,outfits:[]});
       if(pathname==="/api/approvals")return json({approvals:[],capabilities:{codex:true,claude:false},checkedAt:now});

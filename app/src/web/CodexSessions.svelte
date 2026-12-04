@@ -1,15 +1,18 @@
 <script lang="ts">
-  import { Activity, Archive, ArchiveRestore, ArrowRightLeft, Bot, Check, ChevronDown, ChevronUp, CircleAlert, Clipboard, FileText, GitBranch, GitPullRequest, LoaderCircle, MoreVertical, Pencil, Send, Settings, Square, Trash2, Clock3, X } from "@lucide/svelte";
+  import SessionListState from "./SessionListState.svelte";
+  export let onresetfilters:()=>void;
+  import { Activity, Archive, ArchiveRestore, ArrowRightLeft, Bot, Check, ChevronDown, ChevronUp, CircleAlert, Clipboard, FileText, GitBranch, GitPullRequest, LoaderCircle, MoreVertical, Pencil, Settings, Square, Trash2, Clock3, X } from "@lucide/svelte";
   import { onMount,tick } from "svelte";
   import { type AgentEvent } from "./events";
   import { pageBlock } from "./pager";
-  import { currentViewportBand, popoverPlacement } from "./mobile-viewport";
-  import { dismissOnOutside } from "./outside-dismiss";
   import Conversation from "./Conversation.svelte";
+  import SharedComposer from "./SharedComposer.svelte";
+  import ComposerSettings from "./ComposerSettings.svelte";
   import AttachBar, { type Attachment } from "./AttachBar.svelte";
   import type { AgentRecentStatus } from "./agent-status";
   import { codexConversationEvents, codexTurnsToEvents } from "./codex-turns";
   import SessionBadges from "./SessionBadges.svelte";
+  import BillingToggle from "./BillingToggle.svelte";
   import SessionModelBadges from "./SessionModelBadges.svelte";
   import SessionActivityStrip from "./SessionActivityStrip.svelte";
   import WorkspaceGitOverview from "./WorkspaceGitOverview.svelte";
@@ -17,7 +20,7 @@
   import { canApplyLiveSnapshot, liveSnapshotSequence, mergeLiveEvents, mergeTerminalSnapshot } from "./live-events";
   import { shouldSubmitOnEnter } from "./input-submit";
   import SessionSettingsFields from "./SessionSettingsFields.svelte";
-  import { effortLabel, ownershipLabel, permissionLabel as permLabel, relativeTime, shortId, sourceLabel, statusLabel } from "./session-ui";
+  import { compactModelLabel, effortLabel, ownershipLabel, permissionLabel as permLabel, relativeTime, shortId, sourceLabel, statusLabel } from "./session-ui";
   import ApprovalPanel from "./ApprovalPanel.svelte";
   import UserInputPanel from "./UserInputPanel.svelte";
   import type { TaskState } from "./task-state";
@@ -26,9 +29,8 @@
   import WorkModeChips from "./WorkModeChips.svelte";
   import { workModeOf, type WorkMode } from "./work-mode";
   import AutomationLevelChips from "./AutomationLevelChips.svelte";
-  import { automationLevelLabel, automationLevelOf, permissionForAutomation, type AutomationLevel } from "./automation-level";
+  import { automationLevelOf, permissionForAutomation, type AutomationLevel } from "./automation-level";
   import { acknowledgeDangerFullAccess, dangerFullAccessAcknowledged, requestDangerFullAccessAcknowledgement } from "./danger-confirmation";
-  import { defaultSessionHeadingCollapsed } from "./mobile-viewport";
   import HandoffDialog from "./HandoffDialog.svelte";
   import ProviderExecutionPicker from "./ProviderExecutionPicker.svelte";
   import CollaborationTimeline from "./CollaborationTimeline.svelte";
@@ -61,6 +63,7 @@
   export let model="";
   export let archived=false;
   export let active=true;
+  export let compactShell=false;
   export let sessionScope:ConversationSessionScope="regular";
   export let classificationContext:SessionClassificationContext={};
   export let onRecentStatus:((recent:AgentRecentStatus|null)=>void)|null=null;
@@ -99,33 +102,15 @@
     runningHistoryPreference=next;showRunningHistory=next?readRunningHistoryPreference(localStorage,"codex",sessionId):false;
   }
   $: syncRunningHistoryPreference(selected);
-  const defaultHeadingCollapsed=()=>defaultSessionHeadingCollapsed(typeof window==="undefined"?Number.POSITIVE_INFINITY:window.innerWidth);
-  let headingCollapsed=defaultHeadingCollapsed();let headingKey="";let outcomeMobileExpanded=false;let outcomeMobileDismissed=false;let outcomeTaskKey="";let outcomeDesktopOpen=false;
-  $: {const nextHeadingKey=selected?.threadId??selected?.taskId??"";if(nextHeadingKey!==headingKey){headingKey=nextHeadingKey;headingCollapsed=defaultHeadingCollapsed();}}
+  let headingCollapsed=false;let headingKey="";let outcomeMobileExpanded=false;let outcomeMobileDismissed=false;let outcomeTaskKey="";let outcomeDesktopOpen=false;
+  $: {const nextHeadingKey=selected?.threadId??selected?.taskId??"";if(nextHeadingKey!==headingKey){headingKey=nextHeadingKey;headingCollapsed=false;}}
   $: {const nextOutcomeTaskKey=selected?.taskId??selected?.threadId??"";if(nextOutcomeTaskKey!==outcomeTaskKey){outcomeTaskKey=nextOutcomeTaskKey;outcomeMobileExpanded=false;outcomeMobileDismissed=false;outcomeDesktopOpen=false;}}
   // Mirrors the Claude detail view: phones fade the whole chrome, while wider
   // screens keep bottom controls fixed and fold only the heading while reading.
   $: setChromeBlocking("codex",Boolean(selected&&(selected.status==="waiting"||selected.metadata?.approvalLoop)));
-  // Mirrors the Claude detail: only the action with a deadline stays in the
-  // phone row, the rest live in one sheet so nothing wraps, clips or hides.
-  let sessionMenuOpen=false,sessionMenuStyle="",sessionMenuTrigger:HTMLButtonElement|undefined,sessionMenu:HTMLDivElement|undefined;
-  function placeSessionMenu(){
-    if(!sessionMenuTrigger||!sessionMenu)return;
-    const band=currentViewportBand(),rect=sessionMenuTrigger.getBoundingClientRect();
-    const width=Math.min(280,Math.max(200,band.width-24));
-    const spot=popoverPlacement({top:rect.top,bottom:rect.bottom,left:rect.left},{width,height:sessionMenu.scrollHeight},band);
-    sessionMenuStyle=`left:${spot.left}px;top:${spot.top}px;width:${width}px;max-height:${spot.maxHeight}px`;
-  }
-  const runAndCloseSessionMenu=(run:()=>void)=>{closeSessionMenu();run();};
-  function closeSessionMenu(){if(!sessionMenuOpen)return;sessionMenuOpen=false;try{sessionMenu?.hidePopover();}catch{}}
-  function toggleSessionMenu(){
-    if(sessionMenuOpen)return closeSessionMenu();
-    sessionMenuOpen=true;
-    requestAnimationFrame(()=>{try{sessionMenu?.showPopover();}catch{}placeSessionMenu();});
-  }
+  let settingsAnchor:HTMLElement|null=null;
+  let headingActions:HTMLButtonElement;
   $: chromeHidden=!$chromeVisible;
-  $: if(!selected||bottomChromeHidden)closeSessionMenu();
-
   $: bottomChromeHidden=$bottomChromeProgress<=0;
   // A reader sitting at the very end of the log must be able to see the session
   // controls. The direction-based rule misses the case where the browser clamps
@@ -189,7 +174,7 @@
   const openDetailFile=(file:ChangedFileEntry)=>{if(detailFileCanOpen(file))onOpenFile?.({path:file.path,pathBase:file.pathBase as "workspace"|"task-cwd",sourceTaskId:selected?.taskId??undefined,workspaceId:selected?.workspaceId});};
   // Same result entry points as the App session view: in place when wide,
   // the composer badge sheet when compact.
-  $: selectedOutcomeAvailable=Boolean(selected&&!followupStarting&&["completed","failed"].includes(selected.status)&&hasTaskOutcomeDetails(taskOutcomeSummary(selectedOutcomeTask(),conversationEvents)));
+  $: selectedOutcomeAvailable=Boolean(selected&&!followupStarting&&["completed","failed"].includes(selected.status)&&hasTaskOutcomeDetails(taskOutcomeSummary(selectedOutcomeTask,conversationEvents)));
   function showTaskOutcome(){actionOpen=false;if(window.innerWidth<=900){outcomeMobileExpanded=true;outcomeMobileDismissed=false;}else outcomeDesktopOpen=true;}
   const statusIcon=(value:string)=>value==="completed"?Check:value==="failed"?CircleAlert:value==="running"?Activity:value==="waiting"?Clock3:value==="stopped"?Square:Clock3;
   const executionBackendLabel=(metadata:any)=>metadata?.executionBackend?$t(`execution.${metadata.executionBackend}`):metadata?.executionUiLabel??null;
@@ -202,7 +187,7 @@
     else loadingMore=true;
     try{
       const searching=Boolean(search.trim());
-      const d=await api(searching?`/api/codex/search?q=${encodeURIComponent(search.trim())}&limit=50${!reset&&nextCursor?`&cursor=${nextCursor}`:""}`:`/api/codex/threads?${params(reset?null:nextCursor)}`,{}, {caller:"CodexSessions.load"});
+      const d=await api(searching?`/api/codex/search?q=${encodeURIComponent(search.trim())}&limit=50${!reset&&nextCursor?`&cursor=${nextCursor}`:""}`:`/api/codex/threads?${params(reset?null:nextCursor)}`,{signal:loadRequests.signal()}, {caller:"CodexSessions.load"});
       if(!loadRequests.isCurrent(generation))return;
       const rows=scopedSessions(searching?d.results:d.sessions);
       sessions=reset?rows:[...sessions,...rows.filter((x:Session)=>!sessions.some(y=>y.threadId===x.threadId&&y.jobId===x.jobId))];
@@ -268,6 +253,7 @@
       ...(cached??{}),threadId:task.threadId,taskId:task.id,jobId:task.jobId??cached?.jobId??null,projectId:task.projectId??cached?.projectId??null,cwd:task.cwd??cached?.cwd??null,executionHostId:task.executionHostId??cached?.executionHostId??"local",workspaceId:task.workspaceId??cached?.workspaceId??null,
       title:task.title??cached?.title??$t("session.untitledCodex"),preview:task.prompt??cached?.preview??"",source:task.source??cached?.source??"claudex-workhouse",
       ownership:task.ownership??cached?.ownership??(task.owned?"claudex-workhouse":"external"),status:task.status??cached?.status??"unknown",archived:cached?.archived??false,
+      effectiveModel:task.effectiveModel??cached?.effectiveModel??null,
       requestedModel:task.requestedModel??cached?.requestedModel??null,requestedReasoningEffort:task.requestedReasoningEffort??cached?.requestedReasoningEffort??null,
       requestedServiceTier:task.requestedServiceTier??cached?.requestedServiceTier??null,permissionProfile:task.permissionProfile??cached?.permissionProfile??null,
       updatedAt:task.updatedAt??cached?.updatedAt??new Date().toISOString(),canMutate:Boolean(task.threadId),canStop:Boolean(task.owned&&["pending","queued","running","waiting"].includes(task.status)),metadata:task.metadata??cached?.metadata??{},contextUsage:task.metadata?.contextUsage??cached?.contextUsage??null
@@ -285,14 +271,26 @@
   }
   async function moreTurns(reset=false){if(!selected?.threadId||turnsLoading)return;turnsLoading=true;try{const p=new URLSearchParams({limit:"8"});if(!reset&&turnCursor)p.set("cursor",turnCursor);const d=await api(`/api/codex/threads/${selected.threadId}/turns?${p}`,{}, {caller:"CodexSessions.moreTurns"});const chronological=[...(d.turns??[])].reverse();turns=reset?chronological:[...chronological,...turns];turnCursor=d.nextCursor;}catch(e){error=e instanceof Error?e.message:String(e)}finally{turnsLoading=false}}
   async function toggleRunningHistory(){const next=!showRunningHistory,sessionId=selected?.threadId??selected?.taskId;showRunningHistory=next;if(sessionId)writeRunningHistoryPreference(localStorage,"codex",sessionId,next);if(next&&selected?.threadId&&!turns.length)await moreTurns(true);}
-  async function mutate(suffix:string,method="POST",body:any={}){if(!selected?.threadId||sending)return null;const followupHandoff=suffix==="messages"?(flushLive(),[...events]):[];sending=true;followupStarting=suffix==="messages";try{const d=await api(`/api/codex/threads/${selected.threadId}/${suffix}`,{method,headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify(body)});if(suffix==="messages"){stopLive();discardLive();const started={...d.task,status:d.task.status??"running",updatedAt:d.task.updatedAt??new Date().toISOString()},latestPrompt=String(started.prompt??body?.prompt??selected.preview??"");taskState.upsert(started);selected={...selected,status:started.status,taskId:started.id,preview:latestPrompt,canStop:Boolean(started.owned),updatedAt:started.updatedAt};sessions=sessions.map(item=>item.threadId===selected?.threadId?selected!:item);publishRecent();followup="";msgAttachments=[];handoffEvents=followupHandoff;events=[];lastLiveSequence=0;liveIds.clear();startLive()}if(suffix==="fork"){if(d?.task)taskState.upsert(d.task);await load();selected=null}if(suffix==="archive"||suffix==="unarchive"){selected=null;await load()}actionOpen=false;return d;}catch(e){error=e instanceof Error?e.message:String(e);return null;}finally{sending=false;followupStarting=false;}}
-  async function sendFollowup(){if(!selected||sending||(!followup.trim()&&!msgAttachments.length))return;if(!activeStatus(selected.status))return mutate("messages","POST",{prompt:withAttachments(followup,msgAttachments)});sending=true;try{const sent=withAttachments(followup,msgAttachments);if(await messageQueueRef?.enqueue(sent)){followup="";msgAttachments=[];}}finally{sending=false;}}
+  async function mutate(suffix:string,method="POST",body:any={},keepDraft=false){if(!selected?.threadId||sending)return null;const followupHandoff=suffix==="messages"?(flushLive(),[...events]):[];sending=true;followupStarting=suffix==="messages";try{const d=await api(`/api/codex/threads/${selected.threadId}/${suffix}`,{method,headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify(body)});if(suffix==="messages"){stopLive();discardLive();const started={...d.task,status:d.task.status??"running",updatedAt:d.task.updatedAt??new Date().toISOString()},latestPrompt=String(started.prompt??body?.prompt??selected.preview??"");taskState.upsert(started);selected={...selected,status:started.status,taskId:started.id,preview:latestPrompt,canStop:Boolean(started.owned),updatedAt:started.updatedAt};sessions=sessions.map(item=>item.threadId===selected?.threadId?selected!:item);publishRecent();if(!keepDraft){followup="";msgAttachments=[];}handoffEvents=followupHandoff;events=[];lastLiveSequence=0;liveIds.clear();startLive()}if(suffix==="fork"){if(d?.task)taskState.upsert(d.task);await load();selected=null}if(suffix==="archive"||suffix==="unarchive"){selected=null;await load()}actionOpen=false;return d;}catch(e){error=e instanceof Error?e.message:String(e);return null;}finally{sending=false;followupStarting=false;}}
+  async function queueFollowup(){
+    if(!selected?.taskId||!selected.threadId||!messageQueueRef||sending||(!followup.trim()&&!msgAttachments.length))return;
+    sending=true;
+    try{
+      if(await messageQueueRef.enqueue(withAttachments(followup,msgAttachments))){followup="";msgAttachments=[];}
+    }finally{sending=false;}
+  }
+  async function sendFollowup(){
+    if(!selected||sending||(!followup.trim()&&!msgAttachments.length))return;
+    if(activeStatus(selected.status))return queueFollowup();
+    await mutate("messages","POST",{prompt:withAttachments(followup,msgAttachments)});
+  }
   async function queuedTaskStarted(task:any){if(!selected||task.threadId!==selected.threadId||task.provider!=="codex"||task.id===selected.taskId)return;await openTaskSession(task);}
   async function stop(){if(!selected?.taskId)return;sending=true;try{await api(`/api/tasks/codex/${encodeURIComponent(selected.taskId)}/stop`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:"{}"});setSelectedStatus("stopped");selected={...selected,canStop:false};}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
   async function toggleFollow(){if(!selected?.taskId||selected.ownership==="claudex-workhouse")return;sending=true;try{const enabled=selected.controlState!=="follow",data=await api(`/api/tasks/codex/${encodeURIComponent(selected.taskId)}/follow`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({enabled})});selected={...selected,controlState:data.controlState};}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
   async function takeControl(){if(!selected?.taskId||selected.ownership==="claudex-workhouse"||!confirm($t("session.takeControlConfirm")))return;sending=true;try{const data=await api(`/api/tasks/codex/${encodeURIComponent(selected.taskId)}/take-control`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({confirm:true})});await openTaskSession(data.task);}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
   const selectedDeckTask=()=>selected?.taskId?$taskState.find((task:any)=>task.id===selected?.taskId):null;
-  const selectedOutcomeTask=()=>{const task=selectedDeckTask();return selected?{...selected,...(task??{}),status:selected.status,result:task?.result??selected.result??null,error:task?.error??selected.error??null,metadata:{...selected.metadata,...task?.metadata}}:selected;};
+  $: outcomeDeckTask=selected?.taskId?$taskState.find((task:any)=>task.id===selected?.taskId):null;
+  $: selectedOutcomeTask=selected?{...selected,...(outcomeDeckTask??{}),status:selected.status,result:outcomeDeckTask?.result??selected.result??null,error:outcomeDeckTask?.error??selected.error??null,metadata:{...selected.metadata,...outcomeDeckTask?.metadata}}:selected;
   function currentAssistSource(){
     const task=selectedDeckTask(),result=terminalStatus(selected?.status??"")?String(task?.result??selected?.result??"").trim():"";if(result)return result;
     const rows=(events.length?events:historyEvents).filter((item:any)=>String(item?.content??"").trim()).slice(-80).map((item:any)=>{const role=item.metadata?.role==="user"?$t("conversation.userDefault"):item.metadata?.role==="agent"||item.type==="message_completed"||item.type==="message_delta"?"Codex":item.type.startsWith("command_")?$t("conversation.command"):item.type.startsWith("file_change_")?$t("conversation.fileChange"):$t("conversation.process");return `[${role}] ${String(item.content).trim()}`;});
@@ -303,13 +301,55 @@
   const handoffSource=()=>selected?{...selected,id:selected.taskId,provider:"codex",threadId:selected.threadId,result:selected.preview??null,owned:selected.ownership==="claudex-workhouse"}:null;
   async function handoffCompleted(task:any){handoffOpen=false;taskState.upsert(task);if(onOpenTask)onOpenTask(task);else if(task.provider==="codex")await openTaskSession(task);}
   async function compactContext(){if(!selected?.taskId||!selected.threadId||selected.ownership!=="claudex-workhouse"||activeStatus(selected.status)||contextRequestBusy)return;contextRequestBusy=true;try{const current=selected;const data=await api(`/api/tasks/codex/${encodeURIComponent(current.taskId)}/compact`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({confirm:true})});flushLive();stopLive();discardLive();const task=data.task;taskState.upsert(task);selected={...current,taskId:task.id,status:task.status??"pending",updatedAt:task.updatedAt??new Date().toISOString(),canStop:true,metadata:{...current.metadata,...task.metadata,operation:"context_compaction"},contextUsage:task.metadata?.contextUsage??current.contextUsage};sessions=sessions.map(item=>item.threadId===current.threadId?selected!:item);publishRecent();lastLiveSequence=0;liveIds.clear();startLive();}catch(e){error=e instanceof Error?e.message:String(e)}finally{contextRequestBusy=false;}}
-  async function saveSettings(){if(!selected?.threadId||!selectedWorkspace)return;const applied=await mutate("settings","PATCH",{model:selectedModel,reasoningEffort:selectedEffort,serviceTier:selectedTier,permissionProfile:selectedPermission,workMode:selectedWorkMode,automationLevel:selectedAutomation,dangerConfirmation:dangerConfirmed,fullAccessAcknowledged:dangerConfirmed,acknowledgementVersion:dangerConfirmed?1:undefined,projectId:selectedProject,workspaceId:selectedWorkspace});if(!applied)return;const canonical=applied.thread??{};selected={...selected,...canonical,threadId:selected.threadId,metadata:{...selected.metadata,...(canonical.metadata??{})}};sessions=sessions.map(item=>item.threadId===selected?.threadId?selected!:item);settingsOpen=false;}
+  async function applyNextSettings(current:Session,body:Record<string,unknown>){
+    if(!current.threadId||sending)return false;
+    const remote=current.taskId&&((current.executionHostId??"local")!=="local"||current.taskId.startsWith("codex:worker:"));
+    const path=remote?`/api/tasks/codex/${encodeURIComponent(current.taskId)}/settings`:`/api/codex/threads/${encodeURIComponent(current.threadId)}/settings`;
+    sending=true;
+    try{
+      const result=await api(path,{method:"PATCH",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify(body)});
+      if(result.task)taskState.upsert(result.task);
+      if(!selected||selected.threadId!==current.threadId)return false;
+      const updated=result.thread??result.task;
+      if(!updated)return false;
+      selected={...selected,...updated,threadId:current.threadId,metadata:{...selected.metadata,...updated.metadata}};
+      sessions=sessions.map(item=>item.threadId===current.threadId?selected!:item);
+      return true;
+    }catch(e){error=e instanceof Error?e.message:String(e);return false;}
+    finally{sending=false;}
+  }
+  async function saveSettings(){
+    if(!selected||!selectedWorkspace)return;
+    const applied=await applyNextSettings(selected,{
+      model:selectedModel,reasoningEffort:selectedEffort,serviceTier:selectedTier,
+      permissionProfile:selectedPermission,workMode:selectedWorkMode,automationLevel:selectedAutomation,
+      dangerConfirmation:dangerConfirmed,fullAccessAcknowledged:dangerConfirmed,acknowledgementVersion:dangerConfirmed?1:undefined,
+      projectId:selectedProject,workspaceId:selectedWorkspace
+    });
+    if(applied)settingsOpen=false;
+  }
   async function permanentlyDelete(){if(!selected?.threadId||!deleteAcknowledged)return;sending=true;try{await api(`/api/codex/threads/${selected.threadId}`,{method:"DELETE",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({confirmDelete:true,acknowledgeFilesRemain:true})});deleteOpen=false;deleteAcknowledged=false;selected=null;await load();}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
   async function permanentlyDeleteBulk(){if(!bulkAcknowledged||!bulkSelected.size||bulkDeleting)return;const targets=selectedBulkSessions();if(!targets.length){exitBulkMode();return;}bulkDeleting=true;const failures:Array<{id:string;title:string;message:string}>=[];let deleted=0;try{for(const item of targets){bulkProgress=$t("bulk.deletingProgress",{current:deleted+failures.length+1,total:targets.length});try{await api(`/api/codex/threads/${encodeURIComponent(item.threadId)}`,{method:"DELETE",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({confirmDelete:true,acknowledgeFilesRemain:true})});deleted++;}catch(e){failures.push({id:item.threadId,title:item.title||$t("session.untitled"),message:e instanceof Error?e.message:String(e)});}}bulkSelected=new Set(failures.map(item=>item.id));bulkDeleteOpen=false;bulkAcknowledged=false;bulkProgress="";await load();if(failures.length){bulkMode=true;error=$t("bulk.deleteResult",{deleted,failed:failures.length,details:failures.map(item=>`${item.title} (${item.message})`).join(", ")});}else{bulkMode=false;bulkSelected=new Set();}}finally{bulkDeleting=false;}}
   function recordDangerAcknowledgement(){acknowledgeDangerFullAccess();dangerAcknowledged=true;dangerConfirmed=true;}
-  async function quickSetWorkMode(mode:WorkMode){if(!selected?.threadId||sending||workModeOf("codex",selected.permissionProfile,selected.metadata)===mode)return;const level=mode==="plan"?"read":automationLevelOf(selected.permissionProfile,selected.metadata),permission=mode==="plan"?":read-only":selected.permissionProfile??":workspace";sending=true;try{await api(`/api/codex/threads/${selected.threadId}/settings`,{method:"PATCH",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({permissionProfile:permission,workMode:mode,automationLevel:level})});selected={...selected,permissionProfile:permission,metadata:{...selected.metadata,workMode:mode,automationLevel:level}};sessions=sessions.map(item=>item.threadId===selected?.threadId?selected!:item);}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
-  async function quickSetAutomation(level:AutomationLevel){if(!selected?.threadId||sending||automationLevelOf(selected.permissionProfile,selected.metadata)===level)return;if(level==="full"&&!requestDangerFullAccessAcknowledgement())return;if(level==="full"){dangerAcknowledged=true;dangerConfirmed=true;}const permission=permissionForAutomation("codex",level);sending=true;try{await api(`/api/codex/threads/${selected.threadId}/settings`,{method:"PATCH",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({permissionProfile:permission,automationLevel:level,dangerConfirmation:level==="full",fullAccessAcknowledged:level==="full",acknowledgementVersion:level==="full"?1:undefined})});selected={...selected,permissionProfile:permission,metadata:{...selected.metadata,automationLevel:level}};sessions=sessions.map(item=>item.threadId===selected?.threadId?selected!:item);}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
-  function showSettings(){const models=selectableModels();selectedModel=models.some((x:any)=>x.id===selected?.requestedModel)?selected!.requestedModel:models.find((x:any)=>x.isDefault)?.id||models[0]?.id||"";const m=models.find((x:any)=>x.id===selectedModel);selectedEffort=selected?.requestedReasoningEffort||m?.defaultReasoningEffort||"medium";selectedTier=selected?.requestedServiceTier??null;selectedPermission=selected?.permissionProfile||":workspace";selectedWorkMode=workModeOf("codex",selected?.permissionProfile,selected?.metadata);selectedAutomation=automationLevelOf(selected?.permissionProfile,selected?.metadata);selectedProject=typeof selected?.metadata?.nextProjectId==="string"?selected.metadata.nextProjectId:selected?.projectId??"";selectedWorkspace=typeof selected?.metadata?.nextWorkspaceId==="string"?selected.metadata.nextWorkspaceId:selected?.workspaceId??"";syncSelectedWorkspace();dangerConfirmed=dangerAcknowledged;settingsOpen=true;actionOpen=false;}
+  async function sendInMode(mode:WorkMode){
+    const thread=selected;
+    if(!thread?.threadId||sending||activeStatus(thread.status)||(!followup.trim()&&!msgAttachments.length))return;
+    if(workModeOf("codex",thread.permissionProfile,thread.metadata)!==mode){
+      const level=mode==="plan"?"read":automationLevelOf(thread.permissionProfile,thread.metadata);
+      if(level==="full"&&!requestDangerFullAccessAcknowledgement())return;
+      const permission=permissionForAutomation("codex",level);
+      const model=thread.requestedModel&&thread.requestedModel!=="default"?thread.requestedModel:thread.effectiveModel;
+      const body={
+        model:model&&model!=="default"?model:undefined,reasoningEffort:thread.requestedReasoningEffort??undefined,serviceTier:thread.requestedServiceTier??null,
+        projectId:thread.metadata?.nextProjectId??thread.projectId??undefined,workspaceId:thread.metadata?.nextWorkspaceId??thread.workspaceId??undefined,
+        workMode:mode,automationLevel:level,permissionProfile:permission,
+        ...(level==="full"?{dangerConfirmation:true,fullAccessAcknowledged:true,acknowledgementVersion:1}:{})
+      };
+      if(!await applyNextSettings(thread,body)||!selected||selected.threadId!==thread.threadId||activeStatus(selected.status))return;
+    }
+    await sendFollowup();
+  }
+  function showSettings(anchor:HTMLElement){settingsAnchor=anchor;const models=selectableModels();selectedModel=models.some((x:any)=>x.id===selected?.requestedModel)?selected!.requestedModel:models.find((x:any)=>x.isDefault)?.id||models[0]?.id||"";const m=models.find((x:any)=>x.id===selectedModel);selectedEffort=selected?.requestedReasoningEffort||m?.defaultReasoningEffort||"medium";selectedTier=selected?.requestedServiceTier??null;selectedPermission=selected?.permissionProfile||":workspace";selectedWorkMode=workModeOf("codex",selected?.permissionProfile,selected?.metadata);selectedAutomation=automationLevelOf(selected?.permissionProfile,selected?.metadata);selectedProject=typeof selected?.metadata?.nextProjectId==="string"?selected.metadata.nextProjectId:selected?.projectId??"";selectedWorkspace=typeof selected?.metadata?.nextWorkspaceId==="string"?selected.metadata.nextWorkspaceId:selected?.workspaceId??"";syncSelectedWorkspace();dangerConfirmed=dangerAcknowledged;settingsOpen=true;actionOpen=false;}
   function copy(value:string){navigator.clipboard.writeText(value);}
   function copySelected(){if(selected?.threadId)copy(selected.threadId);}
   function beginRename(){if(!selected)return;renameTitle=selected.title??"";renameEditing=true;actionOpen=false;}
@@ -330,14 +370,14 @@
   }
   let mounted=false,previousActive=active;
   $: if(mounted&&active!==previousActive){previousActive=active;if(active){void load(true,false);if(selected)startLive();}else stopLive();}
-  onMount(()=>{let alive=true;mounted=true;previousActive=active;loadedStatus=status;loadedFilters=filterSignature();statusReady=true;filtersReady=true;void load();void (async()=>{try{const d=await api("/api/providers/codex/models");if(alive)catalog=d.catalog;}catch{}})();const recentTimer=setInterval(()=>{if(active&&document.visibilityState==="visible"){void pollRecent();void reconcileSelectedStatus();}},8000);const visibility=()=>{if(document.visibilityState==="hidden"||!active)stopLive();else{if(selected)startLive();void pollRecent();void reconcileSelectedStatus();}};document.addEventListener("visibilitychange",visibility);return()=>{alive=false;mounted=false;statusReady=false;filtersReady=false;if(searchTimer)clearTimeout(searchTimer);finishFilterFeedback();clearInterval(recentTimer);document.removeEventListener("visibilitychange",visibility);stopLive();discardLive();onDetail?.(false);};});
+  onMount(()=>{let alive=true;mounted=true;previousActive=active;loadedStatus=status;loadedFilters=filterSignature();statusReady=true;filtersReady=true;void load();void (async()=>{try{const d=await api("/api/providers/codex/models");if(alive&&d.catalog)catalog=d.catalog;}catch{}})();const recentTimer=setInterval(()=>{if(active&&document.visibilityState==="visible"){void pollRecent();void reconcileSelectedStatus();}},8000);const visibility=()=>{if(document.visibilityState==="hidden"||!active)stopLive();else{if(selected)startLive();void pollRecent();void reconcileSelectedStatus();}};document.addEventListener("visibilitychange",visibility);return()=>{alive=false;loadRequests.begin();mounted=false;statusReady=false;filtersReady=false;if(searchTimer)clearTimeout(searchTimer);finishFilterFeedback();clearInterval(recentTimer);document.removeEventListener("visibilitychange",visibility);stopLive();discardLive();onDetail?.(false);};});
 </script>
 
 {#if error}<button class="session-error" onclick={()=>error=""}>{error}</button>{/if}
 {#if !selected}
   <p class="codex-sync-state" class:stale>{stale?"Cached":syncedAt?new Date(syncedAt).toLocaleTimeString($locale):$t("status.checking")}</p>
   {#if filterApplying}<div class="filter-progress" class:slow={filterSlow} role="status" aria-live="polite"><LoaderCircle class="spin" size={17}/><span><strong>{$t(filterStage==="debounce"?"session.filterDebouncing":"session.filterApplying")}</strong><small>{filterProgressBody()}</small></span></div>{/if}
-  {#if loading}<div class="session-empty"><LoaderCircle class="spin"/>{$t("common.loading")}</div>
+  {#if loading}<SessionListState {loading} onreset={onresetfilters}/>
   {:else}
     {@const pageCount=Math.max(1,Math.ceil(sessions.length/PAGE_SIZE))}
     {@const cur=Math.min(page,pageCount)}
@@ -382,6 +422,8 @@
             <SessionActivityStrip provider="codex" taskId={item.taskId??""} status={item.status} updatedAt={item.updatedAt} startedAt={item.createdAt??null} activity={statusLabel(item.activity??item.status)} streamEnabled={item.ownership==="claudex-workhouse"}/>
           </span>
         </button>
+      {:else}
+        <SessionListState {loading} onreset={onresetfilters}/>
       {/each}
     </div>
     {#if pageCount>1||nextCursor}
@@ -398,31 +440,51 @@
   <main class="codex-detail">
     <div class="detail-main">
       <section class="task-heading" class:collapsed={headingCollapsed} inert={chromeHidden} use:chromeCollapse>
-        <div class="task-heading-top"><SessionBadges provider="codex" status={selected.status} liveMode={liveMode} ownership={selected.ownership}/>{#if headingCollapsed}<strong class="collapsed-title">{selected.title}</strong>{/if}<span class="task-heading-tools"><ChangedFilesChip files={detailFileEntries} canOpen={detailFileCanOpen} onopen={openDetailFile}/></span><button class="icon-button more" aria-label={$t("common.more")} onclick={()=>actionOpen=!actionOpen}><MoreVertical size={19}/></button><button class="heading-toggle" aria-label={$t(headingCollapsed?"session.expandTitle":"session.collapseTitle")} title={$t(headingCollapsed?"session.expandTitle":"session.collapseTitle")} onclick={()=>headingCollapsed=!headingCollapsed}>{#if headingCollapsed}<ChevronDown size={18}/>{:else}<ChevronUp size={18}/>{/if}</button></div>
-        {#if !headingCollapsed}<div class="heading-expanded">{#if renameEditing}<div class="session-title-editor"><input bind:value={renameTitle} aria-label={$t("session.rename")} maxlength="100" onkeydown={renameKeydown} use:focusRename/><button type="button" class="save" aria-label={$t("common.save")} title={$t("common.save")} disabled={!renameTitle.trim()||renameSaving} onclick={saveRename}>{#if renameSaving}<LoaderCircle class="spin" size={17}/>{:else}<Check size={17}/>{/if}</button><button type="button" aria-label={$t("common.cancel")} title={$t("common.cancel")} disabled={renameSaving} onclick={cancelRename}><X size={17}/></button></div>{:else}<div class="session-title-row"><h1>{selected.title}</h1><button type="button" class="session-title-edit" aria-label={$t("session.rename")} title={$t("session.rename")} onclick={beginRename}><Pencil size={15}/></button></div>{/if}
-        <p>{selected.projectId??$t("session.unregisteredProject")} · {sourceLabel(selected.source)}{#if executionBackendLabel(selected.metadata)} · {executionBackendLabel(selected.metadata)}{/if} · {relativeTime(selected.updatedAt)}</p>
-        {#if selected.threadId}<div class="id-row"><button class="copy-id" onclick={copySelected} title={$t("session.copyThreadId")}><span>{$t("session.thread")}</span><code>{shortId(selected.threadId)}</code><Clipboard size={15}/></button></div>{/if}</div>{/if}
-        <ContextMeter provider="codex" usage={contextUsage} canCompact={Boolean(selected.ownership==="claudex-workhouse"&&selected.threadId)} busy={activeStatus(selected.status)} compacting={contextRequestBusy||Boolean(selected.metadata?.operation==="context_compaction"&&activeStatus(selected.status))} oncompact={compactContext}/>
-        {#if actionOpen}<div class="action-menu">{#if selectedOutcomeAvailable}<button onclick={showTaskOutcome}><FileText/>{$t("outcome.viewDetails")}</button>{/if}{#if selected.canMutate}<button title={$t("session.fork")} onclick={()=>{actionOpen=false;mutate("fork");}} disabled={sending}><GitBranch/>{$t("session.fork")}</button>{/if}{#if selected.taskId&&selected.ownership==="claudex-workhouse"}<button title={$t("handoff.newSessionTitle")} onclick={()=>{actionOpen=false;handoffOpen=true;}} disabled={sending}><ArrowRightLeft/>{$t("handoff.title")}</button><button title={$t(!selected.workspaceId?"assist.noWorkspace":activeStatus(selected.status)?"assist.runningTitle":"assist.title")} onclick={()=>{actionOpen=false;openAssist();}} disabled={sending||!selected.workspaceId}><Bot/>{$t("assist.chooseReviewer")}</button>{/if}{#if selected.taskId&&selected.status==="completed"&&selected.workspaceId&&selectedDeckTask()}<button title={$t("pr.title")} onclick={()=>{actionOpen=false;pullRequestOpen=true;}} disabled={sending}><GitPullRequest/>{$t("pr.action")}</button>{/if}<hr/><button onclick={showSettings}><Settings/>{$t("session.settings")}</button>{#if selected.archived}<button onclick={()=>mutate("unarchive")}><ArchiveRestore/>{$t("common.back")}</button>{:else}<button onclick={()=>mutate("archive")}><Archive/>{$t("session.archived")}</button>{/if}<hr/><button class="destructive" disabled={!capabilities.delete} onclick={()=>{deleteOpen=true;deleteAcknowledged=false;actionOpen=false}}><Trash2/>{$t("session.deletePermanent")}</button></div>{/if}
+        <div class="detail-heading-layout">
+          <div class="detail-heading-copy">
+            <div class="task-heading-top">
+              {#if headingCollapsed}<strong class="collapsed-title">{selected.title}</strong>{:else if renameEditing}<div class="session-title-editor"><input bind:value={renameTitle} aria-label={$t("session.rename")} maxlength="100" onkeydown={renameKeydown} use:focusRename/><button type="button" class="save" aria-label={$t("common.save")} title={$t("common.save")} disabled={!renameTitle.trim()||renameSaving} onclick={saveRename}>{#if renameSaving}<LoaderCircle class="spin" size={17}/>{:else}<Check size={17}/>{/if}</button><button type="button" aria-label={$t("common.cancel")} title={$t("common.cancel")} disabled={renameSaving} onclick={cancelRename}><X size={17}/></button></div>{:else}<div class="session-title-row"><h1>{selected.title}</h1><button type="button" class="session-title-edit" aria-label={$t("session.rename")} title={$t("session.rename")} onclick={beginRename}><Pencil size={14}/></button></div>{/if}
+              <SessionBadges provider="codex" status={selected.status} liveMode={liveMode} ownership={selected.ownership}/>
+            </div>
+            {#if !headingCollapsed}
+              <div class="detail-heading-meta">
+                <span class="detail-project" title={[sourceLabel(selected.source),executionBackendLabel(selected.metadata),relativeTime(selected.updatedAt)].filter(Boolean).join(" · ")}>{workspaces.find(item=>item.id===selected?.workspaceId)?.displayName??selected.projectId??$t("session.unregisteredProject")}</span>
+                {#if selected.taskId}<button type="button" class="inline-copy" onclick={()=>copy(selected!.taskId)} aria-label={$t("task.copyId")} title={`${$t("task.copyId")} · ${selected.taskId}`}>{#if !compactShell}{$t("task.label")} {/if}<code>{shortId(selected.taskId,compactShell)}</code><Clipboard size={12}/></button>{/if}
+                {#if selected.threadId}<button type="button" class="inline-copy" onclick={copySelected} aria-label={$t("session.copyThreadId")} title={`${$t("session.copyThreadId")} · ${selected.threadId}`}>{$t("session.thread")}{#if !compactShell} <code>{shortId(selected.threadId)}</code>{/if}<Clipboard size={12}/></button>{/if}
+                <ContextMeter compact={compactShell} provider="codex" usage={contextUsage} canCompact={Boolean(selected.ownership==="claudex-workhouse"&&selected.threadId)} busy={activeStatus(selected.status)} compacting={contextRequestBusy||Boolean(selected.metadata?.operation==="context_compaction"&&activeStatus(selected.status))} oncompact={compactContext}/>
+              </div>
+            {/if}
+          </div>
+          <div class="detail-heading-actions"><span class="task-heading-tools">{#if !compactShell}<ChangedFilesChip files={detailFileEntries} canOpen={detailFileCanOpen} onopen={openDetailFile}/><BillingToggle provider="codex"/>{/if}</span><button bind:this={headingActions} class="icon-button more" aria-label={$t("common.more")} onclick={()=>actionOpen=!actionOpen}><MoreVertical size={19}/></button><button class="heading-toggle" aria-label={$t(headingCollapsed?"session.expandTitle":"session.collapseTitle")} title={$t(headingCollapsed?"session.expandTitle":"session.collapseTitle")} onclick={()=>headingCollapsed=!headingCollapsed}>{#if headingCollapsed}<ChevronDown size={18}/>{:else}<ChevronUp size={18}/>{/if}</button></div>
+        </div>
+        {#if actionOpen}<div class="action-menu">
+          {#if compactShell}<ChangedFilesChip files={detailFileEntries} canOpen={detailFileCanOpen} onopen={(file)=>{actionOpen=false;openDetailFile(file);}}/><BillingToggle provider="codex"/>{/if}
+          {#if selectedOutcomeAvailable}<button onclick={showTaskOutcome}><FileText/>{$t("outcome.viewDetails")}</button>{/if}{#if selected.canMutate}<button title={$t("session.fork")} onclick={()=>{actionOpen=false;mutate("fork");}} disabled={sending}><GitBranch/>{$t("session.fork")}</button>{/if}{#if selected.taskId&&selected.ownership==="claudex-workhouse"}<button title={$t("handoff.newSessionTitle")} onclick={()=>{actionOpen=false;handoffOpen=true;}} disabled={sending}><ArrowRightLeft/>{$t("handoff.title")}</button><button title={$t(!selected.workspaceId?"assist.noWorkspace":activeStatus(selected.status)?"assist.runningTitle":"assist.title")} onclick={()=>{actionOpen=false;openAssist();}} disabled={sending||!selected.workspaceId}><Bot/>{$t("assist.chooseReviewer")}</button>{/if}{#if selected.taskId&&selected.status==="completed"&&selected.workspaceId&&selectedDeckTask()}<button title={$t("pr.title")} onclick={()=>{actionOpen=false;pullRequestOpen=true;}} disabled={sending}><GitPullRequest/>{$t("pr.action")}</button>{/if}<hr/><button onclick={()=>showSettings(headingActions)}><Settings/>{$t("session.settings")}</button>{#if selected.archived}<button onclick={()=>mutate("unarchive")}><ArchiveRestore/>{$t("common.back")}</button>{:else}<button onclick={()=>mutate("archive")}><Archive/>{$t("session.archived")}</button>{/if}<hr/><button class="destructive" disabled={!capabilities.delete} onclick={()=>{deleteOpen=true;deleteAcknowledged=false;actionOpen=false}}><Trash2/>{$t("session.deletePermanent")}</button></div>{/if}
       </section>
       {#if selected.taskId}<ApprovalPanel {api} task={{id:selected.taskId,provider:"codex",status:selected.status,executionHostId:selected.executionHostId??null,workspaceId:selected.workspaceId??null,title:selected.title}}/>{/if}
-      {#if selected.taskId}<TaskRecoveryCard {api} task={selectedOutcomeTask()} onstarted={openTaskSession}/>{/if}
-      {#if !followupStarting}<TaskOutcomeSummary {api} task={selectedOutcomeTask()} events={conversationEvents} mobileCollapsible={selected.canMutate&&selected.ownership==="claudex-workhouse"} mobileExpanded={outcomeMobileExpanded} mobileDismissed={outcomeMobileDismissed} hideOnWide onclose={()=>{outcomeMobileExpanded=false;outcomeMobileDismissed=true;}}/>{/if}
-      {#if outcomeDesktopOpen&&selectedOutcomeAvailable}<div class="outcome-in-place"><TaskOutcomeSummary {api} task={selectedOutcomeTask()} events={conversationEvents} onclose={()=>outcomeDesktopOpen=false}/></div>{/if}
+      {#if selected.taskId}<TaskRecoveryCard {api} task={selectedOutcomeTask} onstarted={openTaskSession} {sending}
+        onretry={selected.canMutate&&selected.ownership==="claudex-workhouse"&&selected.threadId&&selectedDeckTask()?.prompt
+          ?()=>mutate("messages","POST",{prompt:selectedDeckTask()!.prompt},true):null}/>{/if}
+      {#if !followupStarting}<TaskOutcomeSummary {api} task={selectedOutcomeTask} events={conversationEvents} mobileCollapsible={selected.canMutate&&selected.ownership==="claudex-workhouse"} mobileExpanded={outcomeMobileExpanded} mobileDismissed={outcomeMobileDismissed} hideOnWide onclose={()=>{outcomeMobileExpanded=false;outcomeMobileDismissed=true;}}/>{/if}
+      {#if outcomeDesktopOpen&&selectedOutcomeAvailable}<div class="outcome-in-place"><TaskOutcomeSummary {api} task={selectedOutcomeTask} events={conversationEvents} onclose={()=>outcomeDesktopOpen=false}/></div>{/if}
       {#if !events.length&&turnCursor}<button class="load-more" disabled={turnsLoading} onclick={()=>moreTurns(false)}>{$t(turnsLoading?"common.loading":"conversation.moreHistory")}</button>{/if}
-      {#if conversationEvents.length}{#key selected?.threadId??selected?.taskId??"closed"}<Conversation provider="codex" providerModel={selected?.effectiveModel??selected?.requestedModel??selected?.metadata?.model??null} events={conversationEvents} request={selected?.preview??""} requestTimestamp={selected?.createdAt??null} responseTimestamp={selected?.updatedAt??null} busy={followupStarting||["pending","queued","running","waiting"].includes(selected?.status??"")&&liveMode!=="History"} liveMode={followupStarting?"Delayed":liveMode} rootThreadId={selected?.threadId??null} {providerQuota} persistedOutputUsage={selectedOutcomeTask()?.metadata?.outputUsage} {scrollAutoSwitch} onScrollDirection={handleConversationScroll} onRevealChrome={()=>applyChromePhase("tap")} onScrollActivity={(top,distance,userInitiated)=>{return userInitiated?applyChromePhase("scrolling",top,distance):updateChromeDistance(distance,top);}} runningHistoryVisible={Boolean(activeStatus(selected?.status??"")&&selected?.threadId)} runningHistoryExpanded={showRunningHistory} runningHistoryLoading={turnsLoading} ontogglerunninghistory={toggleRunningHistory} workspaceId={selected?.workspaceId??null} workspacePath={selected?conversationWorkspacePath(selected):null} executionHostId={selected?.executionHostId??"local"} workspaceTargets={workspaces} sourceTaskId={selected?.taskId??null} onopenfile={(file)=>onOpenFile?.({...file,workspaceId:file.workspaceId??selected?.workspaceId})} onviewoutcome={selectedOutcomeAvailable?showTaskOutcome:null}/>{/key}
+      {#if conversationEvents.length||activeStatus(selected.status)}{#key selected?.threadId??selected?.taskId??"closed"}<Conversation taskFailed={selected?.status==="failed"} provider="codex" providerModel={selected?.effectiveModel??selected?.requestedModel??selected?.metadata?.model??null} events={conversationEvents} request={selected?.preview??""} requestTimestamp={selected?.createdAt??null} responseTimestamp={selected?.updatedAt??null} busy={followupStarting||["pending","queued","running","waiting"].includes(selected?.status??"")&&liveMode!=="History"} liveMode={followupStarting?"Delayed":liveMode} rootThreadId={selected?.threadId??null} {providerQuota} persistedOutputUsage={selectedOutcomeTask?.metadata?.outputUsage} {scrollAutoSwitch} onScrollDirection={handleConversationScroll} onRevealChrome={()=>applyChromePhase("tap")} onScrollActivity={(top,distance,userInitiated)=>{return userInitiated?applyChromePhase("scrolling",top,distance):updateChromeDistance(distance,top);}} runningHistoryVisible={Boolean(activeStatus(selected?.status??"")&&selected?.threadId)} runningHistoryExpanded={showRunningHistory} runningHistoryLoading={turnsLoading} ontogglerunninghistory={toggleRunningHistory} workspaceId={selected?.workspaceId??null} workspacePath={selected?conversationWorkspacePath(selected):null} executionHostId={selected?.executionHostId??"local"} workspaceTargets={workspaces} sourceTaskId={selected?.taskId??null} onopenfile={(file)=>onOpenFile?.({...file,workspaceId:file.workspaceId??selected?.workspaceId})} onviewoutcome={selectedOutcomeAvailable?showTaskOutcome:null}/>{/key}
       {:else}<div class="session-empty">{$t("conversation.empty")}</div>{/if}
       {#if selectedAssistId}<CollaborationTimeline collaborationId={selectedAssistId} {api} {codexAvatar} quotaByProvider={{codex:providerQuota}} {enterToSend} embedded onopen={(task)=>onOpenTask?.(task)} onclose={()=>selectedAssistId=null}/>{/if}
       <div class="bottom-chrome-drawer" inert={bottomChromeHidden} use:chromeSlide>
-      <div bind:this={sessionMenu} class="session-actions-sheet" popover="manual" role="menu" aria-label={$t("nav.moreActions")} style={sessionMenuStyle} use:dismissOnOutside={{onDismiss:closeSessionMenu,triggerSelector:'[data-popup-trigger="codex-session-actions"]'}}>
-        {#if selected.canMutate}<button title={$t("session.fork")} onclick={()=>runAndCloseSessionMenu(()=>mutate("fork"))} disabled={sending}><GitBranch size={19}/><span>{$t("session.fork")}</span></button>{/if}
-        {#if selected.taskId&&selected.ownership==="claudex-workhouse"}<button title={$t("handoff.newSessionTitle")} onclick={()=>runAndCloseSessionMenu(()=>handoffOpen=true)} disabled={sending}><ArrowRightLeft size={19}/><span>{$t("handoff.title")}</span></button>{/if}
-        {#if selected.taskId&&selected.ownership==="claudex-workhouse"}<button title={$t(!selected.workspaceId?"assist.noWorkspace":activeStatus(selected.status)?"assist.runningTitle":"assist.title")} onclick={()=>runAndCloseSessionMenu(openAssist)} disabled={sending||!selected.workspaceId}><Bot size={18}/><span>{$t("assist.chooseReviewer")}</span></button>{/if}
-        {#if selected.taskId&&selected.status==="completed"&&selected.workspaceId&&selectedDeckTask()}<button title={$t("pr.title")} onclick={()=>runAndCloseSessionMenu(()=>pullRequestOpen=true)} disabled={sending}><GitPullRequest size={18}/><span>{$t("pr.action")}</span></button>{/if}
-      </div>
       {#if selected.taskId&&selected.threadId&&selected.ownership==="claudex-workhouse"}<MessageQueue bind:this={messageQueueRef} {api} provider="codex" taskId={selected.taskId} threadId={selected.threadId} active={activeStatus(selected.status)} onstarted={queuedTaskStarted}/>{/if}
       {#if selected.taskId}<UserInputPanel {api} task={{id:selected.taskId,provider:"codex",title:selected.title,status:selected.status}}/>{/if}
-      {#if selected.canMutate&&selected.ownership==="claudex-workhouse"}<form class="composer with-attach" inert={bottomChromeHidden} onsubmit={(e)=>{e.preventDefault();sendFollowup()}}><div class="chat-settings-bar"><div class="chat-settings-scroll"><WorkModeChips provider="codex" value={workModeOf("codex",selected.permissionProfile,selected.metadata)} disabled={sending} onchange={quickSetWorkMode}/><AutomationLevelChips provider="codex" value={automationLevelOf(selected.permissionProfile,selected.metadata)} disabled={sending} onchange={quickSetAutomation}/><button type="button" class="setting-summary tap" onclick={showSettings} title={$t("session.changeModelPermission")} aria-label={$t("session.modelPermissionSettings")}><Settings size={16}/><span>{selected.requestedModel??$t("session.modelUnknown")}</span><span>{effortLabel(selected.requestedReasoningEffort??"medium")}</span><span>{selected.requestedServiceTier==="priority"?"Fast":"Standard"}</span><span>{automationLevelLabel(automationLevelOf(selected.permissionProfile,selected.metadata))}</span></button></div><button type="button" class="mobile-controls-toggle" data-popup-trigger="codex-session-actions" bind:this={sessionMenuTrigger} aria-haspopup="menu" aria-expanded={sessionMenuOpen} aria-label={$t("nav.moreActions")} title={$t("nav.moreActions")} onclick={toggleSessionMenu}><MoreVertical size={15}/></button></div><AttachBar bind:this={msgAttachRef} bind:attachments={msgAttachments} disabled={sending}/><div class="composer-input" class:with-outcome={!followupStarting&&!outcomeMobileDismissed&&["completed","failed"].includes(selected.status)&&hasTaskOutcomeDetails(taskOutcomeSummary(selectedOutcomeTask(),conversationEvents))}><textarea bind:value={followup} placeholder={$t(activeStatus(selected.status)?"conversation.followupQueuedPlaceholder":"conversation.threadFollowupPlaceholder")} rows="1" maxlength="20000" onkeydown={submitFollowupKey} onpaste={(event)=>void msgAttachRef?.handlePaste(event)}></textarea>{#if !followupStarting&&!outcomeMobileDismissed&&["completed","failed"].includes(selected.status)&&hasTaskOutcomeDetails(taskOutcomeSummary(selectedOutcomeTask(),conversationEvents))}<button type="button" class="outcome-badge" class:failed={selected.status==="failed"} aria-expanded={outcomeMobileExpanded} aria-controls="mobile-task-outcome" aria-label={$t(outcomeMobileExpanded?"outcome.hide":"outcome.show")} title={$t(outcomeMobileExpanded?"outcome.hide":"outcome.show")} onclick={()=>{if(outcomeMobileExpanded){outcomeMobileExpanded=false;outcomeMobileDismissed=true;}else outcomeMobileExpanded=true;}}>{#if selected.status==="failed"}<CircleAlert size={14}/>{:else}<FileText size={14}/>{/if}<span>{$t(selected.status==="failed"?"outcome.badgeFailed":"outcome.badgeSummary")}</span>{#if outcomeMobileExpanded}<ChevronDown size={13}/>{:else}<ChevronUp size={13}/>{/if}</button>{/if}</div>{#if selected.canStop&&activeStatus(selected.status)&&!followup.trim()&&!msgAttachments.length}<button type="button" class="send stop" aria-label={$t("common.stop")} title={$t("common.stop")} onclick={stop} disabled={sending}><Square size={19}/></button>{:else}<button class="send" aria-label={$t(activeStatus(selected.status)?"conversation.queueSend":"common.send")} title={$t(activeStatus(selected.status)?"conversation.queueSend":"common.send")} disabled={(!followup.trim()&&!msgAttachments.length)||sending}><Send/></button>{/if}</form>
+      {#if selected.canMutate&&selected.ownership==="claudex-workhouse"}
+        <SharedComposer id="codex-thread-composer" inert={bottomChromeHidden}
+          model={compactModelLabel(selected.requestedModel,[...modelOptions,...(catalog?.models??[])],$t("common.default"),selected.effectiveModel??selected.metadata?.model)}
+          effort={selected.requestedReasoningEffort?effortLabel(selected.requestedReasoningEffort):""}
+          permission={automationLevelOf(selected.permissionProfile,selected.metadata)} running={activeStatus(selected.status)}
+          hasDraft={Boolean(followup.trim()||msgAttachments.length)} busy={sending} canStop={Boolean(selected.canStop)}
+          canQueue={Boolean(selected.taskId&&selected.threadId)} canSend={!activeStatus(selected.status)} canPlan={!activeStatus(selected.status)}
+          shortcut={enterToSend?"Enter":""} shortcutAction={activeStatus(selected.status)?"queue":workModeOf("codex",selected.permissionProfile,selected.metadata)} onsettings={showSettings} onsend={sendFollowup} onmode={sendInMode} onqueue={queueFollowup} onstop={stop}>
+          {#snippet input()}{#if selected}<div class="composer-input" class:with-outcome={!outcomeMobileDismissed&&selectedOutcomeAvailable}><textarea bind:value={followup} placeholder={$t(activeStatus(selected.status)?"conversation.followupQueuedPlaceholder":"conversation.threadFollowupPlaceholder")} rows="1" maxlength="20000" onkeydown={submitFollowupKey} onpaste={(event)=>void msgAttachRef?.handlePaste(event)}></textarea>{#if !outcomeMobileDismissed&&selectedOutcomeAvailable}<button type="button" class="outcome-badge" class:failed={selected.status==="failed"} aria-expanded={outcomeMobileExpanded} aria-controls="mobile-task-outcome" aria-label={$t(outcomeMobileExpanded?"outcome.hide":"outcome.show")} title={$t(outcomeMobileExpanded?"outcome.hide":"outcome.show")} onclick={()=>{if(outcomeMobileExpanded){outcomeMobileExpanded=false;outcomeMobileDismissed=true;}else outcomeMobileExpanded=true;}}>{#if selected.status==="failed"}<CircleAlert size={14}/>{:else}<FileText size={14}/>{/if}<span>{$t(selected.status==="failed"?"outcome.badgeFailed":"outcome.badgeSummary")}</span>{#if outcomeMobileExpanded}<ChevronDown size={13}/>{:else}<ChevronUp size={13}/>{/if}</button>{/if}</div>{/if}{/snippet}
+          {#snippet attach()}<AttachBar mobileMenuId="thread-attach-menu" bind:this={msgAttachRef} bind:attachments={msgAttachments} disabled={sending}/>{/snippet}
+        </SharedComposer>
       {:else if selected.canMutate&&selected.taskId}<div class="external-control-card"><span><strong>{$t(selected.controlState==="follow"?"session.following":"session.history")}</strong><small>{$t("session.externalOwnershipBody")}</small></span><div><button onclick={toggleFollow}>{$t(selected.controlState==="follow"?"session.stopFollowing":"session.followSafely")}</button><button class="primary" disabled={!terminalStatus(selected.status)} onclick={takeControl}>{$t("session.takeControl")}</button></div>{#if !terminalStatus(selected.status)}<small>{$t("session.takeControlAfterExit")}</small>{/if}</div>
       {:else if locationRecoveryLoading&&selected.ownership==="claudex-workhouse"}<p class="composer-unavailable checking"><LoaderCircle class="spin" size={16}/>{$t("status.checking")}</p>
       {:else}<div class="chat-settings-bar orphan"><button type="button" class="setting-summary tap" disabled title={$t("session.changeModelPermission")} aria-label={$t("session.modelPermissionSettings")}><Settings size={16}/><span>{selected.requestedModel??$t("session.modelUnknown")}</span><span>{effortLabel(selected.requestedReasoningEffort??"medium")}</span><span>{selected.requestedServiceTier==="priority"?"Fast":"Standard"}</span><span>{permLabel(selected.permissionProfile??":workspace")}</span></button></div><p class="composer-unavailable">{$t("session.workspaceUnavailableFollowup")}</p>{/if}
@@ -431,15 +493,27 @@
   </main>
 {/if}
 
-{#if settingsOpen}<div class="modal-backdrop"><div class="modal" role="dialog" aria-modal="true"><header><h2>{$t("session.settings")}</h2><button class="icon-button" aria-label={$t("a11y.closeDialog")} onclick={()=>settingsOpen=false}>×</button></header>
-  <label>{$t("workMode.label")}<WorkModeChips provider="codex" value={selectedWorkMode} onchange={(mode)=>{selectedWorkMode=mode;if(mode==="plan"){selectedAutomation="read";selectedPermission=":read-only";}}}/></label>
-  <label>{$t("permission.level")}<AutomationLevelChips provider="codex" value={selectedAutomation} onchange={(level)=>{selectedAutomation=level;selectedPermission=permissionForAutomation("codex",level);dangerConfirmed=level==="full"&&dangerAcknowledged;}}/></label>
-  {#if selectedAutomation==="full"&&!dangerAcknowledged}<label class="danger-confirm"><input type="checkbox" bind:checked={dangerConfirmed} onchange={()=>dangerConfirmed&&recordDangerAcknowledgement()}/>{$t("permission.fullAccessAcknowledge")}</label>{/if}
-  <SessionSettingsFields provider="codex" models={selectableModels()} permissions={catalog.permissions??[]} bind:model={selectedModel} bind:effort={selectedEffort} bind:tier={selectedTier} bind:permission={selectedPermission} bind:danger={dangerConfirmed} showPermission={false}/>
-  <fieldset class="workspace-choice"><legend>{$t("workspace.nextRequest")}</legend><div class="workspace-choice-grid">{#each hostLocations() as workspace}<button type="button" class:active={selectedWorkspace===workspace.id} onclick={()=>{selectedProject=workspace.projectId;selectedWorkspace=workspace.id;}}><strong>{projectName(workspace.projectId)}</strong><small>{workspace.canonicalPath}</small></button>{/each}</div>{#if !hostLocations().length}<small class="field-warning">{$t("workspace.noRegistered")}</small>{/if}</fieldset>
-  {#if activeStatus(selected?.status??"")}<small class="field-warning">{$t("workspace.activeRequestUnchanged")}</small>{:else}<small>{$t("workspace.resumeNextRequest")}</small>{/if}
-  <button class="primary" onclick={saveSettings} disabled={!selectedWorkspace||(selectedPermission===":danger-full-access"&&!dangerConfirmed)}>{$t("workspace.applyNextRequest")}</button>
-</div></div>{/if}
+{#if settingsOpen&&selected}
+  <ComposerSettings provider="codex" title={$t("session.settings")} anchor={settingsAnchor} onclose={()=>settingsOpen=false}>
+    <SessionSettingsFields composer provider="codex" models={selectableModels()} permissions={catalog?.permissions??[]} bind:model={selectedModel} bind:effort={selectedEffort} bind:tier={selectedTier} bind:permission={selectedPermission} bind:danger={dangerConfirmed} showPermission={false}/>
+    <div class="composer-field"><strong>{$t("workMode.label")}</strong><WorkModeChips inline provider="codex" value={selectedWorkMode} onchange={(mode)=>{selectedWorkMode=mode;if(mode==="plan"){selectedAutomation="read";selectedPermission=":read-only";}}}/></div>
+    <div class="composer-field"><strong>{$t("permission.level")}</strong><AutomationLevelChips inline provider="codex" value={selectedAutomation} onchange={(level)=>{selectedAutomation=level;selectedPermission=permissionForAutomation("codex",level);dangerConfirmed=level==="full"&&dangerAcknowledged;}}/></div>
+    {#if selectedAutomation==="full"}
+      <div class="composer-danger"><strong>{$t("permission.fullAccess")}</strong>
+        <small>{$t("permission.unrestrictedDescription")}</small>
+        <label class="danger-confirm"><input type="checkbox" bind:checked={dangerConfirmed} disabled={dangerAcknowledged} onchange={()=>dangerConfirmed&&recordDangerAcknowledgement()}/>{$t("permission.fullAccessAcknowledge")}</label>
+      </div>
+    {/if}
+    <label class="composer-field"><strong>{$t("workspace.nextRequest")}</strong>
+      <select aria-label={$t("workspace.nextRequest")} bind:value={selectedWorkspace} onchange={event=>{const workspace=hostLocations().find(item=>item.id===event.currentTarget.value);if(workspace)selectedProject=workspace.projectId;}}>
+        {#each hostLocations() as workspace}<option value={workspace.id}>{projectName(workspace.projectId)} · {workspace.canonicalPath}</option>{/each}
+      </select>
+    </label>
+    {#if !hostLocations().length}<small class="field-warning">{$t("workspace.noRegistered")}</small>{/if}
+    <footer class="composer-settings-footer"><small class:field-warning={activeStatus(selected.status)}>{$t(activeStatus(selected.status)?"workspace.activeRequestUnchanged":"workspace.resumeNextRequest")}</small>
+    <button class="primary" onclick={saveSettings} disabled={sending||!selectedWorkspace||(selectedPermission===":danger-full-access"&&!dangerConfirmed)}>{$t("workspace.applyNextRequest")}</button></footer>
+  </ComposerSettings>
+{/if}
 {#if deleteOpen&&selected}<div class="modal-backdrop"><div class="modal delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="codex-delete-title"><header><h2 id="codex-delete-title">{$t("session.deleteCodexTitle")}</h2><button class="icon-button" aria-label={$t("a11y.closeDialog")} onclick={()=>deleteOpen=false}>×</button></header><p><strong>{selected.title}</strong></p><p>{$t("session.deleteBody")}</p><p><strong>{$t("session.deleteFilesWarning")}</strong></p><label class="delete-check"><input type="checkbox" bind:checked={deleteAcknowledged}/>{$t("session.deleteAcknowledge")}</label><div class="delete-actions"><button onclick={()=>deleteOpen=false}>{$t("common.cancel")}</button><button class="destructive" onclick={permanentlyDelete} disabled={sending||!deleteAcknowledged}>{$t("session.deletePermanent")}</button></div></div></div>{/if}
 {#if bulkDeleteOpen}<div class="modal-backdrop"><div class="modal delete-dialog bulk-delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="codex-bulk-delete-title" aria-busy={bulkDeleting}><header><h2 id="codex-bulk-delete-title">{$t("bulk.deleteCodexTitle",{count:bulkSelected.size})}</h2><button class="icon-button" aria-label={$t("a11y.closeDialog")} onclick={closeBulkDelete} disabled={bulkDeleting}>×</button></header><ul class="bulk-delete-list">{#each selectedBulkSessions().slice(0,5) as item}<li>{item.title||$t("session.untitled")}</li>{/each}{#if bulkSelected.size>5}<li>{$t("bulk.moreCount",{count:bulkSelected.size-5})}</li>{/if}</ul><p>{$t("bulk.deleteBody")}</p><p><strong>{$t("session.deleteFilesWarning")}</strong></p>{#if bulkDeleting}<p class="bulk-delete-progress"><LoaderCircle class="spin" size={18}/>{bulkProgress}</p>{/if}<label class="delete-check"><input type="checkbox" bind:checked={bulkAcknowledged} disabled={bulkDeleting}/>{$t("bulk.deleteAcknowledge")}</label><div class="delete-actions"><button onclick={closeBulkDelete} disabled={bulkDeleting}>{$t("common.cancel")}</button><button class="destructive" onclick={permanentlyDeleteBulk} disabled={bulkDeleting||!bulkAcknowledged}>{bulkDeleting?bulkProgress:$t("bulk.deleteCount",{count:bulkSelected.size})}</button></div></div></div>{/if}
 {#if assistOpen&&selected}<div class="modal-backdrop" role="presentation" onclick={(event)=>event.target===event.currentTarget&&(assistOpen=false)}><div class="modal" role="dialog" aria-modal="true" aria-labelledby="codex-assist-title"><header><h2 id="codex-assist-title">{$t("assist.dialogTitle")}</h2><button class="icon-button" aria-label={$t("a11y.closeDialog")} onclick={()=>assistOpen=false}><X size={20}/></button></header><p class="assist-note">{$t(activeStatus(selected.status)?"assist.runningBody":"assist.body")}</p><ProviderExecutionPicker {api} sourceProvider="codex" hostId={selected.executionHostId??"local"} selectionKey="assist" bind:provider={assistTargetProvider} bind:model={assistTargetModel} bind:effort={assistTargetEffort} bind:tier={assistTargetTier}/><label>{$t("assist.request")}<textarea bind:value={assistPrompt} rows="7" maxlength="20000"></textarea></label><button class="primary" onclick={createAssist} disabled={!assistTargetModel||!assistPrompt.trim()||!assistSourceContent.trim()||sending}>{$t(sending?"assist.requesting":"assist.start")}</button></div></div>{/if}

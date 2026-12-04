@@ -111,8 +111,19 @@ type RegistryEntry={
   agentEvents:AgentEvent[];
   rootThreadId:string|null;
   subscribers:number;
+  publishTimer?:ReturnType<typeof setTimeout>;
 };
 const registry=new Map<string,RegistryEntry>();
+
+// A stream replay delivers hundreds of events inside one browser task. Every
+// store notification re-runs each subscriber (the avatar dock re-arranges and
+// re-measures), so notifying per event froze the page for over a second when
+// a running session was opened. entry.value stays current synchronously;
+// subscribers hear the settled value once per burst.
+function publish(entry:RegistryEntry){
+  if(!entry.subscribers||entry.publishTimer!==undefined)return;
+  entry.publishTimer=setTimeout(()=>{entry.publishTimer=undefined;entry.store.set(entry.value);},0);
+}
 const registryKey=(provider:TaskStreamProvider,taskId:string)=>`${provider}:${taskId}`;
 const eventKey=(event:AgentEvent)=>String(event.eventId??`${event.sequence??""}:${event.itemId??""}:${event.type}:${event.timestamp??""}:${event.content.slice(0,48)}`);
 const itemKey=(event:AgentEvent)=>String(event.itemId??event.metadata?.itemId??event.eventId??event.sequence??eventKey(event));
@@ -139,7 +150,7 @@ const decisionFrom=(event:AgentEvent):TaskDecisionSummary|undefined=>{
   return{id:String(event.metadata?.requestId??event.itemId??event.eventId??"decision"),title:String(questions[0]?.question??event.content),description:String(event.content??""),questions:questions.map((item,index)=>({id:String(item.id??index),header:String(item.header??""),question:String(item.question??""),options:Array.isArray(item.options)?item.options.map((option:any)=>({label:String(option.label??option.value??""),description:typeof option.description==="string"?option.description:undefined})):[]})),createdAt:eventAt(event,Date.now())};
 };
 
-function entryFor(provider:TaskStreamProvider,taskId:string,lastEventAt=0,status?:string,startedAt?:number,rootThreadId:string|null=null){
+function entryFor(provider:TaskStreamProvider,taskId:string,lastEventAt=0,status?:string,startedAt?:number,rootThreadId:string|null=null):RegistryEntry{
   const key=registryKey(provider,taskId),existing=registry.get(key);
   if(existing){if(rootThreadId&&!existing.rootThreadId)existing.rootThreadId=rootThreadId;return existing;}
   const value=initialTaskLiveness(lastEventAt,taskId,status,startedAt),entry={provider,store:writable(value),value,seen:new Set<string>(),commands:new Set<string>(),files:new Set<string>(),tools:new Set<string>(),leases:new Map(),agentEvents:[] as AgentEvent[],rootThreadId,subscribers:0};
@@ -226,7 +237,7 @@ function applyEvent(entry:RegistryEntry,event:AgentEvent,now=Date.now()){
       ?{...entry.value.pendingDecision,resolvedAt:at,selectedOption:String(event.content??event.metadata?.selectedOption??"").trim()||undefined}
       :entry.value.resolvedDecision
   };
-  entry.value=next;entry.store.set(next);
+  entry.value=next;publish(entry);
 }
 
 export function deriveTaskLiveness(
@@ -284,7 +295,7 @@ export function subscribeTaskLiveness(options:{
     active=false;
     stopStore();stopStream();
     entry.subscribers=Math.max(0,entry.subscribers-1);
-    if(!entry.subscribers)registry.delete(registryKey(options.provider,options.taskId));
+    if(!entry.subscribers){if(entry.publishTimer!==undefined)clearTimeout(entry.publishTimer);entry.publishTimer=undefined;registry.delete(registryKey(options.provider,options.taskId));}
   };
 }
 

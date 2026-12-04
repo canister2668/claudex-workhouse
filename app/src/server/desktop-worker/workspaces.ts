@@ -5,7 +5,6 @@ import { runCommand } from "../process.js";
 import type { WorkerConfig, WorkerRoot, WorkerWorkspace } from "./config.js";
 import { cloneGitRepository, createGithubPullRequest, executeGitOperation, gitBranches, gitDiff as coreGitDiff, githubPullRequestPreview, gitLog, gitStatus as coreGitStatus, validateGitRemoteUrl } from "../git-core.js";
 import { decodeEditableText, resolveWorkspaceTextPath, writeEditableTextFile } from "../workspace-file-edit.js";
-import { formatByteLimit, MAX_WORKSPACE_DOWNLOAD_BYTES } from "../workspace-limits.js";
 
 function inside(root:string,target:string){const relative=path.relative(root,target);return relative===""||(!relative.startsWith(`..${path.sep}`)&&relative!==".."&&!path.isAbsolute(relative));}
 function linuxMountPoints(){if(process.platform!=="linux")return new Set<string>();try{return new Set(fs.readFileSync("/proc/self/mountinfo","utf8").split("\n").map(line=>line.split(" ")[4]).filter(Boolean).map(value=>path.resolve(value!.replace(/\\040/g," ").replace(/\\011/g,"\t").replace(/\\134/g,"\\"))));}catch{return new Set<string>();}}
@@ -99,7 +98,6 @@ export function resolveWorkerWorkspaceDownload(config:WorkerConfig,workspaceId:s
   if(!requested||requested.includes("\0")||path.isAbsolute(requested))throw Object.assign(new Error("A relative workspace file path is required."),{code:"INVALID_WORKSPACE_FILE_PATH"});
   const real=safeWorkspaceEntry(found.real,requested),stat=fs.statSync(real);
   if(!stat.isFile())throw Object.assign(new Error("Download target must be a file."),{code:"WORKSPACE_FILE_EXPECTED"});
-  if(stat.size>MAX_WORKSPACE_DOWNLOAD_BYTES)throw Object.assign(new Error(`Download file exceeds the ${formatByteLimit(MAX_WORKSPACE_DOWNLOAD_BYTES)} limit.`),{code:"WORKSPACE_DOWNLOAD_TOO_LARGE"});
   fs.accessSync(real,fs.constants.R_OK);
   return{real,relativePath:path.relative(found.real,real)||path.basename(real),name:path.basename(real),size:stat.size,modifiedAt:stat.mtime.toISOString(),device:stat.dev,inode:stat.ino};
 }

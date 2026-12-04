@@ -58,6 +58,11 @@ pnpm test
 pnpm build
 ```
 
+The live server shares this NAS with every build and test run, and its SQLite
+worker misses its watchdogs when the host is saturated. Run builds, `tsc`, and
+test suites under `nice -n 19` (`ionice` is not installed). Copy the live
+database only through the snapshot/maintenance path, never in ad-hoc loops.
+
 Use targeted tests while iterating. Before declaring a broad runtime change
 complete, run the applicable full checks above unless the user narrows the
 validation scope. Record failures and distinguish pre-existing failures from
@@ -234,9 +239,59 @@ profiles do not receive the delegation/instruction allowlist. MCP server-side
 ownership, access and workspace-instruction edit checks remain authoritative.
 
 The model catalog itself comes from the live Vertex publisher list, so a model
-Google adds to Vertex appears in the picker without a Workhouse change. The CLI
-has no self-updater; a new Gemini CLI release is picked up by re-running
-`scripts/install-gemini-cli.mjs`.
+Google adds to Vertex appears in the picker without a Workhouse change.
+
+The CLI has no self-updater. Workhouse's runtime update coordinator tracks it
+as the `gemini-cli` runtime (automatic updates on by default, toggled on the
+Gemini provider's runtime tab). `gemini-cli-update.ts` installs the npm
+`latest` release into `runtime/gemini-cli.staging`, runs the preload's seam
+patch against every bundle file reachable from `gemini.js`, and only then
+swaps it in, keeping the old install as `runtime/gemini-cli.previous`. A
+release that fails the seam check is recorded in
+`runtime/gemini-cli.rejected.json` and is not retried until a newer version
+appears; it needs an adapter review in `gemini-cli-wire.ts`. The swap waits
+while any managed Gemini CLI process is running. Manual installs still use
+`scripts/install-gemini-cli.mjs`, which does not run the seam check.
+
+## Antigravity CLI runtime (Gemini consumer backend)
+
+`runtime/bin/agy` is a managed runtime (`antigravity` in the runtime update
+coordinator, automatic updates on by default). `antigravity-cli-update.ts`
+reads the stable version from the CLI's updater service and runs `agy update`
+with a dedicated home (`runtime/agy-updater-home`), never the signed-in
+`data/provider-auth/antigravity-home`. The updater swaps the binary in place
+and leaves `agy.<n>.old`, which Workhouse removes afterwards; running tasks
+keep their inode. A `CLAUDEX_WORKHOUSE_ANTIGRAVITY_BINARY` override or a PATH
+install is reported as external and never updated.
+
+From 1.4.4, `agy models` prints `<id>\t<display name>`; the catalog parser
+splits it. A tab in a stored id once failed the global catalog schema and the
+malformed fallback cut every provider's enabled models to one;
+`repairStoredGlobalModelSettings` now repairs such rows before validation.
+
+Account limits for the consumer backend come from `antigravity-quota.ts`: it
+reads the CLI's stored OAuth token and queries both
+`POST daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary` /
+`retrieveUserQuota` (the host `agy` 1.5 actually uses for inference and live
+Gemini 4 5-hour + weekly metering) and
+`GET aicode.googleapis.com/v1alpha:fetchQuotaStatus`, merging the active
+buckets and falling back to `cloudcode-pa.googleapis.com/v1internal` only if
+both fail. Requests must carry a CLI-versioned
+`User-Agent: antigravity/cli/<version>` (at least `1.5.0`; Workhouse reads the
+installed `agy --version` and caches it by binary stat). Without an
+`antigravity` user agent the service answers 403 "valid license"; with bare
+`antigravity` or `< 1.5.0`, `daily-cloudcode-pa` omits the Gemini 4 models and
+the "Gemini Models" 5-hour + weekly summary group, leaving only the third-party
+"Claude and GPT models" group. Measured 2026-12-01 with
+`antigravity/cli/1.5.21`: `daily-cloudcode-pa` returns live `gemini-5h` and
+`gemini-weekly` buckets matching `agy /quota` alongside the third-party model
+pool, while `aicode.googleapis.com` and non-daily `cloudcode-pa.googleapis.com`
+leave the Gemini group at 100% remaining with rolling `now + 5h` / `now + 7d`
+timestamps. Merging keeps the live Gemini 5-hour and weekly bars, omits an
+untouched 0% `aicode` Gemini weekly bar when only a 5-hour bar is available
+from `daily-cloudcode-pa`, and preserves third-party model pools (Claude/GPT).
+A stale or 401-rejected token is renewed by running `agy models` first. The
+token is never logged.
 
 ## Completion report
 

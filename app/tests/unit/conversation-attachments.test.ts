@@ -25,7 +25,7 @@ describe("conversation attachment allowance",()=>{
   });
 
   it("caps the list and never repeats a file",()=>{
-    const prompt=Array.from({length:20},(_,index)=>`- ${upload(`0000000${index%10}-file${index}.png`)} (file)`).join("\n");
+    const prompt=Array.from({length:400},(_,index)=>`- ${upload(`0000000${index%10}-file${index%250}.png`)} (file)`).join("\n");
     const found=conversationAttachmentPaths(prompt,UPLOADS);
     expect(found.length).toBe(MAX_CONVERSATION_ATTACHMENTS);
     expect(new Set(found).size).toBe(found.length);

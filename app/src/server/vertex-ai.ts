@@ -45,10 +45,12 @@ export async function vertexAccessToken(settings:AntigravityExecutionSettings){
   return value.access_token as string;
 }
 
-function apiHost(settings:AntigravityExecutionSettings){return settings.vertex.location==="global"?"aiplatform.googleapis.com":`${settings.vertex.location}-aiplatform.googleapis.com`;}
+/** `global` and the `us`/`eu` multi-regions use dedicated hosts; every other value is a single region. */
+export function vertexApiHost(location:string){return location==="global"?"aiplatform.googleapis.com":location==="us"||location==="eu"?`aiplatform.${location}.rep.googleapis.com`:`${location}-aiplatform.googleapis.com`;}
+function apiHost(settings:AntigravityExecutionSettings){return vertexApiHost(settings.vertex.location);}
 
 function endpoint(settings:AntigravityExecutionSettings,model:string,method:"countTokens"|"streamGenerateContent"){
-  const location=settings.vertex.location,host=location==="global"?"aiplatform.googleapis.com":`${location}-aiplatform.googleapis.com`;
+  const location=settings.vertex.location,host=vertexApiHost(location);
   return`https://${host}/v1/projects/${encodeURIComponent(settings.vertex.projectId)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(model)}:${method}${method==="streamGenerateContent"?"?alt=sse":""}`;
 }
 

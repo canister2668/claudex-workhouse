@@ -6,13 +6,16 @@ const task=(id:string,threadId:string)=>({id,provider:"codex",threadId,title:`ol
 describe("session title persistence",()=>{
   it("renames every task turn and the Codex thread cache",async()=>{
     const writtenTasks:any[]=[],thread={threadId:"thread",title:"old",metadata:{workspaceId:"workspace"}},db={
-      listProviderTasks:vi.fn().mockResolvedValue([task("one","thread"),task("two","thread"),task("other","other")]),
+      listThreadTasks:vi.fn().mockResolvedValue([task("one","thread"),task("two","thread")]),
+      getTask:vi.fn(),
       getCodexThread:vi.fn().mockResolvedValue(thread),
       upsertTask:vi.fn(async(value:any)=>{writtenTasks.push(value);return value;}),
       upsertCodexThread:vi.fn(async(value:any)=>value)
     };
     const result=await renameSessionTitle(db as any,"codex","thread","My session");
     expect(result.tasks.map(item=>item.id)).toEqual(["one","two"]);
+    expect(db.listThreadTasks).toHaveBeenCalledWith("codex","thread");
+    expect(db.getTask).not.toHaveBeenCalled();
     expect(writtenTasks).toEqual([
       expect.objectContaining({id:"one",title:"My session",metadata:{turn:"one",customTitle:"My session"}}),
       expect.objectContaining({id:"two",title:"My session",metadata:{turn:"two",customTitle:"My session"}})
@@ -21,8 +24,9 @@ describe("session title persistence",()=>{
   });
 
   it("renames a task without a confirmed thread ID",async()=>{
-    const source=task("task-only",""),db={
-      listProviderTasks:vi.fn().mockResolvedValue([source]),
+    const source={...task("task-only",""),provider:"claude"},db={
+      listThreadTasks:vi.fn().mockResolvedValue([]),
+      getTask:vi.fn().mockResolvedValue(source),
       getCodexThread:vi.fn().mockResolvedValue(null),
       upsertTask:vi.fn(async(value:any)=>value),
       upsertCodexThread:vi.fn()

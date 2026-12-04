@@ -25,7 +25,37 @@ Current week (Fable)
     expect(parsed.five_hour.reset_label).toBe("11:30pm (Asia/Seoul)");
     expect(parsed.seven_day.utilization).toBe(30);
     expect(parsed.seven_day.reset_label).toBe("Jul 16, 9:59pm (Asia/Seoul)");
+    expect(parsed.model_weeks).toEqual([{label:"Fable",utilization:34,resets_at:null,reset_label:null}]);
     expect(JSON.stringify(parsed)).not.toContain("user@example.com");
+  });
+
+  it("reads every per-model weekly window with its own reset",()=>{
+    const fixture=`Current session
+5% used
+Current week (all models)
+40% used
+Resets Jul 16, 9:59pm (Asia/Seoul)
+Current week (Fable)
+100% used
+Resets Jul 17, 1am (Asia/Seoul)
+Current week (Sonnet only)
+8% used
+Resets Jul 18, 2pm (Asia/Seoul)
+What's contributing to your limits`;
+    const parsed=JSON.parse(execFileSync("python3",[helper,"parse"],{input:fixture,encoding:"utf8"}));
+    expect(parsed.seven_day.utilization).toBe(40);
+    expect(parsed.model_weeks).toEqual([
+      {label:"Fable",utilization:100,resets_at:null,reset_label:"Jul 17, 1am (Asia/Seoul)"},
+      {label:"Sonnet",utilization:8,resets_at:null,reset_label:"Jul 18, 2pm (Asia/Seoul)"}
+    ]);
+  });
+
+  it("reads the refreshed list that newer CLIs paint after cached limits",()=>{
+    const fixture=`Current session\n98% 98% used\nResets 11:10pm (Asia/Seoul)\nCurrent week (all models)\n71% 71% used\nResets Nov 12, 10pm (Asia/Seoul)\nWhat's contributing to your usage?\nScanning local sessions…\nRefreshing…\nEsc to cancelResets 11:09pm (Asia/Seoul)\nCurrent week (all models)\n72% 72% used\nResets Nov 12, 9:59pm (Asia/Seoul)\nCurrent week (Fable)\n14% 14% used\nResets Nov 12, 9:59pm (Asia/Seoul)\nWhat's contributing to your usage?\nUsage credits`;
+    const parsed=JSON.parse(execFileSync("python3",[helper,"parse"],{input:fixture,encoding:"utf8"}));
+    expect(parsed.five_hour.utilization).toBe(98);
+    expect(parsed.seven_day.utilization).toBe(72);
+    expect(parsed.model_weeks).toEqual([{label:"Fable",utilization:14,resets_at:null,reset_label:"Nov 12, 9:59pm (Asia/Seoul)"}]);
   });
 
   it("answers current trust prompts without loading external instructions",()=>{

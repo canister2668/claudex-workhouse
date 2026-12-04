@@ -5,6 +5,30 @@ import{spawnSync}from"node:child_process";
 import{describe,expect,it}from"vitest";
 
 describe("runtime bootstrap roots",()=>{
+  it("clears provider task context before spawning the service bootstrap",()=>{
+    const root=fs.mkdtempSync(path.join(os.tmpdir(),"launcher-env-"));
+    const scoped=["CLAUDE_CODE_CHILD_NOTES_DIR","CLAUDE_PLUGIN_DATA","CLAUDEX_WORKHOUSE_EXTERNAL_MCP_BUNDLE_FILE",
+      "CODEX_THREAD_ID","CODEX_SESSION_ID","CODEX_COMPANION_SESSION_ID","CODEX_TOOL_CALL_ID"];
+    try{
+      fs.mkdirSync(path.join(root,"bin"));
+      // Stop at bootstrap so the fixture never starts a supervisor.
+      fs.writeFileSync(path.join(root,"bin","runtime-bootstrap.mjs"),`
+        import fs from "node:fs";
+        const keys=${JSON.stringify([...scoped,"ANTHROPIC_DEFAULT_HAIKU_MODEL","CLAUDE_CONFIG_DIR"])};
+        fs.writeFileSync("observed.json",JSON.stringify(Object.fromEntries(keys.map(k=>[k,process.env[k]]))));
+        process.exit(42);
+      `);
+      const result=spawnSync(process.execPath,[path.resolve("../bin/claudex-workhouse.mjs"),"start"],{
+        encoding:"utf8",env:{...Object.fromEntries(scoped.map(key=>[key,"from-task"])),
+          CLAUDEX_WORKHOUSE_ROOT:root,CLAUDEX_WORKHOUSE_SERVICE_HOME:root,CLAUDEX_WORKHOUSE_CURRENT_TASK_ID:"test",
+          ANTHROPIC_DEFAULT_HAIKU_MODEL:"user-model",CLAUDE_CONFIG_DIR:"from-task"}
+      });
+      expect(result.stderr).toContain("Runtime bootstrap failed (42)");
+      expect(JSON.parse(fs.readFileSync(path.join(root,"observed.json"),"utf8"))).toEqual({
+        ANTHROPIC_DEFAULT_HAIKU_MODEL:"user-model",CLAUDE_CONFIG_DIR:path.join(root,".claude")
+      });
+    }finally{fs.rmSync(root,{recursive:true,force:true});}
+  });
   it("does not inherit an installer-owned provider path as a service override",()=>{
     const source=fs.readFileSync(path.resolve("..","bin","claudex-workhouse.mjs"),"utf8");
     expect(source).toContain('["CLAUDEX_WORKHOUSE_CODEX_BIN","CLAUDEX_WORKHOUSE_CLAUDE_BIN"]');

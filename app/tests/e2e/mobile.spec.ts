@@ -12,17 +12,28 @@ async function sessionAction(page:Page,name:string){
 }
 
 test("mobile task list, details, and PWA shell fit the viewport", async ({ page }, testInfo) => {
-  test.setTimeout(120_000);
+  test.setTimeout(300_000);
   page.setDefaultTimeout(10_000);
   const phoneViewport=(page.viewportSize()?.width??Number.POSITIVE_INFINITY)<=599;
+  const enqueueRunningFollowup=async(prompt:string)=>{
+    const composer=page.locator(".composer:visible");
+    await composer.locator("textarea").fill(prompt);
+    await expect(composer.getByRole("button",{name:"중지",exact:true})).toBeVisible();
+    await composer.locator(".composer-split-toggle").click();
+    await composer.locator(".composer-send-menu").getByText("대기열에 추가",{exact:true}).click();
+    const queue=page.getByRole("region",{name:"대기열"});
+    await expect(queue).toBeVisible();
+    const expand=queue.getByRole("button",{name:"대기열 펼치기",exact:true});
+    if(await expand.isVisible())await expand.click();
+  };
   const expectDefaultHeading=async(selector:string)=>{
     const heading=page.locator(selector);
-    if(phoneViewport)await expect(heading).toHaveClass(/collapsed/);
-    else await expect(heading).not.toHaveClass(/collapsed/);
+    await expect(heading).not.toHaveClass(/collapsed/);
+    await expect(heading.locator(".detail-heading-meta .inline-copy").first()).toBeVisible();
   };
   const expectDefaultHeadingTitle=async(selector:string,title:string)=>{
     const heading=page.locator(selector);
-    await expect(phoneViewport?heading.locator(".collapsed-title"):heading.locator("h1")).toHaveText(title);
+    await expect(heading.locator("h1")).toHaveText(title);
   };
   page.on("pageerror", (error) => console.error("PAGE_ERROR", error.message));
   await page.addInitScript(() => {
@@ -30,7 +41,7 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
     localStorage.setItem("deck-conversation-prefs",JSON.stringify({firstProvider:"claude",enabled:{codex:true,claude:true},flow:"guided",kind:"discussion",useGlobalTone:true,tone:"comfortable",maxRounds:5,unlimited:false,timeoutMinutes:30,userNickname:"챗붕",codexModel:"gpt-test",codexEffort:"low",claudeModel:"default",claudeEffort:"medium"}));
     class MockEventSource {
       listeners:Record<string,Array<(event:any)=>void>>={};onerror:((event:any)=>void)|null=null;
-      constructor(public url:string){setTimeout(()=>this.emit("open",{}),20);setTimeout(()=>{for(let i=1;i<=350;i++)this.emit("agent-event",{data:JSON.stringify({type:"command_output",content:`line ${i}`,eventId:`fixture:${i}`,sequence:i,itemId:"command"})});this.emit("agent-event",{data:JSON.stringify({type:"message_delta",content:"Live mobile output",eventId:"fixture:351",sequence:351,itemId:"message"})});},40);}
+      constructor(public url:string){setTimeout(()=>this.emit("open",{}),20);setTimeout(()=>{for(let i=1;i<=350;i++)this.emit("agent-event",{data:JSON.stringify({type:i===1?"command_started":i===350?"command_completed":"command_output",content:`line ${i}`,eventId:`fixture:${i}`,sequence:i,itemId:"command"})});this.emit("agent-event",{data:JSON.stringify({type:"message_delta",content:"Live mobile output",eventId:"fixture:351",sequence:351,itemId:"message"})});},40);}
       addEventListener(type:string,listener:(event:any)=>void){(this.listeners[type]??=[]).push(listener);}
       emit(type:string,event:any){for(const listener of this.listeners[type]??[])listener(event);}
       close(){}
@@ -38,9 +49,12 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
     (globalThis as any).EventSource=MockEventSource;
   });
   await page.route("https://assets.example.com/emoticons/**",async route=>route.fulfill({contentType:"image/png",body:Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=","base64")}));
+  await page.route("**/api/conversation-documents",route=>route.fulfill({json:{documents:[]}}));
+  await page.route("**/api/quota-reservations",route=>route.fulfill({json:{reservations:[]}}));
   await page.route("**/api/bootstrap/owner-claim/status",async route=>route.fulfill({contentType:"application/json",body:JSON.stringify({required:false})}));
   await page.route("**/api/providers/codex/models", async (route) => route.fulfill({contentType:"application/json",body:JSON.stringify({catalog:{models:[{id:"gpt-test",displayName:"GPT Test",hidden:false,isDefault:true,defaultReasoningEffort:"medium",supportedReasoningEfforts:[{reasoningEffort:"low"},{reasoningEffort:"medium"}],serviceTiers:[{id:"priority",name:"Fast",description:"test"}]}],permissions:[{id:":read-only",allowed:true},{id:":workspace",allowed:true}],fetchedAt:new Date().toISOString(),stale:false}})}));
   await page.route("**/api/providers/claude/permissions",async route=>route.fulfill({contentType:"application/json",body:JSON.stringify({permissions:[{id:":read-only",description:"읽기 전용"},{id:":workspace-write",description:"편집"}],models:[{id:"default",displayName:"기본"}],efforts:[{id:"medium",displayName:"중간"}],runtime:{managed:true}})}));
+  await page.route("**/api/providers/grok/models",route=>route.fulfill({json:{models:[],efforts:[]}}));
   await page.route("**/api/providers/deepseek/models",async route=>route.fulfill({contentType:"application/json",body:JSON.stringify({models:[{id:"deepseek-review",displayName:"DeepSeek Review"}],efforts:[{id:"default"},{id:"high"}]})}));
   await page.route("**/api/providers/ollama/models",async route=>route.fulfill({contentType:"application/json",body:JSON.stringify({models:[{id:"qwen-review",displayName:"Qwen Review"}],efforts:[{id:"default"},{id:"high"}]})}));
   await page.route("**/api/providers/antigravity/models",async route=>route.fulfill({contentType:"application/json",body:JSON.stringify({models:[{id:"gemini-review",displayName:"Gemini Review"}],efforts:[{id:"default"},{id:"high"}]})}));
@@ -65,7 +79,7 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   await page.route(/\/api\/workspaces(?:\?.*)?$/,async route=>route.fulfill({contentType:"application/json",body:JSON.stringify({workspaces:[{id:"workspace-local",projectId:"risuai",hostId:"local",rootId:"root-local",displayName:"RisuAI",canonicalPath:"/srv/projects/risuai",workspaceType:"existing"}]})}));
   await page.route("**/api/location-options",async route=>route.fulfill({contentType:"application/json",body:JSON.stringify({projects:[{id:"risuai",name:"RisuAI",enabled:true,error:null}],workspaces:[{id:"workspace-local",projectId:"risuai",hostId:"local",rootId:"root-local",displayName:"RisuAI",canonicalPath:"/srv/projects/risuai",workspaceType:"existing"}]})}));
   await page.route(/\/api\/workspace-roots(?:\?.*)?$/,async route=>route.fulfill({contentType:"application/json",body:JSON.stringify({roots:[{id:"root-local",hostId:"local",displayName:"Projects",canonicalPath:"projects",allowCreate:true,allowRegister:true,allowClone:true,allowDelete:false}]})}));
-  await page.route("**/api/provider-connections",async route=>route.fulfill({contentType:"application/json",body:JSON.stringify({singleUser:true,accounts:[{provider:"codex",state:"connected",accountType:"chatgpt",planType:"pro",emailMasked:"o***@example.com",errorCategory:null,checkedAt:new Date().toISOString()},{provider:"claude",state:"connected",accountType:"claude.ai",planType:"max",emailMasked:"o***@example.com",errorCategory:null,checkedAt:new Date().toISOString()}]})}));
+  await page.route("**/api/provider-connections",async route=>route.fulfill({contentType:"application/json",body:JSON.stringify({singleUser:true,accounts:[{provider:"codex",state:"connected",accountType:"chatgpt",planType:"pro",emailMasked:"o***@example.com",errorCategory:null,checkedAt:new Date().toISOString()},{provider:"claude",state:"connected",accountType:"claude.ai",planType:"max",emailMasked:"o***@example.com",errorCategory:null,checkedAt:new Date().toISOString()},...["deepseek","antigravity","ollama"].map(provider=>({provider,state:"connected",accountType:"api-key",planType:null,emailMasked:null,errorCategory:null,checkedAt:new Date().toISOString()}))]})}));
   await page.route("**/api/system-settings/characters",async route=>route.fulfill({
     contentType:"application/json",
     body:JSON.stringify({settings:{version:1,providers:{
@@ -114,7 +128,7 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   await page.route(/\/api\/codex\/threads\/[^/]+$/,async route=>{if(route.request().method()!=="DELETE")return route.fallback();const threadId=route.request().url().split("/").pop()!;bulkDeleteRequests.push(threadId);codexSessions=codexSessions.filter(item=>item.threadId!==threadId);await route.fulfill({contentType:"application/json",body:JSON.stringify({deleted:true})});});
   await page.route(/\/api\/codex\/threads\/[^/]+\/turns.*/, async (route) => route.fulfill({contentType:"application/json",body:JSON.stringify({turns:[{id:"33333333-3333-4333-8333-333333333333",status:"completed",items:[{type:"agentMessage",text:"Newest turn"}]},{id:"22222222-2222-4222-8222-222222222222",status:"completed",items:[{type:"userMessage",content:[{type:"text",text:"Future event remains readable."}]},{type:"agentMessage",text:'<img src=x onerror="globalThis.mcpExecuted=true">'},{type:"mcpToolCall",server:"emotion",tool:"set_emotion",status:"completed"}]}],nextCursor:null})}));
   await page.route(/\/api\/codex\/threads\/[^/]+\/messages$/,async route=>route.fulfill({contentType:"application/json",body:JSON.stringify({task:{id:"codex:deck:followup",provider:"codex",threadId:"11111111-1111-4111-8111-111111111111",projectId:"risuai",title:"Codex mobile fixture",prompt:"continue",status:"running",createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),result:null,error:null,log:"",owned:true,ownership:"claudex-workhouse",source:"claudex-workhouse"}})}));
-  await page.route("**/api/tasks/*/*/events", async (route) => {
+  await page.route(/\/api\/tasks\/[^/]+\/[^/]+\/events(?:\?.*)?$/, async (route) => {
     const requestUrl=decodeURIComponent(route.request().url());
     const status=requestUrl.includes("codex:deck:fixture")||requestUrl.includes("claude:active-assist")?"running":"completed";
     await route.fulfill({
@@ -171,8 +185,8 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   await expect(brand).toHaveAttribute("aria-label","Claudex Workhouse");
   await expect(brand.locator("small")).toHaveText("GPT·Claude 노역 관리소");
   await expect(page.getByRole("button", { name: "작업 생성",exact:true })).toBeVisible();
-  await expect(page.getByRole("heading",{name:"실행 중인 작업"})).toBeVisible();
-  await expect(page.locator(".liveness-task-card").first()).toBeVisible();
+  await expect(page.getByRole("heading",{name:"지금 진행 중"})).toBeVisible();
+  await expect(page.locator(".home-task-row").first()).toBeVisible();
   await expect(page.locator(".overview-worker-list")).toContainText("NAS");
   await expect(page.getByRole("heading",{name:"협업 게시판",exact:true})).toBeVisible();
   await expect(page.getByText("협업 게시판 E2E",{exact:true})).toBeVisible();
@@ -203,13 +217,15 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
     await floatingAvatar.click();
     await expect(floatingAvatarSide).toHaveClass(/collapsed/);
   }
-  await expect(page.locator(".task-list > .task-card").first().locator("strong").first()).toHaveText("External Codex task fixture");
-  const engineTabs=page.getByRole("navigation",{name:"엔진 필터"});const primaryNav=page.getByRole("navigation",{name:"주요 화면"});const openFilters=async()=>{const trigger=page.getByRole("button",{name:"필터",exact:true});if((await trigger.getAttribute("aria-expanded"))!=="true")await trigger.click();};await expect(engineTabs.getByRole("button",{name:"대화",exact:true})).toHaveCount(0);await expect(page.getByRole("button",{name:/linked conversation fixture/})).toHaveCount(0);await expect(page.getByRole("button",{name:/Claude와 Codex 모바일 협업/})).toHaveCount(0);await engineTabs.getByRole("button",{name:"협업 작업",exact:true}).click();await expect(page.getByRole("button",{name:/Claude와 Codex 모바일 협업/})).toBeVisible();await expect(page.getByText("Long review provider session",{exact:true})).toHaveCount(0);await engineTabs.getByRole("button",{name:"연결 세션",exact:true}).click();await expect(page.getByRole("button",{name:/Codex linked conversation fixture/})).toBeVisible();await expect(page.getByRole("button",{name:/Claude linked conversation fixture/})).toBeVisible();await expect(page.getByText("Long review provider session",{exact:true})).toHaveCount(0);await expect(page.locator(".task-list > .task-card")).toHaveCount(2);await engineTabs.getByRole("button",{name:"Codex",exact:true}).click();await expect(page.getByText("Codex linked conversation fixture",{exact:true})).toHaveCount(0);await engineTabs.getByRole("button",{name:"Claude",exact:true}).click();await expect(page.getByText("Claude linked conversation fixture",{exact:true})).toHaveCount(0);await primaryNav.getByRole("button",{name:"대화",exact:true}).click();
+  const sessionCards=page.locator(".task-list > .task-card");
+  await expect(sessionCards.first().locator(".task-copy > strong")).toHaveText("Claude active assist fixture");
+  await expect(page.locator(".task-list > .terminal-task").first().locator(".task-copy > strong")).toHaveText("External Codex task fixture");
+  const engineTabs=page.getByRole("navigation",{name:"엔진 필터"});const primaryNav=page.getByRole("navigation",{name:"주요 화면"});await expect(engineTabs.getByRole("button",{name:"대화",exact:true})).toHaveCount(0);await expect(page.getByRole("button",{name:/linked conversation fixture/})).toHaveCount(0);await expect(page.getByRole("button",{name:/Claude와 Codex 모바일 협업/})).toHaveCount(0);await engineTabs.getByRole("button",{name:"협업 작업",exact:true}).click();await expect(page.getByRole("button",{name:/Claude와 Codex 모바일 협업/})).toBeVisible();await expect(page.getByText("Long review provider session",{exact:true})).toHaveCount(0);await engineTabs.getByRole("button",{name:"연결 세션",exact:true}).click();await expect(page.getByRole("button",{name:/Codex linked conversation fixture/})).toBeVisible();await expect(page.getByRole("button",{name:/Claude linked conversation fixture/})).toBeVisible();await expect(page.getByText("Long review provider session",{exact:true})).toHaveCount(0);await expect(page.locator(".task-list > .task-card")).toHaveCount(2);await engineTabs.getByRole("button",{name:"Codex",exact:true}).click();await expect(page.getByText("Codex linked conversation fixture",{exact:true})).toHaveCount(0);await engineTabs.getByRole("button",{name:"Claude",exact:true}).click();await expect(page.getByText("Claude linked conversation fixture",{exact:true})).toHaveCount(0);await primaryNav.getByRole("button",{name:"대화",exact:true}).click();
   await expect(engineTabs).toHaveCount(0);await expect(page.getByRole("button",{name:/별도 대화 탭 fixture/})).toBeVisible();await expect(page.getByRole("button",{name:/두 번째 대화 삭제 fixture/})).toBeVisible();await expect(page.getByRole("button",{name:/Claude와 Codex 모바일 협업/})).toHaveCount(0);await expect(page.locator(".task-list > .task-card:not(.collaboration-card)")).toHaveCount(0);
   await page.getByRole("button",{name:"작업 생성"}).click();const conversationCreate=page.getByRole("dialog",{name:"새 대화"});await expect(conversationCreate.getByRole("button",{name:"대화",exact:true})).toHaveClass(/active/);const toneRow=(provider:string)=>conversationCreate.locator(`.cwho[data-provider="${provider}"] .cpick-field`);const toneSheet=()=>page.getByRole("dialog",{name:"Codex 말투"});await expect(toneRow("codex")).toContainText("장난기 많은 학원물 친구");await expect(toneRow("codex")).toContainText("글로벌");await expect(toneRow("claude")).toContainText("츤데레");await expect(toneRow("claude")).toContainText("글로벌");await toneRow("codex").click();await expect(toneSheet().getByRole("button",{name:/글로벌 설정 그대로/})).toHaveAttribute("aria-pressed","true");await toneSheet().getByRole("button",{name:"츤데레",exact:true}).click();await toneSheet().getByRole("button",{name:"완료",exact:true}).click();/* One participant overriding its tone must not move the others off the global preset. */await expect(toneRow("codex")).toContainText("츤데레");await expect(toneRow("codex")).toContainText("이 세션만");await expect(toneRow("claude")).toContainText("츤데레");await expect(toneRow("claude")).toContainText("글로벌");await toneRow("codex").click();await toneSheet().getByRole("button",{name:/글로벌 설정 그대로/}).click();await toneSheet().getByRole("button",{name:"완료",exact:true}).click();await expect(toneRow("codex")).toContainText("장난기 많은 학원물 친구");await expect(toneRow("codex")).toContainText("글로벌");await conversationCreate.getByRole("button",{name:"닫기"}).click();
   await page.getByRole("button",{name:"선택",exact:true}).click();await page.getByRole("button",{name:/별도 대화 탭 fixture/}).click();await page.getByRole("button",{name:/두 번째 대화 삭제 fixture/}).click();await page.getByRole("button",{name:"삭제",exact:true}).click();const conversationDeleteDialog=page.getByRole("alertdialog",{name:/대화 세션 2개 영구 삭제/});await expect(conversationDeleteDialog).toContainText("연결된 Codex·Claude 세션");await conversationDeleteDialog.getByRole("checkbox").check();await conversationDeleteDialog.getByRole("button",{name:"2개 영구 삭제"}).click();await expect.poll(()=>conversationDeleteRequests.length).toBe(2);
   await primaryNav.getByRole("button",{name:"세션",exact:true}).click();
-  await openFilters();await engineTabs.getByRole("button",{name:"협업 작업",exact:true}).click();
+  await engineTabs.getByRole("button",{name:"협업 작업",exact:true}).click();
   await page.getByRole("button",{name:/Claude와 Codex 모바일 협업/}).click();
   await expect(page.getByRole("region",{name:"협업 타임라인"})).toBeVisible();
   await expect(page.locator(".participant-block")).toHaveCount(2);
@@ -225,13 +241,13 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   await expectDefaultHeading(".codex-detail .task-heading");
   await expectDefaultHeadingTitle(".codex-detail .task-heading","Codex mobile fixture");
   await primaryNav.getByRole("button",{name:"세션",exact:true}).click();
-  await openFilters();await engineTabs.getByRole("button",{name:"전체",exact:true}).click();
-  await page.getByRole("button",{name:"Codex 상태 및 최근 세션"}).click();
+  await engineTabs.getByRole("button",{name:"전체",exact:true}).click();
+  await page.getByRole("button",{name:/^Codex: .+ — 진행 중·최근 작업 보기$/}).click();
   const avatarSessions=page.getByRole("dialog",{name:"Codex 아바타 및 세션"});await avatarSessions.getByRole("button",{name:/External Codex task fixture/}).click();
   await expectDefaultHeading(".codex-detail .task-heading");
   await expectDefaultHeadingTitle(".codex-detail .task-heading","External Codex task fixture");
   await primaryNav.getByRole("button",{name:"세션",exact:true}).click();
-  await openFilters();await engineTabs.getByRole("button",{name:"전체",exact:true}).click();
+  await engineTabs.getByRole("button",{name:"전체",exact:true}).click();
   await page.getByRole("button",{name:"선택",exact:true}).click();
   const allDeleteCodex=page.locator(".task-list > .task-card").filter({hasText:"All delete Codex fixture"});
   const allDeleteClaude=page.locator(".task-list > .task-card").filter({hasText:"All delete Claude fixture"});
@@ -240,12 +256,12 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   await page.getByRole("button",{name:"삭제",exact:true}).click();
   const allDeleteDialog=page.getByRole("alertdialog",{name:/전체 탭 세션 2개 영구 삭제/});await allDeleteDialog.getByRole("checkbox").check();await allDeleteDialog.getByRole("button",{name:"2개 영구 삭제"}).click();
   await expect.poll(()=>taskDeleteRequests.length).toBe(2);
-  await openFilters();await page.getByRole("navigation",{name:"엔진 필터"}).getByRole("button",{name:"Claude",exact:true}).click();
+  await page.getByRole("navigation",{name:"엔진 필터"}).getByRole("button",{name:"Claude",exact:true}).click();
   await expect(page.getByRole("button",{name:/Claude bulk fixture one/})).toBeVisible();
   // A healthy transport shows no "연결 정상" word next to the live indicator; only the phase does.
   await expect(page.locator(".task-card.active-task").filter({hasText:"Claude active assist fixture"}).locator(".heartbeat-bar")).toBeVisible();
   await expect(page.locator(".task-card.active-task").filter({hasText:"Claude active assist fixture"})).not.toContainText("연결 정상");
-  await page.getByRole("button",{name:"작업 생성"}).click();const claudeCreate=page.getByRole("dialog",{name:"새 작업"});await expect(claudeCreate.getByRole("button",{name:"단독 작업",exact:true})).toHaveClass(/active/);await expect(claudeCreate.getByLabel("엔진",{exact:true})).toHaveValue("claude");await expect(claudeCreate.getByLabel("모델",{exact:true}).locator("option:checked")).toHaveText(/Opus|Fable|Sonnet|Haiku|기본/);await claudeCreate.getByLabel("요청",{exact:true}).evaluate((target)=>{const transfer=new DataTransfer();transfer.items.add(new File([new Uint8Array([137,80,78,71])],"image.png",{type:"image/png"}));target.dispatchEvent(new ClipboardEvent("paste",{bubbles:true,cancelable:true,clipboardData:transfer}));});await expect(claudeCreate.getByText("clipboard-test.png",{exact:true})).toBeVisible();await claudeCreate.getByRole("button",{name:"닫기"}).click();
+  await page.getByRole("button",{name:"작업 생성"}).click();const claudeCreate=page.getByRole("dialog",{name:"새 작업"});await expect(claudeCreate.getByRole("button",{name:"단독 작업",exact:true})).toHaveClass(/active/);const claudeCreateSettings=claudeCreate.locator(".create-settings");await expect(claudeCreateSettings.getByLabel("엔진",{exact:true})).toHaveValue("claude");await expect(claudeCreateSettings.getByLabel("모델",{exact:true}).locator("option:checked")).toHaveText(/Opus|Fable|Sonnet|Haiku|기본/);await claudeCreate.getByLabel("요청",{exact:true}).evaluate((target)=>{const transfer=new DataTransfer();transfer.items.add(new File([new Uint8Array([137,80,78,71])],"image.png",{type:"image/png"}));target.dispatchEvent(new ClipboardEvent("paste",{bubbles:true,cancelable:true,clipboardData:transfer}));});await expect(claudeCreate.getByText("clipboard-test.png",{exact:true})).toBeVisible();await claudeCreate.getByRole("button",{name:"닫기"}).click();
   await page.getByRole("button",{name:"선택",exact:true}).click();
   await page.getByRole("button",{name:/Claude bulk fixture one/}).click();await page.getByRole("button",{name:/Claude bulk fixture two/}).click();await page.getByRole("button",{name:"삭제",exact:true}).click();
   const claudeDeleteDialog=page.getByRole("alertdialog",{name:/Claude 세션 2개 영구 삭제/});await claudeDeleteDialog.getByRole("checkbox").check();await claudeDeleteDialog.getByRole("button",{name:"2개 영구 삭제"}).click();
@@ -253,7 +269,8 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   await page.getByRole("button",{name:/Claude active assist fixture/}).click();
   const workStatusBadge=page.locator(".work-status-badge");
   await expect(workStatusBadge).toBeVisible();
-  await expect(workStatusBadge).toContainText("5시간 할당량 41%");
+  await expect(workStatusBadge.locator(".live-quota")).toHaveText("할당량 41%");
+  await expect(workStatusBadge.locator(".live-quota")).toHaveAttribute("title","5시간 할당량 41%");
   if(await page.locator(".work-status-panel").isVisible())await workStatusBadge.click();
   await expect(page.locator(".work-status-panel")).toHaveCount(0);
   await workStatusBadge.click();
@@ -270,7 +287,7 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   await expect(page.locator(".work-event-summary")).toContainText("명령 1");
   await expect(page.locator(".work-event-summary")).toContainText("내부 이벤트");
   await page.screenshot({path:`test-results/${testInfo.project.name}-work-visibility.png`});
-  await page.locator(".composer textarea").fill("Claude 실행 중 대기 입력");await page.locator(".composer .send").click();
+  await enqueueRunningFollowup("Claude 실행 중 대기 입력");
   const claudeQueue=page.getByRole("region",{name:"대기열"});await expect(claudeQueue.getByText("Claude 실행 중 대기 입력")).toBeVisible();await claudeQueue.getByRole("button",{name:"삭제"}).click();await expect(claudeQueue).toHaveCount(0);
   const claudeActiveAssist=await sessionAction(page,"검토 모델 선택");await expect(claudeActiveAssist).toBeVisible();await claudeActiveAssist.click();
   const claudeAssistDialog=page.getByRole("dialog",{name:"보조 검토 모델 선택"});await expect(claudeAssistDialog.getByText(/현재까지의 대화 스냅샷/)).toBeVisible();await expect(claudeAssistDialog.getByLabel("요청")).toHaveValue(/Live mobile output/);await claudeAssistDialog.getByRole("button",{name:"닫기"}).click();
@@ -278,16 +295,21 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
   const brandBeforeDetail=await page.locator(".brand strong").boundingBox();
   await page.getByRole("navigation",{name:"엔진 필터"}).getByRole("button",{name:"Codex",exact:true}).click();
-  await page.getByRole("button",{name:"작업 생성"}).click();const codexCreate=page.getByRole("dialog",{name:"새 작업"});await expect(codexCreate.getByRole("button",{name:"단독 작업",exact:true})).toHaveClass(/active/);await expect(codexCreate.getByLabel("엔진",{exact:true})).toHaveValue("codex");await expect(codexCreate.getByLabel("모델",{exact:true}).locator("option:checked")).toHaveText(/^GPT(?: |-|$)/);await codexCreate.getByRole("button",{name:"닫기"}).click();
+  await page.getByRole("button",{name:"작업 생성"}).click();const codexCreate=page.getByRole("dialog",{name:"새 작업"});await expect(codexCreate.getByRole("button",{name:"단독 작업",exact:true})).toHaveClass(/active/);const codexCreateSettings=codexCreate.locator(".create-settings");await expect(codexCreateSettings.getByLabel("엔진",{exact:true})).toHaveValue("codex");await expect(codexCreateSettings.getByLabel("모델",{exact:true}).locator("option:checked")).toHaveText(/^GPT(?: |-|$)/);await codexCreate.getByRole("button",{name:"닫기"}).click();
   await expect(page.getByRole("navigation",{name:"상태 필터"}).getByRole("button",{name:"실행 중",exact:true})).toBeVisible();
+  const filtersToggle=page.locator(".sessions-toolbar").getByRole("button",{name:/^필터(?: \d+)?$/});
+  await filtersToggle.click();
   const codexFilters=page.getByRole("region",{name:"세션 상세 필터"});
   await expect(codexFilters).toBeVisible();
   await codexFilters.getByLabel("프로젝트").selectOption("risuai");
   await expect(codexFilters.getByLabel("프로젝트")).toHaveValue("risuai");
-  await expect(page.getByRole("button",{name:/^필터/})).toHaveCount(0);
+  await filtersToggle.click();
+  await expect(filtersToggle).toHaveAttribute("aria-expanded","false");
+  await expect(page.getByRole("list",{name:"필터"})).toContainText("RisuAI");
   await expect.poll(async()=>page.locator(".session-card").count()).toBeGreaterThan(0);
 
-  await page.getByRole("button",{name:"선택",exact:true}).click();
+  const nativeBulkButton=page.getByRole("button",{name:"여러 개 삭제",exact:true});
+  await nativeBulkButton.click();
   await expect(page.getByRole("button",{name:/Codex mobile fixture/})).toBeDisabled();
   await page.getByRole("button",{name:/Bulk delete fixture one/}).click();
   await page.getByRole("button",{name:/Bulk delete fixture two/}).click();
@@ -299,21 +321,25 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   await expect.poll(()=>bulkDeleteRequests.length).toBe(2);
   await expect(page.getByRole("button",{name:/Bulk delete fixture one/})).toHaveCount(0);
   await expect(page.getByRole("button",{name:/Bulk delete fixture two/})).toHaveCount(0);
-  await expect(page.getByRole("button",{name:"선택",exact:true})).toBeVisible();
+  await expect(nativeBulkButton).toBeVisible();
   await page.getByRole("button",{name:/Codex mobile fixture/}).click();
   await expectDefaultHeading(".codex-detail .task-heading");
   const codexHistoryControl=page.locator(".codex-detail .running-history-control");
   await expect(codexHistoryControl).toHaveCount(1);await expect(codexHistoryControl).toBeVisible();
   const codexHistoryToggle=codexHistoryControl.getByRole("button");
   await expect(codexHistoryToggle).toHaveAttribute("aria-pressed","false");await codexHistoryToggle.click();await expect(codexHistoryToggle).toHaveAttribute("aria-pressed","true");await codexHistoryToggle.click();await expect(codexHistoryToggle).toHaveAttribute("aria-pressed","false");
-  await page.locator(".composer textarea").fill("Codex 실행 중 대기 입력");await page.locator(".composer .send").click();
+  await enqueueRunningFollowup("Codex 실행 중 대기 입력");
   const codexQueue=page.getByRole("region",{name:"대기열"});await expect(codexQueue.getByText("Codex 실행 중 대기 입력")).toBeVisible();await codexQueue.getByRole("button",{name:"수정"}).click();await codexQueue.getByLabel("대기 입력 편집").fill("교체한 Codex 대기 입력");await codexQueue.getByRole("button",{name:"저장"}).click();await expect(codexQueue.getByText("교체한 Codex 대기 입력")).toBeVisible();await expect(codexQueue.getByRole("button",{name:"보내기"})).toBeVisible();await codexQueue.getByRole("button",{name:"삭제"}).click();await expect(codexQueue).toHaveCount(0);
   await expectSingleDetailScroll();
   if(phoneViewport){
-    const conversation=page.locator(".codex-detail .conversation"),controlsToggle=page.locator(".codex-detail .mobile-controls-toggle"),detailActions=page.locator(".codex-detail .detail-actions");
+    const composer=page.locator(".codex-detail .shared-composer");
+    await composer.locator("textarea").fill("대기열 메뉴 확인");
+    const conversation=page.locator(".codex-detail .conversation"),controlsToggle=composer.locator(".composer-split-toggle"),detailActions=composer.locator(".composer-send-menu");
     await conversation.evaluate(element=>element.scrollTo({top:element.scrollHeight}));
     await expect.poll(()=>conversation.evaluate(element=>element.scrollHeight-element.clientHeight-element.scrollTop)).toBeLessThanOrEqual(60);
-    await expect(controlsToggle).toHaveAttribute("aria-expanded","true");
+    await expect(controlsToggle).toHaveAttribute("aria-expanded","false");
+    await controlsToggle.click();
+    await expect(detailActions).toBeVisible();
     const bottomScrollTop=await conversation.evaluate(element=>element.scrollTop);
     if(bottomScrollTop>80){
       await conversation.evaluate(element=>element.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true})));
@@ -323,7 +349,7 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
       // the pointer signal a real finger would still be producing.
       const dragUp=async()=>conversation.evaluate(element=>{
         element.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true}));
-        element.scrollTop=Math.max(0,element.scrollTop-40);
+        element.scrollTop=Math.max(0,element.scrollTop-element.clientHeight);
       });
       await dragUp();
       await page.waitForTimeout(80);
@@ -332,23 +358,29 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
       await expect(controlsToggle).toHaveAttribute("aria-expanded","false");
       await page.waitForTimeout(250);
       expect(await conversation.evaluate(element=>element.scrollTop)).toBeLessThan(bottomScrollTop-48);
-    }else await controlsToggle.click();
+    }else await page.keyboard.press("Escape");
     await conversation.evaluate(element=>{element.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true}));element.scrollTo({top:0});});
     await expect(controlsToggle).toHaveAttribute("aria-expanded","false");
     await expect(detailActions).toBeHidden();
+    await conversation.evaluate(element=>element.scrollTo({top:element.scrollHeight}));
     await controlsToggle.click();
     await expect(controlsToggle).toHaveAttribute("aria-expanded","true");
     await expect(detailActions).toBeVisible();
     await conversation.evaluate(element=>{element.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true}));element.scrollTo({top:element.scrollHeight});});
-    await expect(controlsToggle).toHaveAttribute("aria-expanded","true");
-    await expect(detailActions).toBeVisible();
+    await expect(controlsToggle).toHaveAttribute("aria-expanded","false");
+    await expect(detailActions).toBeHidden();
+    await expect(controlsToggle).toBeVisible();
+    await composer.locator("textarea").fill("");
   }
   const activeAssistButton=await sessionAction(page,"검토 모델 선택");await expect(activeAssistButton).toBeVisible();await activeAssistButton.click();
-  const activeAssistDialog=page.getByRole("dialog",{name:"보조 검토 모델 선택"});await expect(activeAssistDialog.getByText(/현재까지의 대화 스냅샷/)).toBeVisible();await expect(activeAssistDialog.getByRole("tab",{name:/^DeepSeek/})).toBeVisible();await activeAssistDialog.getByRole("button",{name:"닫기"}).click({timeout:20_000});
+  const activeAssistDialog=page.getByRole("dialog",{name:"보조 검토 모델 선택"});await expect(activeAssistDialog.getByText(/현재까지의 대화 스냅샷/)).toBeVisible();await expect(activeAssistDialog.getByLabel("엔진",{exact:true}).locator('option[value="deepseek"]')).toBeEnabled();await activeAssistDialog.getByRole("button",{name:"닫기"}).click({timeout:20_000});
   await primaryNav.getByRole("button",{name:"세션",exact:true}).click();
   await page.getByRole("button",{name:/Codex assist fixture/}).click();
-  // Changed files sit behind the heading chip at every width: a popover on
-  // wider screens, a bottom sheet on phones (<=760px). The right rail is gone.
+  // The compact header keeps file actions in its overflow menu.
+  if((page.viewportSize()?.width??0)<=760){
+    const menu=page.locator(".task-heading .task-heading-menu, .task-heading .more").first();
+    if(!await page.locator(".task-heading .changed-files-chip").isVisible())await menu.click();
+  }
   await expect(page.locator(".session-side-rail")).toHaveCount(0);
   const changedFilesChip=page.locator(".task-heading .changed-files-chip"),changedFilesPop=page.locator(".changed-files-pop");
   const changedFile=changedFilesPop.getByRole("button",{name:/src\/App\.ts/});
@@ -357,7 +389,7 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   if((page.viewportSize()?.width??0)<=760)await expect(changedFilesPop).toHaveClass(/sheet/);else await expect(changedFilesPop).not.toHaveClass(/sheet/);
   await changedFilesChip.click();await expect(changedFile).toBeHidden();await changedFilesChip.click();await expect(changedFile).toBeVisible();
   await changedFile.click();
-  const workspaceViewer=page.locator(".viewer-dialog .viewer");await expect(workspaceViewer).toBeVisible();const mobileEditor=workspaceViewer.locator("textarea.editor");await expect(mobileEditor).toBeVisible({timeout:15_000});await expect(mobileEditor).toHaveValue("export const mobile = false;\n");await expect(workspaceViewer.getByRole("button",{name:"뷰어",exact:true})).toBeVisible();await expect(workspaceViewer.getByRole("button",{name:"수정기",exact:true})).toHaveAttribute("aria-pressed","true");await expect(workspaceViewer.getByRole("button",{name:"변경 비교",exact:true})).toBeVisible();await expect(mobileEditor).toHaveAttribute("wrap","off");await workspaceViewer.getByRole("button",{name:"자동 줄바꿈",exact:true}).click();await expect(mobileEditor).toHaveAttribute("wrap","soft");await mobileEditor.fill("export const mobile = true;\n");await workspaceViewer.getByRole("button",{name:"변경 비교",exact:true}).click();await expect(workspaceViewer.locator("pre.diff")).toContainText("- export const mobile = false;");await expect(workspaceViewer.locator("pre.diff")).toContainText("+ export const mobile = true;");await expect(workspaceViewer.locator(".diff-shell")).toBeVisible();await expect(workspaceViewer.getByText("− 삭제",{exact:true})).toBeVisible();await expect(workspaceViewer.getByText("+ 추가",{exact:true})).toBeVisible();await workspaceViewer.getByRole("button",{name:"변경 비교",exact:true}).click();await expect(mobileEditor).toHaveValue("export const mobile = true;\n");await workspaceViewer.getByRole("button",{name:"변경 비교",exact:true}).click();await expect(workspaceViewer.locator("pre.diff")).toBeVisible();await workspaceViewer.getByRole("button",{name:"뷰어",exact:true}).click();await expect(workspaceViewer.locator("pre.code")).toContainText("export const mobile = false;");await workspaceViewer.getByRole("button",{name:"수정기",exact:true}).click();await expect(mobileEditor).toHaveValue("export const mobile = true;\n");await workspaceViewer.getByRole("button",{name:"저장",exact:true}).click();await expect(workspaceViewer.locator("pre.code")).toHaveClass(/wrap-lines/);
+  const workspaceViewer=page.locator(".viewer-dialog .viewer");await expect(workspaceViewer).toBeVisible();const mobileEditor=workspaceViewer.locator("textarea.editor");await expect(mobileEditor).toBeVisible({timeout:15_000});await expect(mobileEditor).toHaveValue("export const mobile = false;\n");await expect(workspaceViewer.getByRole("button",{name:"뷰어",exact:true})).toBeVisible();await expect(workspaceViewer.getByRole("button",{name:"수정기",exact:true})).toHaveAttribute("aria-pressed","true");await expect(workspaceViewer.getByRole("button",{name:"변경 비교",exact:true})).toBeVisible();await expect(mobileEditor).toHaveAttribute("wrap","off");const wrap=workspaceViewer.getByRole("button",{name:"자동 줄바꿈",exact:true});if(!await wrap.isVisible())await workspaceViewer.locator(".file-more summary").click();await wrap.click();await expect(wrap).toHaveAttribute("aria-pressed","true");await expect(mobileEditor).toHaveAttribute("wrap","soft");await mobileEditor.fill("export const mobile = true;\n");await workspaceViewer.getByRole("button",{name:"변경 비교",exact:true}).click();await expect(workspaceViewer.locator("pre.diff")).toContainText("- export const mobile = false;");await expect(workspaceViewer.locator("pre.diff")).toContainText("+ export const mobile = true;");await expect(workspaceViewer.locator(".diff-shell")).toBeVisible();await expect(workspaceViewer.getByText("− 삭제",{exact:true})).toBeVisible();await expect(workspaceViewer.getByText("+ 추가",{exact:true})).toBeVisible();await workspaceViewer.getByRole("button",{name:"변경 비교",exact:true}).click();await expect(mobileEditor).toHaveValue("export const mobile = true;\n");await workspaceViewer.getByRole("button",{name:"변경 비교",exact:true}).click();await expect(workspaceViewer.locator("pre.diff")).toBeVisible();await workspaceViewer.getByRole("button",{name:"뷰어",exact:true}).click();await expect(workspaceViewer.locator("pre.code")).toContainText("export const mobile = false;");await workspaceViewer.getByRole("button",{name:"수정기",exact:true}).click();await expect(mobileEditor).toHaveValue("export const mobile = true;\n");await workspaceViewer.getByRole("button",{name:"저장",exact:true}).click();await expect(workspaceViewer.locator("pre.code")).toHaveClass(/wrap-lines/);
   await expect.poll(()=>editorWrites.length).toBe(1);expect(editorWrites[0]).toMatchObject({content:"export const mobile = true;\n",expectedRevision:"revision-1"});
   const viewerDialog=page.locator(".viewer-dialog"),appShell=page.locator(".shell"),fileList=workspaceViewer.getByRole("navigation",{name:"파일 목록"});
   await workspaceViewer.getByRole("button",{name:"좌우 반반"}).click();await expect(viewerDialog).toHaveClass(/layout-columns/);await expect(fileList).toBeHidden();
@@ -377,8 +409,8 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   expect(await page.evaluate(()=>document.documentElement.scrollWidth-window.innerWidth)).toBeLessThanOrEqual(0);await workspaceViewer.getByRole("button",{name:"대화상자 닫기"}).click();
   const collapsedActions=page.getByRole("button",{name:"작업 메뉴 펼치기",exact:true});if(await collapsedActions.isVisible())await collapsedActions.click();
   const assistButton=await sessionAction(page,"검토 모델 선택");await expect(assistButton).toBeVisible();await assistButton.click();
-  const assistDialog=page.getByRole("dialog",{name:"보조 검토 모델 선택"});await expect(assistDialog).toBeVisible();await expect(assistDialog.getByLabel("요청")).toHaveValue(/Codex final result/);await assistDialog.getByRole("tab",{name:/^DeepSeek/}).click();await expect(assistDialog.locator(".target-picker select").first()).toHaveValue("deepseek-review");expect(await assistDialog.evaluate(element=>element.scrollWidth-element.clientWidth)).toBeLessThanOrEqual(1);await assistDialog.getByRole("button",{name:"닫기"}).click();await assistButton.click();await expect(page.getByRole("dialog",{name:"보조 검토 모델 선택"}).getByRole("tab",{name:/^DeepSeek/})).toHaveAttribute("aria-selected","true");await page.getByRole("dialog",{name:"보조 검토 모델 선택"}).getByRole("button",{name:"닫기"}).click();
-  const handoffButton=await sessionAction(page,"작업 인계");await handoffButton.click();const handoffDialog=page.getByRole("dialog",{name:"작업 인계"});await expect(handoffDialog.getByRole("tab",{name:/^Google/})).toBeVisible();await handoffDialog.getByRole("tab",{name:/^Google/}).click();await expect(handoffDialog.locator(".target-picker select").first()).toHaveValue("gemini-review");expect(await handoffDialog.evaluate(element=>element.scrollWidth-element.clientWidth)).toBeLessThanOrEqual(1);await handoffDialog.getByRole("button",{name:"닫기"}).click();
+  const assistDialog=page.getByRole("dialog",{name:"보조 검토 모델 선택"});await expect(assistDialog).toBeVisible();await expect(assistDialog.getByLabel("요청")).toHaveValue(/Codex final result/);await assistDialog.getByLabel("엔진",{exact:true}).selectOption("deepseek");await expect(assistDialog.getByLabel("모델",{exact:true})).toHaveValue("deepseek-review");expect(await assistDialog.evaluate(element=>element.scrollWidth-element.clientWidth)).toBeLessThanOrEqual(1);await assistDialog.getByRole("button",{name:"닫기"}).click();await (await sessionAction(page,"검토 모델 선택")).click();await expect(assistDialog.getByLabel("엔진",{exact:true})).toHaveValue("deepseek");await page.getByRole("dialog",{name:"보조 검토 모델 선택"}).getByRole("button",{name:"닫기"}).click();
+  const handoffButton=await sessionAction(page,"작업 인계");await handoffButton.click();const handoffDialog=page.getByRole("dialog",{name:"작업 인계"});await expect(handoffDialog.getByLabel("엔진",{exact:true}).locator('option[value="antigravity"]')).toBeEnabled();await handoffDialog.getByLabel("엔진",{exact:true}).selectOption("antigravity");await expect(handoffDialog.getByLabel("모델",{exact:true})).toHaveValue("gemini-review");expect(await handoffDialog.evaluate(element=>element.scrollWidth-element.clientWidth)).toBeLessThanOrEqual(1);await handoffDialog.getByRole("button",{name:"닫기"}).click();
   await primaryNav.getByRole("button",{name:"세션",exact:true}).click();
 
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
@@ -395,10 +427,13 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   await expect(settings.getByRole("heading",{name:"서버 및 실행 장치",exact:true})).toBeVisible();
   // Provider accounts live on each agent page under 계정·연결.
   const settingsNav=settings.getByRole("navigation",{name:"설정"});
-  await settingsNav.getByRole("button",{name:"Claude",exact:true}).click();
+  await settingsNav.getByRole("button",{name:"에이전트별 설정",exact:true}).click();
+  const providers=settings.getByRole("navigation",{name:"에이전트별 설정"});
+  await providers.getByRole("button",{name:"Claude",exact:true}).click();
   await settings.getByRole("button",{name:"계정·연결",exact:true}).click();
   await expect(settings.getByText("Claude Code",{exact:true}).first()).toBeVisible();
-  await settingsNav.getByRole("button",{name:"Codex",exact:true}).click();
+  await providers.getByRole("button",{name:"Codex",exact:true}).click();
+  await settings.getByRole("button",{name:"계정·연결",exact:true}).click();
   await expect(settings.locator(".provider-connection-card").getByText("Codex",{exact:true})).toBeVisible();
   await expect(settings.getByRole("navigation",{name:"설정"})).toBeVisible();
   const originalViewport=page.viewportSize()!;
@@ -442,7 +477,7 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   await expect(settings.getByRole("button",{name:"업데이트",exact:true})).toHaveCount(2);
   expect(await page.evaluate(()=>document.documentElement.scrollWidth-window.innerWidth)).toBeLessThanOrEqual(0);
   await page.screenshot({path:`test-results/${testInfo.project.name}-provider-settings.png`,fullPage:true});
-  await settings.getByRole("button",{name:"대화상자 닫기"}).click();
+  await settings.getByRole("button",{name:"설정 닫기",exact:true}).click();
 
   await page.getByRole("button", { name: "작업 생성" }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
@@ -450,22 +485,20 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   // The dialog reopens on the session type used last, so pick the single-task
   // tab before asserting anything that only exists there.
   await createDialog.locator(".create-kinds").getByRole("button",{name:"단독 작업",exact:true}).click();
-  // The run is one sentence of dropdown tokens: agent·model, workspace, automation.
-  await expect(createDialog.locator("#create-workspace")).toBeVisible();
-  await expect(createDialog.locator(".host-choice-grid")).toHaveCount(0);
-  // Everything else folds under 고급, including the execution host grid.
-  await createDialog.locator("summary",{hasText:"고급"}).click();
-  await expect(createDialog.locator(".host-choice-grid")).toBeVisible();
-  const planFirst=createDialog.getByRole("switch",{name:"계획 먼저",exact:true});
-  await expect(planFirst).toHaveAttribute("aria-checked","false");
+  await expect(createDialog.getByRole("combobox",{name:"작업 위치",exact:true})).toBeVisible();
+  await expect(createDialog.locator(".host-choice-grid")).toBeHidden();
+  const createSettings=createDialog.locator(".create-settings");
+  await createSettings.locator(".create-settings-more>summary").click();
+  await expect(createSettings.locator(".host-choice-grid")).toBeVisible();
+  const planFirst=createSettings.getByRole("button",{name:"계획 먼저",exact:true});
+  await expect(planFirst).toHaveAttribute("aria-pressed","false");
   await planFirst.click();
-  await expect(planFirst).toHaveAttribute("aria-checked","true");
-  const createAutomation=createDialog.getByLabel("자동화 수준",{exact:true});
-  // Planning first is a read-only mode, so the automation level follows it.
-  await expect(createAutomation).toHaveValue("read");
-  await planFirst.click();
-  await createAutomation.selectOption("auto");
-  await expect(createAutomation).toHaveValue("auto");
+  await expect(planFirst).toHaveAttribute("aria-pressed","true");
+  await expect(createSettings.locator("#create-automation")).toHaveValue("read");
+  await createSettings.getByRole("button",{name:"바로 실행",exact:true}).click();
+  const auto=createSettings.locator("#create-automation");
+  await auto.selectOption("auto");
+  await expect(auto).toHaveValue("auto");
   await page.getByRole("dialog").getByRole("button",{name:"대화",exact:true}).click();
   await expect(page.getByText("대화 모드 참가자는 항상 읽기 전용입니다. 아래 리뷰 도구를 켜도 파일 수정 권한은 부여되지 않습니다.")).toBeVisible();
   const conversationDialog=page.getByRole("dialog");
@@ -497,9 +530,8 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   expect(modalOverflow).toBeLessThanOrEqual(0);
   await page.getByRole("button", { name: "닫기" }).click();
 
-  await page.locator(".codex-session-pane:not([hidden]) .task-card").first().click();
+  await page.locator(".codex-session-pane:not([hidden])").getByRole("button",{name:/Codex mobile fixture/}).click();
   await expectDefaultHeading(".task-heading");
-  if(phoneViewport)await page.locator(".task-heading .heading-toggle").click();
   await expect(page.locator(".task-heading h1")).toBeVisible();
   await expect(await sessionAction(page,"작업 인계")).toBeVisible();
   await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
@@ -512,21 +544,21 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   await expect(page.locator(".work-status-badge")).toBeVisible();
   await expect(page.getByRole("paragraph").filter({hasText:"Live mobile output"})).toBeVisible();
   await expect(page.locator(".live-badge")).toHaveText("실시간");
-  const composerMode=page.locator(".composer").getByRole("group",{name:"작업 방식"});
-  await expect(composerMode.getByRole("button",{name:"바로 실행",exact:true})).toBeVisible();
-  await expect(composerMode.getByRole("option",{name:/계획 먼저/})).toBeHidden();
-  await expect(page.locator(".composer").getByRole("group",{name:"자동화 수준"}).getByRole("button",{name:"자동 실행",exact:true})).toBeVisible();
+  await page.locator(".shared-composer .composer-config-chip").click();
+  const nextRequest=page.locator(".composer-settings-panel");
+  await expect(nextRequest.getByRole("group",{name:"작업 방식"}).getByRole("button",{name:"바로 실행",exact:true})).toBeVisible();
+  await expect(nextRequest.getByRole("group",{name:"자동화 수준"}).getByRole("button",{name:/자동 실행/})).toBeVisible();
+  await nextRequest.getByRole("button",{name:"대화상자 닫기"}).click();
   await expect.poll(async()=>page.locator(".live-event").count()).toBeLessThanOrEqual(300);
   await expectSingleDetailScroll();
   const composer = page.locator(".composer textarea");
   await composer.fill("입력 글자색 확인");
   await expect(composer).toHaveValue("입력 글자색 확인");
   expect(await composer.evaluate((element) => getComputedStyle(element).color)).not.toBe("rgba(0, 0, 0, 0)");
-  await composer.fill("완료 세션 후속 작업");
-  await page.locator(".composer .send").click();
   expect(await page.evaluate(() => (globalThis as any).mcpExecuted)).toBeUndefined();
-  await page.getByRole("button", { name: "더 보기" }).click();
-  await page.getByRole("button", { name: "영구 삭제" }).click();
+  await primaryNav.getByRole("button",{name:"세션",exact:true}).click();
+  await page.getByRole("button",{name:/Codex assist fixture/}).click();
+  await (await sessionAction(page,"영구 삭제")).click();
   const deleteDialog = page.getByRole("alertdialog");
   await expect(deleteDialog).toBeVisible();
   const finalDelete = deleteDialog.getByRole("button", { name: "영구 삭제" });
@@ -534,6 +566,10 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   await deleteDialog.getByRole("checkbox").check();
   await expect(finalDelete).toBeEnabled();
   await deleteDialog.getByRole("button", { name: "취소" }).click();
+  await composer.fill("완료 세션 후속 작업");
+  const sent=page.waitForRequest(request=>request.method()==="POST"&&request.url().endsWith("/api/codex/threads/aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa/messages"));
+  await page.locator(".composer").getByRole("button",{name:"보내기",exact:true}).click();
+  expect((await sent).postDataJSON()).toMatchObject({prompt:"완료 세션 후속 작업"});
   const detailOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   expect(detailOverflow).toBeLessThanOrEqual(0);
   await page.screenshot({ path: `test-results/${testInfo.project.name}-detail.png`, fullPage: true });

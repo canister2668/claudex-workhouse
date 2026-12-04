@@ -2,7 +2,7 @@ import {expect,test} from "@playwright/test";
 
 test("the desktop file heading keeps mode switches together on one row",async({page},testInfo)=>{
   const width=testInfo.project.use.viewport?.width??0;
-  test.skip(width<1181,"the flattened action row only exists above the overflow-menu breakpoint");
+  test.skip(width<=760,"the side-by-side desktop file heading only exists above the mobile breakpoint");
   await page.addInitScript(()=>{
     localStorage.setItem("claudex-ui-locale","ko");
     class SilentEventSource{constructor(public url:string){}addEventListener(){}close(){}}
@@ -30,13 +30,11 @@ test("the desktop file heading keeps mode switches together on one row",async({p
   await page.goto("/?view=file&workspace=workspace-local&path=src%2FApp.ts");
   const viewer=page.locator(".viewer-dialog .viewer");
   await expect(viewer).toBeVisible();
-  // The mode switches belong together. They were split by 자동 줄바꿈 and 경로 복사
-  // because 뷰어 lived in the overflow sheet while 수정기 sat outside it, and the
-  // sheet flattens into the same row on a desktop width.
-  const labels=await viewer.locator(".file-heading button, .file-heading a.file-action").evaluateAll(els=>els.map(e=>(e.textContent||"").trim()));
-  expect(labels.indexOf("뷰어")).toBe(labels.indexOf("수정기")+1);
-  // A long name must be elided rather than pushing the last control onto its own row.
-  const rows=await viewer.locator(".file-heading button, .file-heading a.file-action").evaluateAll(els=>new Set(els.map(e=>Math.round(e.getBoundingClientRect().top))).size);
+  // Mode switches live together inside the connected segmented control on one row.
+  const labels=await viewer.locator(".file-heading .mode-segments > button").evaluateAll(els=>els.map(e=>(e.textContent||"").trim()));
+  expect(labels).toEqual(["뷰어","수정기","변경 비교"]);
+  // A long name must be elided rather than pushing controls onto a second row.
+  const rows=await viewer.locator(".file-heading .mode-segments > button, .file-heading .tonal-action, .file-heading .file-more > summary").evaluateAll(els=>new Set(els.map(e=>Math.round(e.getBoundingClientRect().top))).size);
   expect(rows).toBe(1);
-  await expect(viewer.locator(".file-heading > strong")).toHaveCSS("text-overflow","ellipsis");
+  await expect(viewer.locator(".file-heading .file-identity > strong")).toHaveCSS("text-overflow","ellipsis");
 });

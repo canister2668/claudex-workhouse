@@ -27,7 +27,10 @@ export function taskGitAttribution(events:AgentEvent[],gitStatus:unknown,capture
     if(file)observed.add(file);
   }
   if(!observed.size)return null;
-  return{version:2,capturedAt,observedFiles:[...observed].sort(),dirtyFilesAtCapture:[...new Set(dirty)].sort(),commitAtCapture:typeof status.commit==="string"&&status.commit.trim()?status.commit.trim():null};
+  // Only the observed files' dirty state is meaningful for this task. The
+  // whole workspace dirty list was copied into every task and follow-up turn
+  // (28.6MB of tasks.metadata_json on 2026-11-06) and nothing reads it.
+  return{version:2,capturedAt,observedFiles:[...observed].sort(),dirtyFilesAtCapture:[...new Set(dirty)].filter(file=>observed.has(file)).sort(),commitAtCapture:typeof status.commit==="string"&&status.commit.trim()?status.commit.trim():null};
 }
 
 export function mergeLiveTaskGitAttribution(events:AgentEvent[],stored:unknown,capturedAt:string):TaskGitAttribution|null{
@@ -35,6 +38,6 @@ export function mergeLiveTaskGitAttribution(events:AgentEvent[],stored:unknown,c
   const prior=Array.isArray(record.observedFiles)?record.observedFiles.map(normalizedRelativePath).filter((value):value is string=>Boolean(value)):[];
   const observedFiles=[...new Set([...prior,...(live?.observedFiles??[])])].sort();
   if(!observedFiles.length)return null;
-  const dirtyFilesAtCapture=Array.isArray(record.dirtyFilesAtCapture)?record.dirtyFilesAtCapture.map(normalizedRelativePath).filter((value):value is string=>Boolean(value)):[];
+  const observedSet=new Set(observedFiles),dirtyFilesAtCapture=Array.isArray(record.dirtyFilesAtCapture)?record.dirtyFilesAtCapture.map(normalizedRelativePath).filter((value):value is string=>typeof value==="string"&&observedSet.has(value)):[];
   return{version:2,capturedAt:live?.capturedAt??(typeof record.capturedAt==="string"?record.capturedAt:capturedAt),observedFiles,dirtyFilesAtCapture:[...new Set(dirtyFilesAtCapture)].sort(),commitAtCapture:typeof record.commitAtCapture==="string"&&record.commitAtCapture.trim()?record.commitAtCapture.trim():null};
 }

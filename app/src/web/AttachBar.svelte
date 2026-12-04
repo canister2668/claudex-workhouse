@@ -3,8 +3,12 @@
 </script>
 
 <script lang="ts">
-  import { ChevronLeft, CloudDownload, Folder, LoaderCircle, Paperclip, X } from "@lucide/svelte";
+  import { ChevronLeft, CloudDownload, CloudUpload, Folder, LoaderCircle, Paperclip, Plus, X } from "@lucide/svelte";
   import { formatFileSize, locale, t } from "./i18n";
+
+  import { anchorComposerPanel } from "./composer-overlay";
+  export let mobileMenuId: string | null = null;
+  let attachTrigger: HTMLButtonElement, attachMenu: HTMLDivElement;
 
   export let attachments: Attachment[] = [];
   export let disabled = false;
@@ -20,12 +24,11 @@
   }
 
   async function uploadFiles(files: File[], fromClipboard = false) {
-    const available = Math.max(0, 5 - attachments.length);
-    if (!files.length || !available) { if (!available) error = $t("attachment.limit"); return false; }
+    if (!files.length) return false;
     uploading = true; error = "";
     try {
       const form = new FormData();
-      for (const [index, file] of files.slice(0, available).entries()) form.append("file", file, fromClipboard ? clipboardName(file, index) : file.name);
+      for (const [index, file] of files.entries()) form.append("file", file, fromClipboard ? clipboardName(file, index) : file.name);
       const response = await fetch("/api/uploads", { method: "POST", body: form, headers: { "X-Claudex-Workhouse-Request": "1", Accept: "application/json" } });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`);
@@ -44,7 +47,7 @@
   }
 
   // A file already in the user's Drive is fetched by the server, so it never
-  // passes through the browser's 90 MiB total multipart limit. Only what the user picks
+  // passes through the browser upload at all. Only what the user picks
   // here is imported — nothing reads the prompt.
   let protonOpen = false, protonBusy = false, protonError = "", protonPath = "";
   let protonFolders: string[] = [], protonFiles: Array<{ name: string; remotePath: string; size: number | null }> = [];
@@ -63,7 +66,7 @@
   async function openProton() { protonOpen = true; await loadProton(""); }
 
   async function importProton(remotePath: string) {
-    if (protonBusy || attachments.length >= 5) { if (attachments.length >= 5) protonError = $t("attachment.limit"); return; }
+    if (protonBusy) return;
     protonBusy = true; protonError = "";
     try {
       const response = await fetch("/api/proton-drive/imports", {
@@ -88,9 +91,17 @@
   }
 </script>
 
-<button type="button" class="icon-button attach" onclick={() => input.click()} disabled={disabled || uploading} aria-label={$t("attachment.add")} title={$t("attachment.hint")}><Paperclip size={18}/></button>
-<input bind:this={input} type="file" multiple accept="image/*,.txt,.md,.log,.json,.pdf,.csv,.html,.css,.js,.ts,.py,.sh,.yml,.yaml" hidden onchange={onFiles}/>
-<button type="button" class="icon-button attach proton" onclick={openProton} disabled={disabled || uploading} aria-label={$t("proton.attach")} title={$t("proton.attach")}><CloudDownload size={18}/></button>
+{#if mobileMenuId}
+  <button type="button" class="composer-attach-trigger" bind:this={attachTrigger} popovertarget={mobileMenuId} aria-label={$t("rev3Composer.attachMenu")} title={$t("rev3Composer.attachMenu")} disabled={disabled||uploading}><Plus size={16}/></button>
+  <div class="composer-attach-popover" id={mobileMenuId} bind:this={attachMenu} popover="auto" use:anchorComposerPanel={()=>attachTrigger} role="group" aria-label={$t("rev3Composer.attachMenu")}>
+    <strong class="sheet-title">{$t("rev3Composer.attachMenu")}</strong>
+    <button type="button" disabled={disabled||uploading} aria-label={$t("rev3Composer.attachFile")} onclick={()=>{attachMenu.hidePopover();input.click();}}><Paperclip size={15}/><span>{$t("rev3Composer.attachFile")}<small>{$t("attachment.hint")}</small></span></button>
+    <button type="button" disabled={disabled||uploading} aria-label={$t("rev3Composer.attachCloud")} onclick={()=>{attachMenu.hidePopover();void openProton();}}><CloudUpload size={15}/><span>{$t("rev3Composer.attachCloud")}<small>{$t("proton.pickerTitle")}</small></span></button>
+  </div>
+{/if}
+<button type="button" class="icon-button attach" class:desktop-attachment={mobileMenuId} onclick={() => input.click()} disabled={disabled || uploading} aria-label={$t("attachment.add")} title={$t("attachment.hint")}><Paperclip size={18}/></button>
+<input bind:this={input} type="file" multiple hidden onchange={onFiles}/>
+<button type="button" class="icon-button attach proton" class:desktop-attachment={mobileMenuId} onclick={openProton} disabled={disabled || uploading} aria-label={$t("proton.attach")} title={$t("proton.attach")}><CloudDownload size={18}/></button>
 {#if protonOpen}
   <div class="modal-backdrop" role="presentation" onclick={(event)=>{if(event.target===event.currentTarget)protonOpen=false;}}>
     <div class="modal proton-picker" role="dialog" aria-modal="true" aria-labelledby="proton-picker-title">
@@ -126,3 +137,19 @@
     {#if error}<span class="attach-status err">{error}</span>{/if}
   </div>
 {/if}
+
+<style>
+  .composer-attach-popover{position:fixed;inset:auto;left:var(--panel-left,0);top:var(--panel-top,0);max-height:var(--panel-height,100%);margin:0;padding:var(--space-1);border:1px solid var(--line-strong);border-radius:var(--radius-lg);background:var(--surface);color:var(--text);box-shadow:var(--shadow-lg)}
+  .composer-attach-popover:popover-open{display:grid;gap:var(--space-1)}
+  .composer-attach-popover button{display:flex;align-items:center;gap:var(--space-2);min-height:calc(var(--space-6) + var(--space-1));padding:var(--space-2) var(--space-3);border:0;border-radius:var(--radius-sm);background:transparent;color:var(--text);font-size:var(--text-sm);font-weight:600;text-align:start}
+  .sheet-title{display:none}
+  .composer-attach-popover button span{display:grid;gap:var(--space-1)}
+  .composer-attach-popover small{font-size:var(--text-xs);font-weight:400;color:var(--muted)}
+  .composer-attach-popover button:is(:hover,:focus-visible){background:var(--surface-2)}
+  @media(max-width:760px){
+    .composer-attach-popover{inset:auto 0 max(0px,calc(100% - var(--viewport-top,0px) - var(--viewport-height,100dvh)));width:100%;max-width:100%;border-radius:var(--radius-lg) var(--radius-lg) 0 0;padding:var(--space-2) var(--space-2) max(var(--space-3),env(safe-area-inset-bottom))}
+    .sheet-title{display:block;padding:var(--space-1) var(--space-2);border-bottom:1px solid var(--line);color:var(--muted);font-size:var(--text-xs)}
+    .composer-attach-popover:popover-open::before{content:"";display:block;width:var(--space-6);height:var(--space-1);margin:0 auto var(--space-1);border-radius:var(--radius-pill);background:var(--line-strong)}
+    .composer-attach-popover::backdrop{background:var(--overlay-medium)}
+  }
+</style>

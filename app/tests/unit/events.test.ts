@@ -51,12 +51,33 @@ describe("AgentEvent safety and presentation", () => {
     const reads=vi.spyOn(fs,"readSync");
     expect(readStreamEvents(root,"codex:deck:cache").events).toHaveLength(1);
     const initialReads=reads.mock.calls.length;
+    expect(readStreamFileChanges(root,"codex:deck:cache")).toEqual([]);
+    expect(readStreamAgentLifecycle(root,"codex:deck:cache")).toEqual([]);
     expect(readStreamEvents(root,"codex:deck:cache").events).toHaveLength(1);
     expect(reads.mock.calls.length).toBe(initialReads);
     spool.append({type:"message_delta",content:"two"});
     expect(readStreamEvents(root,"codex:deck:cache",1).events.map(event=>event.content)).toEqual(["two"]);
     expect(reads.mock.calls.length).toBe(initialReads+1);
     reads.mockRestore();fs.rmSync(root,{recursive:true,force:true});
+  });
+
+  it("matches full sparse reads across appends, rotation and truncation",()=>{
+    const root=fs.mkdtempSync("/tmp/claudex-sparse-"),taskId="codex:sparse",spool=new StreamSpool(root,taskId,"codex");
+    const check=()=>{
+      const all=[spool.file+".1",spool.file].filter(file=>fs.existsSync(file))
+        .flatMap(file=>fs.readFileSync(file,"utf8").trim().split("\n").filter(Boolean).map(line=>JSON.parse(line)));
+      for(const limit of [1,2,1000]){
+        expect(readStreamFileChanges(root,taskId,limit)).toEqual(all.filter(e=>e.type.startsWith("file_change")).slice(-limit));
+        expect(readStreamAgentLifecycle(root,taskId,limit)).toEqual(all.filter(e=>e.type.startsWith("agent_")).slice(-limit));
+      }
+    };
+    try{
+      spool.append({type:"file_change_started"});spool.append({type:"agent_started"});check();
+      spool.append({type:"file_change_completed"});spool.append({type:"agent_progress"});check();
+      fs.renameSync(spool.file,spool.file+".1");
+      spool.append({type:"agent_completed"});spool.append({type:"file_change_started"});check();
+      fs.truncateSync(spool.file);check();
+    }finally{fs.rmSync(root,{recursive:true,force:true});}
   });
 
   it("retains file changes after noisy progress leaves the replay window",()=>{

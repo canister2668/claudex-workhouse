@@ -34,22 +34,58 @@ describe("DeckDatabase request isolation",()=>{
   });
 
   it("times out an unresponsive request, clears the queue, and replaces the worker",async()=>{
-    const db=new DeckDatabase(worker,"/tmp/fake.sqlite",{defaultTimeoutMs:3000,maxPending:4});
+    const db=new DeckDatabase(worker,"/tmp/fake.sqlite",{defaultTimeoutMs:3000,maxPending:4,hangTimeoutMs:60});
     await db.request("ready");
     await expect(db.request("hang",{},30)).rejects.toMatchObject({name:"DatabaseRequestError",kind:"timeout",code:"database_busy",statusCode:503});
+    for(let attempt=0;attempt<200&&db.diagnostics().restartCount<1;attempt++)await new Promise(resolve=>setTimeout(resolve,10));
     await waitForRecovery(db);
     expect(db.diagnostics()).toMatchObject({available:true,recovering:false,restartCount:1,queueDepth:0,waitingDepth:0,currentOperation:null});
     await expect(db.request<{operation:string}>("after",{},1000)).resolves.toEqual({operation:"after"});
     await db.close();
   });
 
-  it("rejects requests queued behind a timed-out operation instead of letting them pile up",async()=>{
-    const db=new DeckDatabase(worker,"/tmp/fake.sqlite",{defaultTimeoutMs:3000,maxPending:4});
+  it("fails a slow request back to its caller but keeps the worker and the queue behind it",async()=>{
+    const onSlowOperation=vi.fn();
+    const db=new DeckDatabase(worker,"/tmp/fake.sqlite",{defaultTimeoutMs:3000,maxPending:4,slowOperationMs:100,onSlowOperation});
     await db.request("ready");
     const delayed=db.request("delayed",{seconds:0.2},20);
-    const queued=db.request("after",{},1000);
+    const queued=db.request<{operation:string}>("after",{},1000);
     await expect(delayed).rejects.toMatchObject({kind:"timeout"});
+    expect(db.diagnostics()).toMatchObject({available:true,restartCount:0,currentOperation:"delayed"});
+    await expect(queued).resolves.toEqual({operation:"after"});
+    const reports=onSlowOperation.mock.calls.filter(([event])=>event.operation==="delayed");
+    expect(reports).toHaveLength(1);
+    expect(reports[0][0].roundTripMs).toBeGreaterThanOrEqual(190);
+    expect(db.diagnostics()).toMatchObject({available:true,restartCount:0,queueDepth:0,currentOperation:null});
+    await db.close();
+  });
+
+  it("restarts the worker only when an abandoned operation passes the hang watchdog",async()=>{
+    const db=new DeckDatabase(worker,"/tmp/fake.sqlite",{defaultTimeoutMs:3000,maxPending:4,hangTimeoutMs:150});
+    await db.request("ready");
+    const hung=db.request("hang",{},20);
+    const queued=db.request("after",{},1000);
+    await expect(hung).rejects.toMatchObject({kind:"timeout"});
+    expect(db.diagnostics().restartCount).toBe(0);
     await expect(queued).rejects.toMatchObject({kind:"worker_unavailable"});
+    expect(db.diagnostics().lastRestartReason).toContain("hang watchdog");
+    await waitForRecovery(db);
+    await expect(db.request<{operation:string}>("after",{},1000)).resolves.toEqual({operation:"after"});
+    await db.close();
+  });
+
+  it("logs the stuck operation, process state and worker stack before replacing a hung worker",async()=>{
+    const diagnostics:any[]=[];
+    const db=new DeckDatabase(path.resolve("tests/fixtures/hang-dump-sqlite-worker.py"),"/tmp/fake.sqlite",{defaultTimeoutMs:3000,maxPending:4,hangTimeoutMs:150,label:"primary",onWorkerDiagnostic:event=>diagnostics.push(event)});
+    await db.request("ready");
+    await expect(db.request("hang",{},20)).rejects.toMatchObject({kind:"timeout"});
+    for(let attempt=0;attempt<300&&!diagnostics.length;attempt++)await new Promise(resolve=>setTimeout(resolve,10));
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0]).toMatchObject({label:"primary",kind:"python",operation:"hang",queued:0});
+    expect(diagnostics[0].reason).toContain("hang watchdog");
+    expect(diagnostics[0].operationAgeMs).toBeGreaterThanOrEqual(140);
+    expect(diagnostics[0].workerStderr).toContain("stuck_in_hang_operation");
+    if(process.platform==="linux")expect(diagnostics[0].processState).toMatch(/^[RSD]$/);
     await waitForRecovery(db);
     await expect(db.request<{operation:string}>("after",{},1000)).resolves.toEqual({operation:"after"});
     await db.close();
@@ -77,6 +113,21 @@ describe("DeckDatabase request isolation",()=>{
     await db.close();
   });
 
+  it("reports background worker occupancy separately from the next caller's queue wait",async()=>{
+    const onSlowOperation=vi.fn(),trace:DatabaseRequestTrace={operations:[],totalMs:0};
+    const db=new DeckDatabase(worker,"/tmp/fake.sqlite",{slowOperationMs:25,label:"history",onSlowOperation});
+    try{
+      const background=db.request("delayed",{seconds:0.08});
+      const queued=runWithDatabaseRequestTrace(trace,()=>db.request("after"));
+      await Promise.all([background,queued]);
+      expect(onSlowOperation.mock.calls[0][0]).toEqual({label:"history",operation:"delayed",queueDepth:0,queueWaitMs:expect.any(Number),roundTripMs:expect.any(Number),responseBytes:expect.any(Number),workerMs:undefined});
+      const metric=trace.operations[0];
+      expect(metric.queueDepthAtEnqueue).toBe(1);
+      expect(metric.queueWaitMs).toBeGreaterThanOrEqual(70);
+      expect(metric.elapsedMs).toBe(metric.queueWaitMs!+metric.roundTripMs!);
+    }finally{await db.close();}
+  });
+
   it("records database operation names and elapsed time in the request trace",async()=>{
     const db=new DeckDatabase(worker,"/tmp/fake.sqlite",{defaultTimeoutMs:3000,maxPending:4}),trace:DatabaseRequestTrace={operations:[],totalMs:0};
     await runWithDatabaseRequestTrace(trace,()=>db.request("delayed",{seconds:0.02}));
@@ -88,8 +139,8 @@ describe("DeckDatabase request isolation",()=>{
   it("reports a worker that exits as unavailable",async()=>{
     const db=new DeckDatabase(path.resolve("tests/fixtures/exiting-sqlite-worker.py"),"/tmp/fake.sqlite",{defaultTimeoutMs:3000});
     await expect(db.request("ping")).rejects.toMatchObject({name:"DatabaseRequestError",kind:"worker_unavailable",code:"database_busy",statusCode:503});
-    for(let attempt=0;attempt<100&&(db.diagnostics().available||db.diagnostics().recovering||db.diagnostics().restartCount<3);attempt++)await new Promise(resolve=>setTimeout(resolve,10));
-    expect(db.diagnostics()).toMatchObject({available:false,recovering:false,restartCount:3,consecutiveRestarts:3});
+    for(let attempt=0;attempt<800&&(db.diagnostics().available||db.diagnostics().recovering||db.diagnostics().restartCount<4);attempt++)await new Promise(resolve=>setTimeout(resolve,10));
+    expect(db.diagnostics()).toMatchObject({available:false,recovering:false,restartCount:4,consecutiveRestarts:4,nextRetryAt:expect.any(String)});
     await db.close();
   });
 
@@ -97,8 +148,44 @@ describe("DeckDatabase request isolation",()=>{
     const nodeWorker=path.resolve("tests/fixtures/exiting-sqlite-worker.mjs");
     const db=new DeckDatabase(path.resolve("src/server/db/sqlite-worker.py"),"/tmp/fake-node.sqlite",{platform:"win32",nodeBinary:process.execPath,nodeWorkerPath:nodeWorker,defaultTimeoutMs:3000});
     await expect(db.request("ping")).rejects.toMatchObject({name:"DatabaseRequestError",kind:"worker_unavailable",code:"database_busy",statusCode:503});
-    for(let attempt=0;attempt<200&&(db.diagnostics().available||db.diagnostics().recovering||db.diagnostics().restartCount<3);attempt++)await new Promise(resolve=>setTimeout(resolve,10));
-    expect(db.diagnostics()).toMatchObject({available:false,recovering:false,restartCount:3,consecutiveRestarts:3});
+    for(let attempt=0;attempt<800&&(db.diagnostics().available||db.diagnostics().recovering||db.diagnostics().restartCount<4);attempt++)await new Promise(resolve=>setTimeout(resolve,10));
+    expect(db.diagnostics()).toMatchObject({available:false,recovering:false,restartCount:4,consecutiveRestarts:4,nextRetryAt:expect.any(String)});
     await db.close();
+  });
+
+  it("keeps retrying on a backoff after the immediate restarts fail, and recovers",async()=>{
+    const fs=await import("node:fs"),os=await import("node:os");
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"db-flaky-")),dbPath=path.join(dir,"deck.sqlite"),events:Array<{reason:string;nextRetryAt:string|null;workerStderr:string|null}>=[];
+    const db=new DeckDatabase(path.resolve("tests/fixtures/flaky-sqlite-worker.py"),dbPath,{defaultTimeoutMs:3000,recoveryBackoffMs:[40],onRecoveryEvent:event=>events.push(event)});
+    try{
+      for(let attempt=0;attempt<300&&db.diagnostics().restartCount<5;attempt++)await new Promise(resolve=>setTimeout(resolve,10));
+      expect(db.diagnostics().restartCount).toBeGreaterThanOrEqual(5);
+      expect(events.some(event=>event.nextRetryAt!==null)).toBe(true);
+      expect(events.some(event=>event.workerStderr?.includes("database is locked"))).toBe(true);
+      fs.writeFileSync(`${dbPath}.ready`,"");
+      let result:unknown=null;
+      for(let attempt=0;attempt<300&&!result;attempt++){result=await db.request("ping",{},500).catch(()=>null);if(!result)await new Promise(resolve=>setTimeout(resolve,10));}
+      expect(result).toMatchObject({operation:"ping"});
+      expect(db.diagnostics()).toMatchObject({available:true,consecutiveRestarts:0,nextRetryAt:null});
+    }finally{await db.close();fs.rmSync(dir,{recursive:true,force:true});}
+  });
+
+  it("does not start a replacement worker while the previous one is still alive",async()=>{
+    const fs=await import("node:fs"),os=await import("node:os");
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"db-stubborn-")),dbPath=path.join(dir,"deck.sqlite");
+    // No SIGUSR1 stack dump here: the fixture has no handler, so it would die on it
+    // and the test could not observe a worker that outlives SIGTERM.
+    const db=new DeckDatabase(path.resolve("tests/fixtures/stubborn-sqlite-worker.py"),dbPath,{defaultTimeoutMs:3000,hangTimeoutMs:60,hangDumpWaitMs:0});
+    try{
+      const first=await db.request<{pid:number}>("ready");
+      await expect(db.request("hang",{},30)).rejects.toMatchObject({kind:"timeout"});
+      // SIGTERM is ignored; SIGKILL follows after 1s. Until then no second worker may exist.
+      await new Promise(resolve=>setTimeout(resolve,600));
+      expect(fs.readFileSync(`${dbPath}.pids`,"utf8").trim().split("\n")).toEqual([String(first.pid)]);
+      await waitForRecovery(db);
+      const second=await db.request<{pid:number}>("after",{},2000);
+      expect(second.pid).not.toBe(first.pid);
+      expect(()=>process.kill(first.pid,0)).toThrow();
+    }finally{await db.close();fs.rmSync(dir,{recursive:true,force:true});}
   });
 });

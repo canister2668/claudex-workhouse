@@ -1,9 +1,21 @@
 #!/usr/bin/env python3
 import json
 import os
+import hashlib
 import sqlite3
 import sys
 import traceback
+import faulthandler
+import signal
+import time
+
+# A hung worker is killed by the parent's watchdog. Before that, the parent sends
+# SIGUSR1 so the stack of every thread lands on stderr, which the recovery log keeps.
+if hasattr(signal,"SIGUSR1"): faulthandler.register(signal.SIGUSR1,file=sys.stderr,all_threads=True)
+WORKER_STARTED_AT=time.monotonic()
+def worker_diagnostic(message):
+    try: print(f"[sqlite-worker pid={os.getpid()} +{(time.monotonic()-WORKER_STARTED_AT)*1000:.0f}ms] {message}",file=sys.stderr,flush=True)
+    except Exception: pass
 
 db_path = sys.argv[1]
 db = sqlite3.connect(db_path, timeout=5, isolation_level=None)
@@ -43,6 +55,7 @@ CREATE INDEX IF NOT EXISTS tasks_updated_idx ON tasks(updated_at DESC);
 CREATE INDEX IF NOT EXISTS tasks_history_cursor_idx ON tasks(updated_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS tasks_native_idx ON tasks(provider, native_id);
 CREATE INDEX IF NOT EXISTS tasks_thread_idx ON tasks(provider,thread_id);
+CREATE INDEX IF NOT EXISTS tasks_provider_updated_idx ON tasks(provider,updated_at DESC);
 CREATE INDEX IF NOT EXISTS tasks_active_status_idx ON tasks(status,updated_at DESC) WHERE status IN ('pending','queued','running','waiting','unknown');
 CREATE TABLE IF NOT EXISTS task_search_documents (
   task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
@@ -664,7 +677,9 @@ SEARCH_FOLD_EXPANSIONS={"ß":"ss","ς":"σ","ſ":"s","ﬀ":"ff","ﬁ":"fi","ﬂ"
 def fold_search_text(value):
     return str(value or "").lower().translate(str.maketrans(SEARCH_FOLD_EXPANSIONS))
 
+worker_diagnostic("connected; acquiring startup write lock")
 db.execute("BEGIN IMMEDIATE")
+worker_diagnostic("startup write lock acquired")
 try:
     for name,declaration in [
       ("job_id","TEXT"),("ownership","TEXT NOT NULL DEFAULT 'unknown'"),("source","TEXT NOT NULL DEFAULT 'unknown'"),
@@ -799,8 +814,8 @@ try:
             db.execute(f"UPDATE {table} SET {column}=REPLACE({column},?,?) WHERE {column} IS NOT NULL",(current_root,new_root))
         db.execute("UPDATE workspace_roots SET canonical_path=REPLACE(canonical_path,?,?) WHERE canonical_path=? OR canonical_path LIKE ?",(current_root,new_root,current_root,f"{current_root}/%"))
     db.execute("UPDATE workspaces SET last_git_status_json=REPLACE(last_git_status_json,?,?) WHERE last_git_status_json IS NOT NULL",(previous_root,new_root))
-    db.execute("UPDATE tasks SET cwd=? WHERE project_id=? AND cwd IS NOT NULL",(new_root,product))
-    db.execute("UPDATE codex_threads SET cwd=? WHERE project_id=? AND cwd IS NOT NULL",(new_root,product))
+    db.execute("UPDATE tasks SET cwd=? WHERE project_id=? AND cwd IS NOT NULL AND cwd<>?",(new_root,product,new_root))
+    db.execute("UPDATE codex_threads SET cwd=? WHERE project_id=? AND cwd IS NOT NULL AND cwd<>?",(new_root,product,new_root))
     db.execute("UPDATE workspaces SET canonical_path=?,relative_path='.',display_name='Claudex Workhouse' WHERE project_id=?",(new_root,product))
     db.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at,description) VALUES(2,datetime('now'),'Codex full session management')")
     db.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at,description) VALUES(3,datetime('now'),'Execution hosts, workspaces, handoff and work chains')")
@@ -1134,9 +1149,19 @@ def handle(op, p):
         since=p.get("since")
         if p.get("threadId"):
             return [task_row(r) for r in db.execute("SELECT * FROM tasks WHERE provider=? AND thread_id=? ORDER BY updated_at DESC LIMIT ?",(p["provider"],p["threadId"],p.get("limit",5000)))]
+        if p.get("page"):
+            # Keyset page: (updated_at,id) strictly below the cursor, newest first.
+            if p.get("cursorUpdatedAt"):
+                return [task_row(r) for r in db.execute("SELECT * FROM tasks WHERE provider=? AND (updated_at<? OR (updated_at=? AND id<?)) ORDER BY updated_at DESC,id DESC LIMIT ?",(p["provider"],p["cursorUpdatedAt"],p["cursorUpdatedAt"],p["cursorId"],p.get("limit",200)))]
+            return [task_row(r) for r in db.execute("SELECT * FROM tasks WHERE provider=? ORDER BY updated_at DESC,id DESC LIMIT ?",(p["provider"],p.get("limit",200)))]
         if since:
             return [task_row(r) for r in db.execute("SELECT * FROM tasks WHERE provider=? AND updated_at>? ORDER BY updated_at DESC LIMIT ?",(p["provider"],since,p.get("limit",5000)))]
         return [task_row(r) for r in db.execute("SELECT * FROM tasks WHERE provider=? ORDER BY updated_at DESC LIMIT ?",(p["provider"],p.get("limit",5000)))]
+    if op == "list_thread_image_outputs":
+        # Each task row keeps only its own images; a session's set is the
+        # union over its rows. Only that JSON field is read, not whole rows.
+        rows=db.execute("SELECT json_extract(metadata_json,'$.imageOutputs') AS outputs FROM tasks WHERE provider=? AND thread_id=? AND json_array_length(metadata_json,'$.imageOutputs')>0 ORDER BY created_at",(p["provider"],p["threadId"])).fetchall()
+        return [json.loads(r["outputs"]) for r in rows]
     if op == "list_provider_task_links_by_threads":
         thread_ids=[str(value) for value in p.get("threadIds",[])[:100] if value]
         if not thread_ids: return []
@@ -1151,19 +1176,28 @@ def handle(op, p):
                  "status":r["status"],"createdAt":r["created_at"]} for r in rows]
     if op == "list_provider_task_ids": return [r["id"] for r in db.execute("SELECT id FROM tasks WHERE provider=?",(p["provider"],))]
     if op == "list_provider_task_refresh_rows":
-        # Callers compare identity/status/timestamps and only read metadata of
-        # external mirrors. Owned rows carry tens of MB of metadata on a mature
-        # table, and shipping it every refresh stalled the serialized worker.
-        rows=db.execute("""SELECT id,provider,thread_id,project_id,title,status,created_at,updated_at,owned,ownership,source,cwd,last_seen_at,
-                                 command_marker,job_id,execution_host_id,workspace_id,provider_session_id,
-                                 CASE WHEN owned=0 THEN metadata_json END AS metadata_json
-                            FROM tasks WHERE provider=?""",(p["provider"],))
-        return [{"id":r["id"],"provider":r["provider"],"nativeId":r["id"],"threadId":r["thread_id"],"projectId":r["project_id"],"title":r["title"],"prompt":"","status":r["status"],"createdAt":r["created_at"],"updatedAt":r["updated_at"],"result":None,"error":None,"log":"","owned":bool(r["owned"]),"ownership":r["ownership"],"source":r["source"],"cwd":r["cwd"],"lastSeenAt":r["last_seen_at"],"commandMarker":r["command_marker"],"jobId":r["job_id"],"executionHostId":r["execution_host_id"],"workspaceId":r["workspace_id"],"providerSessionId":r["provider_session_id"],"metadata":json.loads(r["metadata_json"] or "{}")} for r in rows]
+        columns="id,thread_id,status,updated_at,provider_session_id,owned,ownership" if p["provider"]=="claude" else "id,thread_id,title,status,updated_at"
+        query="SELECT "+columns+" FROM tasks WHERE provider=?"
+        params=[p["provider"]]
+        if p.get("ids") is not None:
+            query+=" AND id IN (SELECT value FROM json_each(?))"
+            params.append(json.dumps(p["ids"]))
+        rows=[object_row(r) for r in db.execute(query,params)]
+        for row in rows:
+            if "owned" in row: row["owned"]=bool(row["owned"])
+        return rows
     # Callers polling for approvals/user-input/conflicts only care about tasks
     # that can still change. A handful of active rows is far cheaper to return
     # than the whole table, whose rows carry prompt/result/log payloads.
     if op == "list_active_tasks": return [task_row(r) for r in db.execute("SELECT * FROM tasks WHERE status IN ('pending','queued','starting','running','waiting','stopping','unknown') ORDER BY updated_at DESC")]
     if op == "upsert_task":
+        # Polling paths re-save tasks that did not change. A full-row rewrite
+        # (log, metadata), its search document and a WAL commit for an
+        # identical row is pure I/O on the single serialized worker, so an
+        # unchanged row is answered from storage without opening a write.
+        incoming=task_values(p["task"])
+        existing=db.execute("SELECT * FROM tasks WHERE id=?",(p["task"]["id"],)).fetchone()
+        if existing is not None and all(existing[c]==v for c,v in zip(TASK_COLUMNS,incoming)): return task_row(existing)
         marks=",".join("?" for _ in TASK_COLUMNS)
         updates=",".join(f"{c}=excluded.{c}" for c in TASK_COLUMNS if c != "id")
         try:
@@ -1817,8 +1851,48 @@ def handle(op, p):
         except Exception:
             if db.in_transaction: db.execute("ROLLBACK")
             raise
+    if op == "list_conversation_document_sessions":
+        return [object_row(row,{"metadata_json"}) for row in db.execute("SELECT id,title,status,updated_at,json_object('conclusionMarkdown',json_extract(metadata_json,'$.conclusionMarkdown')) AS metadata_json FROM collaboration_sessions WHERE mode='debate' AND json_type(metadata_json,'$.conclusionMarkdown')='object' ORDER BY updated_at DESC")]
+    if op == "list_credit_waiting_sessions":
+        return [object_row(row,{"current_turn_counts_json","metadata_json"}) for row in db.execute("SELECT * FROM collaboration_sessions WHERE archived_at IS NULL AND status='waiting-user' AND outcome='paid-credit-consent-required' ORDER BY updated_at DESC")]
+    if op == "list_update_blocker_rows":
+        return {"tasks":[dict(row) for row in db.execute("SELECT id,status FROM (SELECT id,status,updated_at FROM tasks ORDER BY updated_at DESC LIMIT 500) WHERE status IN ('pending','queued','running','waiting','unknown') ORDER BY updated_at DESC")],
+                "sessions":[dict(row) for row in db.execute("SELECT id,status FROM collaboration_sessions WHERE archived_at IS NULL AND status IN ('draft','starting','running','cancel-requested') ORDER BY updated_at DESC")]}
+    if op == "list_provider_quota_rows":
+        return [object_row(row,{"metadata_json"}) for row in db.execute("""SELECT id,thread_id,updated_at,status,
+        CASE WHEN ? THEN error END AS error,
+        CASE WHEN ? THEN CASE WHEN instr(log,char(0))>0 THEN log ELSE substr(log,-16384) END ELSE '' END AS log,
+        json_object('modelBackend',json_extract(metadata_json,'$.modelBackend'),
+                    'outputUsage',json_extract(metadata_json,'$.outputUsage'),
+                    'conversationUsage',json_extract(metadata_json,'$.conversationUsage')) AS metadata_json
+        FROM tasks WHERE provider=? AND updated_at>? ORDER BY updated_at DESC LIMIT 5000""",(bool(p.get("includeSignals")),bool(p.get("includeSignals")),p["provider"],p["since"]))]
+    if op == "poll_collaboration_list":
+        db.execute("BEGIN")
+        try:
+            version=handle("collaboration_list_version",p)
+            if p.get("version")==version: return {"unchanged":True}
+            return {"version":version,"collaborations":handle("list_collaboration_sessions",{**p,"summary":True,"excludeAssist":True}),"assists":handle("list_assist_index",p)}
+        finally:
+            db.execute("ROLLBACK")  # End the read snapshot.
+    if op == "collaboration_list_version":
+        where="" if p.get("includeArchived") else " WHERE archived_at IS NULL"
+        value=db.execute("SELECT group_concat(entry,'|') FROM (SELECT id||':'||revision||':'||updated_at||':'||coalesce(work_chain_id,'') AS entry FROM collaboration_sessions"+where+" ORDER BY id)").fetchone()[0] or ""
+        return hashlib.sha256(value.encode()).hexdigest()
+    if op == "list_assist_index":
+        where="" if p.get("includeArchived") else " AND archived_at IS NULL"
+        return [object_row(r) for r in db.execute("SELECT id,title,status,mode,source_task_id,work_chain_id,updated_at FROM collaboration_sessions WHERE mode='assist'"+where+" ORDER BY updated_at DESC")]
     if op == "list_collaboration_sessions":
-        sql="SELECT * FROM collaboration_sessions"+("" if p.get("includeArchived") else " WHERE archived_at IS NULL")+" ORDER BY updated_at DESC"
+        where="" if p.get("includeArchived") else " WHERE archived_at IS NULL"
+        if p.get("excludeAssist"): where+=(" AND " if where else " WHERE ")+"mode!='assist'"
+        if p.get("summary"):
+            # List views poll this; per-participant tone snapshots and source snapshots are ~80% of the bytes
+            # and only the detail view and the orchestrator read them.
+            sql="SELECT *,json_remove(metadata_json,'$.participantToneSnapshots','$.sourceContentSnapshot') AS metadata_summary FROM collaboration_sessions"+where+" ORDER BY updated_at DESC"
+            rows=[]
+            for r in db.execute(sql):
+                row=dict(r);row["metadata_json"]=row.pop("metadata_summary");rows.append(object_row(row,{"current_turn_counts_json","metadata_json"}))
+            return rows
+        sql="SELECT * FROM collaboration_sessions"+where+" ORDER BY updated_at DESC"
         return [object_row(r,{"current_turn_counts_json","metadata_json"}) for r in db.execute(sql)]
     if op == "list_collaboration_sessions_by_work_chain_ids":
         ids=[item for item in (p.get("chainIds") or []) if isinstance(item,str) and item][:200]
@@ -1947,12 +2021,16 @@ def handle(op, p):
             raise
     raise ValueError("unsupported db operation: "+op)
 
+worker_diagnostic("startup complete; serving requests")
 for line in sys.stdin:
+    started=None
+    request={}
     try:
         request=json.loads(line)
+        started=time.perf_counter()
         result=handle(request["op"],request.get("params",{}))
-        print(json.dumps({"id":request["id"],"ok":True,"result":result},ensure_ascii=False),flush=True)
+        print(json.dumps({"id":request["id"],"ok":True,"result":result,"workerMs":round((time.perf_counter()-started)*1000,2)},ensure_ascii=False),flush=True)
     except Exception as error:
-        print(json.dumps({"id":request.get("id") if 'request' in locals() else None,"ok":False,"error":str(error)},ensure_ascii=False),flush=True)
+        print(json.dumps({"id":request.get("id") if 'request' in locals() else None,"ok":False,"error":str(error),**({"workerMs":round((time.perf_counter()-started)*1000,2)} if started is not None else {})},ensure_ascii=False),flush=True)
 
 db.close()

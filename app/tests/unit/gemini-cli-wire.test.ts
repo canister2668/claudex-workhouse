@@ -45,8 +45,8 @@ describe("Vertex multimodal tool wire compatibility",()=>{
     expect(retry(true,false,{aborted:false})).toBe(false);
     expect(retry(true,true,{aborted:false})).toBe(false);
   });
-  it("patches the native CLI seam and preserves nested media while stripping call prefixes",()=>{
-    const source=fs.readFileSync(new URL("../fixtures/gemini-cli-0.55.1-wire.txt",import.meta.url),"utf8");
+  it.each(["0.55.1","0.67.0","0.70.0"])("patches the native CLI %s seam and preserves nested media while stripping call prefixes",version=>{
+    const source=fs.readFileSync(new URL(`../fixtures/gemini-cli-${version}-wire.txt`,import.meta.url),"utf8");
     const context=vm.createContext({});
     context[Symbol.for("workhouse.geminiWireContents")]=geminiWireContents;
     const send=vm.runInContext(patchGeminiWireSource(source)+"; send",context);

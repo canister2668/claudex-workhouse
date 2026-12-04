@@ -56,7 +56,7 @@ test("a follow-up turn keeps the open session on the running task", async ({ pag
   await expect(badge).toHaveAttribute("data-state", "completed");
 
   await page.locator(".composer textarea").fill("이어서 보낸 요청");
-  await page.locator(".composer .send").click();
+  await page.locator(".detail-composer .composer-main").click();
   await expect.poll(() => started).toBe(true);
 
   // The follow-up is the turn the worker is running, so the session must show it
@@ -88,7 +88,7 @@ test("a queued turn moves the open session onto the task the queue started", asy
   const started = { ...base, id: "claude:queue-started", nativeId: "qs", status: "running", prompt: "큐에서 시작", createdAt: new Date(Date.parse(now) + 2000).toISOString(), updatedAt: new Date(Date.parse(now) + 2000).toISOString() };
 
   let dispatched = false;
-  setTimeout(() => { dispatched = true; }, 1500);
+  // Signal queue dispatch after the initial completed turn is on screen.
   await page.route("**/api/**", async (route) => {
     const pathname = new URL(route.request().url()).pathname;
     const json = (value: unknown) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(value) });
@@ -114,5 +114,6 @@ test("a queued turn moves the open session onto the task the queue started", asy
   // The right rail's status row is gone; the heading badge carries the same state.
   const badge = page.locator(".task-heading .task-heading-top .status-badge");
   await expect(badge).toHaveAttribute("data-state", "completed");
+  dispatched = true;
   await expect(badge).toHaveAttribute("data-state", RUNNING_BADGE, { timeout: 20_000 });
 });

@@ -10,7 +10,8 @@ async function waitFor(check:()=>boolean){for(let index=0;index<50;index++){if(c
 
 describe("runtime update coordinator",()=>{
   it("normalizes provider toggles safely",()=>{
-    expect(normalizeRuntimeAutoUpdate({providers:{codex:true,claude:"yes"}})).toEqual({version:1,providers:{codex:true,claude:false,grok:true}});
+    expect(normalizeRuntimeAutoUpdate({providers:{codex:true,claude:"yes"}})).toEqual({version:1,providers:{codex:true,claude:false,grok:true,"gemini-cli":true,antigravity:true}});
+    expect(normalizeRuntimeAutoUpdate({providers:{codex:false,claude:false,"gemini-cli":false}}).providers["gemini-cli"]).toBe(false);
     expect(normalizeRuntimeAutoUpdate({providers:{codex:false,claude:false,grok:false}}).providers.grok).toBe(false);
     expect(normalizeRuntimeAutoUpdate(null)).toEqual(DEFAULT_RUNTIME_AUTO_UPDATE);
   });

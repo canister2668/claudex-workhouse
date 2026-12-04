@@ -1,6 +1,7 @@
 import {afterEach,describe,expect,it,vi}from"vitest";
 import {LIVENESS_DEAD_MS,LIVENESS_QUIET_MS,LIVENESS_STALE_MS,deriveTaskLiveness,effectiveTransport,livenessFreshness,phaseForEvent,resetTaskLivenessForTests,rotateBuckets,subscribeTaskLiveness,taskLivenessRegistrySizeForTests}from"../../src/web/liveness";
 import {setLocale}from"../../src/web/i18n";
+import {resetTaskStreamsForTests}from"../../src/web/task-stream";
 
 class FakeEventSource{
   onerror:((event:any)=>void)|null=null;
@@ -124,5 +125,28 @@ describe("task liveness",()=>{
     expect(taskLivenessRegistrySizeForTests()).toBe(1);
     stop();
     expect(taskLivenessRegistrySizeForTests()).toBe(0);
+  });
+});
+
+describe("liveness store notifications",()=>{
+  afterEach(()=>{resetTaskLivenessForTests();resetTaskStreamsForTests();vi.useRealTimers();vi.unstubAllGlobals();});
+  it("notifies subscribers once for a burst of replayed events",()=>{
+    vi.useFakeTimers();
+    const sources:Array<{emit:(type:string,data:unknown)=>void}>=[];
+    vi.stubGlobal("EventSource",class{
+      listeners=new Map<string,Array<(event:any)=>void>>();onerror=null;
+      constructor(){sources.push(this);}
+      addEventListener(type:string,listener:(event:any)=>void){this.listeners.set(type,[...(this.listeners.get(type)??[]),listener]);}
+      emit(type:string,data:unknown){for(const listener of this.listeners.get(type)??[])listener({data:JSON.stringify(data)});}
+      close(){}
+    });
+    const counts:number[]=[];
+    const stop=subscribeTaskLiveness({provider:"codex",taskId:"task-burst",after:0,onChange:value=>counts.push(value.eventCount)});
+    const before=counts.length;
+    for(let sequence=1;sequence<=300;sequence++)sources[0].emit("agent-event",{type:"command_started",content:`step ${sequence}`,sequence,eventId:`event:${sequence}`});
+    expect(counts.length).toBe(before);
+    vi.runOnlyPendingTimers();
+    expect(counts.slice(before)).toEqual([300]);
+    stop();
   });
 });

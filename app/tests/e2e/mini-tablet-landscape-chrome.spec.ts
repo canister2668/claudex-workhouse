@@ -51,7 +51,7 @@ test("mini-tablet landscape hides bottom chrome completely and restores it at th
 
   await conversation.evaluate(element=>element.scrollTo({top:element.scrollHeight}));
   await expect(drawer).toHaveCSS("opacity","1");
-  const controlsToggle=page.locator(".mobile-controls-toggle");
+  const controlsToggle=composer.getByRole("button",{name:"첨부 메뉴"});
   await controlsToggle.click();
   await controlsToggle.click();
   await conversation.evaluate(element=>{element.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true}));element.scrollTop=Math.max(80,element.scrollHeight/2);element.dispatchEvent(new Event("scroll"));});

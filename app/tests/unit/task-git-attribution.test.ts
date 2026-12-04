@@ -13,7 +13,7 @@ describe("task Git attribution",()=>{
       version:2,
       capturedAt,
       observedFiles:["app/a.ts","app/b.ts","app/committed.ts"],
-      dirtyFilesAtCapture:["app/a.ts","app/b.ts","other.ts"],
+      dirtyFilesAtCapture:["app/a.ts","app/b.ts"],
       commitAtCapture:"abcdef123456"
     });
   });
@@ -26,8 +26,8 @@ describe("task Git attribution",()=>{
   it("adds active-task events to stored attribution without waiting for task completion",()=>{
     expect(mergeLiveTaskGitAttribution([
       {type:"file_change_completed",content:"",metadata:{path:"live.ts",pathBase:"workspace"}}
-    ],{version:1,capturedAt:"before",observedFiles:["stored.ts"]},"now")).toEqual({
-      version:2,capturedAt:"now",observedFiles:["live.ts","stored.ts"],dirtyFilesAtCapture:[],commitAtCapture:null
+    ],{version:1,capturedAt:"before",observedFiles:["stored.ts"],dirtyFilesAtCapture:["stored.ts","unrelated.ts"]},"now")).toEqual({
+      version:2,capturedAt:"now",observedFiles:["live.ts","stored.ts"],dirtyFilesAtCapture:["stored.ts"],commitAtCapture:null
     });
   });
 });

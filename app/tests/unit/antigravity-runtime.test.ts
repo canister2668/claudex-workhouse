@@ -1,5 +1,5 @@
 import {describe,expect,it} from "vitest";
-import {antigravityConversationId,antigravityFinalResponse,antigravityTextValue,normalizeAntigravityOutputEvents,parseAntigravityModels} from "../../src/server/antigravity-runtime";
+import {antigravityConversationId,antigravityFinalResponse,antigravityTextValue,normalizeAntigravityOutputEvents,parseAntigravityModels,antigravityStepEvent} from "../../src/server/antigravity-runtime";
 
 describe("Antigravity runtime adapters",()=>{
   it("extracts conversation identity from structured init events",()=>{
@@ -24,5 +24,18 @@ describe("Antigravity runtime adapters",()=>{
       {id:"Gemini 3.5 Flash (High)",displayName:"Gemini 3.5 Flash (High)",source:"runtime"},
       {id:"Claude Opus 4.6 (Thinking)",displayName:"Claude Opus 4.6 (Thinking)",source:"runtime"}
     ]);
+  });
+  it("splits the tab-separated id and display name agy 1.4.4+ prints",()=>{
+    expect(parseAntigravityModels("Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-low\tClaude Opus 5.5 (Low)\ngemini-4-neon-high\tGemini 4 Neon (High)\n")).toEqual([
+      {id:"gemini-4-neon-high",displayName:"Gemini 4 Neon (High)",source:"runtime"},
+      {id:"claude-opus-5-5-low",displayName:"Claude Opus 5.5 (Low)",source:"runtime"}
+    ]);
+  });
+  it("maps agy 1.5 tool steps to command and tool events",()=>{
+    const step=(state:string,extra:any)=>({event:"step_update",step_update:{step_index:7,state,step_type:"tool",...extra}});
+    expect(antigravityStepEvent(step("ACTIVE",{tool_name:"run_command",tool_info:{name:"run_command",parameters:{CommandLine:"ls -la"}}}))).toEqual({type:"command_started",content:"ls -la",toolName:"run_command",itemId:"agy-step-7"});
+    expect(antigravityStepEvent(step("DONE",{tool_name:"read_file",tool_info:{name:"read_file",parameters:{Path:"/a.ts"},output:"76 lines"}}))).toEqual({type:"tool_completed",content:"76 lines",toolName:"read_file",itemId:"agy-step-7"});
+    expect(antigravityStepEvent(step("ERROR",{tool_name:"manage_task",tool_info:{name:"manage_task",error:{message:"not running"}}}))).toMatchObject({type:"tool_completed",status:"failed",isError:true,content:"not running"});
+    expect(antigravityStepEvent({event:"step_update",step_update:{step_type:"agent_response",state:"DONE"}})).toBeNull();
   });
 });
