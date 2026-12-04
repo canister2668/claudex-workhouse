@@ -40,7 +40,10 @@ test("keeps Claude context compacted instead of restoring a legacy cumulative 10
 
   await page.goto("/?task=context-task");
   const meter=page.locator(".context-meter");
-  await expect(meter.locator(".context-summary")).toContainText("컨텍스트 정리됨");
+  const summary=meter.locator(".context-summary");
+  await expect(summary).toHaveAccessibleName("Claude 컨텍스트 정리됨");
+  const compact=page.viewportSize()!.width<=760;
+  await expect(summary).toHaveText(compact?"—":"컨텍스트 정리됨");
   await expect(meter.locator(".context-summary")).not.toContainText("100%");
   await expect(meter.locator(".context-window-card")).toHaveCount(0);
   await meter.locator(".context-summary").click();
