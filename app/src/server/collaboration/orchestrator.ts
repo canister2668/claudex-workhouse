@@ -671,7 +671,14 @@ export class CollaborationOrchestrator {
     if(revision.run.status!=="completed"||!revision.result){await this.setSession(session,"partial","conclusion-revision","conclusion-revision-failed");throw Object.assign(new Error("The second provider could not revise the conclusion."),{statusCode:502});}
     const revised=conversationRelayContent(revision.result.content).replace(/^```(?:markdown|md)?\s*|\s*```$/gi,"").trim();
     const content=[`# 대화 결론`,``,`- 초안: ${participants[0].provider}` ,`- 보완: ${participants[1].provider}`,`- 근거 세션: ${id}`,`- 작성 시각: ${now()}`,``,revised].join("\n");
-    const written=await this.writeConclusion({workspaceId:input.workspaceId,relativePath:input.relativePath,content});
+    let written:Awaited<ReturnType<ConversationConclusionWriter>>;
+    try{written=await this.writeConclusion({workspaceId:input.workspaceId,relativePath:input.relativePath,content});}
+    catch(error){
+      const current=await this.db.getCollaborationSession(id) as CollaborationSession|null??session;
+      const restored=await this.db.upsertCollaborationSession({...current,status:original.status,outcome:original.outcome,currentStep:"conclusion-write-failed",completedAt:original.status==="waiting-user"?null:(current.completedAt??now()),updatedAt:now()}) as CollaborationSession;
+      this.emit("collaboration/status",restored,null,null,{status:restored.status,currentStep:"conclusion-write-failed"});
+      throw error;
+    }
     session=await this.db.upsertCollaborationSession({...session,status:original.status,outcome:original.outcome,currentStep:"conclusion-ready",completedAt:original.status==="waiting-user"?null:now(),metadata:{...session.metadata,conclusionMarkdown:{...written,workspaceId:input.workspaceId,draftProvider:participants[0].provider,revisionProvider:participants[1].provider,createdAt:now()}},updatedAt:now()}) as CollaborationSession;
     this.emit("collaboration/status",session,null,null,{status:session.status,currentStep:"conclusion-ready",conclusionMarkdown:session.metadata.conclusionMarkdown});
     return{session,file:written};

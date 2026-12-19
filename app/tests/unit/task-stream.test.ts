@@ -126,4 +126,35 @@ describe("shared task stream broker",()=>{
     expect(detailEvents).toEqual([expect.objectContaining({content:"상세 화면 복구",sequence:7})]);
     stopAvatar();stopDetail();
   });
+
+  it("leaves HTTP/1 connections for input and prioritizes detail over avatars and list cards",()=>{
+    vi.stubGlobal("EventSource",FakeEventSource);
+    vi.stubGlobal("performance",{getEntriesByType:()=>[{nextHopProtocol:"http/1.1"}]});
+    const open=()=>FakeEventSource.instances.filter(source=>!source.closed).map(source=>source.url);
+    const subscribe=(taskId:string,replay=false,onResync?:()=>void)=>subscribeTaskStream({
+      provider:"codex",taskId,replay,onEvent:()=>{},onResync
+    });
+    const cards=Array.from({length:10},(_,index)=>subscribe("card-"+index));
+    expect(open()).toHaveLength(1);
+    const avatar=subscribe("avatar",false,()=>{});
+    expect(open()).toEqual([expect.stringContaining("/avatar/events/stream?tail=1")]);
+    const detail=subscribe("detail",true);
+    expect(open()).toEqual([expect.stringContaining("/detail/events/stream?after=0")]);
+    detail();
+    expect(open()).toEqual([expect.stringContaining("/avatar/events/stream?tail=1")]);
+    avatar();
+    expect(open()).toHaveLength(1);
+    cards.forEach(stop=>stop());
+    expect(open()).toHaveLength(0);
+  });
+
+  it("does not skip another subscriber's pending events when joining from a newer snapshot",()=>{
+    vi.stubGlobal("EventSource",FakeEventSource);
+    const onEvent=vi.fn(),second=vi.fn();
+    subscribeTaskStream({provider:"codex",taskId:"running",after:3,onEvent});
+    subscribeTaskStream({provider:"codex",taskId:"running",after:7,onEvent:second});
+    FakeEventSource.instances[0].emit("agent-event",{type:"message_delta",content:"a",sequence:4});
+    expect(onEvent).toHaveBeenCalledOnce();
+    expect(second).not.toHaveBeenCalled();
+  });
 });

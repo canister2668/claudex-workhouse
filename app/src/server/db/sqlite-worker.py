@@ -461,6 +461,7 @@ CREATE TABLE IF NOT EXISTS session_message_queue (
   error TEXT
 );
 CREATE INDEX IF NOT EXISTS session_message_queue_pending_idx ON session_message_queue(provider,thread_id,status,created_at,id);
+CREATE INDEX IF NOT EXISTS session_message_queue_dispatch_idx ON session_message_queue(created_at,id) WHERE status='queued';
 CREATE TABLE IF NOT EXISTS quota_task_reservations (
   id TEXT PRIMARY KEY,
   provider TEXT NOT NULL CHECK(provider IN ('codex','claude')),
@@ -659,6 +660,7 @@ FROM session_message_queue;
 DROP TABLE session_message_queue;
 ALTER TABLE session_message_queue_v17 RENAME TO session_message_queue;
 CREATE INDEX session_message_queue_pending_idx ON session_message_queue(provider,thread_id,status,created_at,id);
+CREATE INDEX IF NOT EXISTS session_message_queue_dispatch_idx ON session_message_queue(created_at,id) WHERE status='queued';
 COMMIT;
 """)
     except Exception:
@@ -1139,6 +1141,9 @@ def handle(op, p):
             rows.extend(db.execute(f"SELECT {columns} FROM tasks WHERE id IN ({marks}) AND status NOT IN (?,?,?,?,?)",[*task_ids,*active]))
         rows.sort(key=lambda row: row["updated_at"] or "",reverse=True)
         return [{"id":r["id"],"provider":r["provider"],"status":r["status"],"executionHostId":r["execution_host_id"],"updatedAt":r["updated_at"]} for r in rows]
+    if op == "get_task" and p.get("statusOnly"):
+        row=db.execute("SELECT status FROM tasks WHERE id=?", (p["id"],)).fetchone()
+        return row[0] if row else None
     if op == "get_task": return task_row(db.execute("SELECT * FROM tasks WHERE id=?", (p["id"],)).fetchone())
     if op == "get_managed_task_by_reference": return task_row(db.execute("SELECT * FROM tasks WHERE execution_host_id=? AND workspace_id=? AND owned=1 AND ownership='claudex-workhouse' AND source='claudex-workhouse' AND (id=? OR native_id=? OR thread_id=? OR provider_session_id=?) ORDER BY updated_at DESC LIMIT 1",(p["executionHostId"],p["workspaceId"],p["reference"],p["reference"],p["reference"],p["reference"])).fetchone())
     if op == "get_native_task": return task_row(db.execute("SELECT * FROM tasks WHERE provider=? AND native_id=? ORDER BY updated_at DESC LIMIT 1", (p["provider"],p["nativeId"])).fetchone())
@@ -1147,6 +1152,8 @@ def handle(op, p):
         # full row carries prompt/result/log, so a complete listing of a mature
         # table costs seconds on this host while a delta costs milliseconds.
         since=p.get("since")
+        if p.get("threadId") and p.get("recentOwned"):
+            return [task_row(r) for r in db.execute("SELECT * FROM tasks WHERE id IN (SELECT id FROM tasks WHERE provider=? AND thread_id=? AND owned=1 ORDER BY created_at DESC,id DESC LIMIT ?) ORDER BY created_at,id",(p["provider"],p["threadId"],p["limit"]))]
         if p.get("threadId"):
             return [task_row(r) for r in db.execute("SELECT * FROM tasks WHERE provider=? AND thread_id=? ORDER BY updated_at DESC LIMIT ?",(p["provider"],p["threadId"],p.get("limit",5000)))]
         if p.get("page"):
@@ -1229,7 +1236,16 @@ def handle(op, p):
     if op == "list_session_messages":
         return [object_row(r) for r in db.execute("SELECT * FROM session_message_queue WHERE provider=? AND thread_id=? AND status IN ('queued','dispatching','delivery-uncertain','failed') ORDER BY created_at,id",(p["provider"],p["threadId"]))]
     if op == "list_queued_session_messages":
-        return [object_row(r) for r in db.execute("SELECT * FROM session_message_queue WHERE status='queued' AND (error IS NULL OR error NOT LIKE 'paid-credit-consent-required:%') ORDER BY created_at,id LIMIT ?",(p.get("limit",100),))]
+        # Apply the dispatch limit to distinct eligible threads, not a single busy backlog.
+        if p.get("keysOnly"):
+            return [object_row(r) for r in db.execute("""SELECT q.id,q.provider,q.thread_id FROM session_message_queue q
+    WHERE q.status='queued' AND (q.error IS NULL OR q.error NOT LIKE 'paid-credit-consent-required:%')
+      AND q.id=(SELECT h.id FROM session_message_queue h WHERE h.provider=q.provider AND h.thread_id=q.thread_id
+        AND h.status='queued' AND (h.error IS NULL OR h.error NOT LIKE 'paid-credit-consent-required:%')
+        ORDER BY h.created_at,h.id LIMIT 1)
+    ORDER BY q.created_at,q.id LIMIT ?""",(p.get("limit",100),))]
+        fields="*"
+        return [object_row(r) for r in db.execute("SELECT "+fields+" FROM session_message_queue WHERE status='queued' AND (error IS NULL OR error NOT LIKE 'paid-credit-consent-required:%') ORDER BY created_at,id LIMIT ?",(p.get("limit",100),))]
     if op == "list_credit_waiting_session_messages":
         return [object_row(r) for r in db.execute("SELECT * FROM session_message_queue WHERE status='queued' AND error LIKE 'paid-credit-consent-required:%' ORDER BY created_at,id LIMIT ?",(p.get("limit",100),))]
     if op == "defer_session_message_credit":
@@ -2022,6 +2038,11 @@ def handle(op, p):
     raise ValueError("unsupported db operation: "+op)
 
 worker_diagnostic("startup complete; serving requests")
+# Node's readline also ends a line at U+2028/U+2029, which json.dumps leaves raw
+# with ensure_ascii=False; escape them so one stored string cannot split a response.
+def emit(payload):
+    print(json.dumps(payload,ensure_ascii=False).replace("\u2028","\\u2028").replace("\u2029","\\u2029"),flush=True)
+
 for line in sys.stdin:
     started=None
     request={}
@@ -2029,8 +2050,8 @@ for line in sys.stdin:
         request=json.loads(line)
         started=time.perf_counter()
         result=handle(request["op"],request.get("params",{}))
-        print(json.dumps({"id":request["id"],"ok":True,"result":result,"workerMs":round((time.perf_counter()-started)*1000,2)},ensure_ascii=False),flush=True)
+        emit({"id":request["id"],"ok":True,"result":result,"workerMs":round((time.perf_counter()-started)*1000,2)})
     except Exception as error:
-        print(json.dumps({"id":request.get("id") if 'request' in locals() else None,"ok":False,"error":str(error),**({"workerMs":round((time.perf_counter()-started)*1000,2)} if started is not None else {})},ensure_ascii=False),flush=True)
+        emit({"id":request.get("id") if 'request' in locals() else None,"ok":False,"error":str(error),**({"workerMs":round((time.perf_counter()-started)*1000,2)} if started is not None else {})})
 
 db.close()

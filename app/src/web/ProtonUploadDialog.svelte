@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "./uuid";
   import{CheckCircle2,CloudUpload,LoaderCircle,X}from"@lucide/svelte";
   import{t}from"./i18n";
   import type{TaskOutcomeFile}from"./task-outcome";
@@ -9,8 +10,8 @@
   let relativePath=candidates.find(item=>item.pathBase==="workspace")?.path??"",busy=false,error="",upload:any=null,completed=false;
   const sha256Label="SHA-256",examplePath="dist/result.zip";
   const formatBytes=(value:number)=>value<1024?`${value} B`:value<1024**2?`${(value/1024).toFixed(1)} KiB`:value<1024**3?`${(value/1024**2).toFixed(1)} MiB`:`${(value/1024**3).toFixed(2)} GiB`;
-  async function prepare(){if(!relativePath.trim()||busy)return;busy=true;error="";try{const data=await api(`/api/tasks/${encodeURIComponent(task.provider)}/${encodeURIComponent(task.id)}/proton-uploads/prepare`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({workspaceId:task.workspaceId,relativePath:relativePath.trim(),confirmExternalUpload:true})});upload=data.upload;}catch(e){error=e instanceof Error?e.message:String(e)}finally{busy=false;}}
-  async function execute(){if(!upload||busy)return;busy=true;error="";try{const data=await api(`/api/proton-drive/uploads/${encodeURIComponent(upload.id)}/execute`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({expectedSha256:upload.sourceSha256,confirmUpload:true})});upload=data.upload;completed=true;}catch(e){error=e instanceof Error?e.message:String(e)}finally{busy=false;}}
+  async function prepare(){if(!relativePath.trim()||busy)return;busy=true;error="";try{const data=await api(`/api/tasks/${encodeURIComponent(task.provider)}/${encodeURIComponent(task.id)}/proton-uploads/prepare`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({workspaceId:task.workspaceId,relativePath:relativePath.trim(),confirmExternalUpload:true})});upload=data.upload;}catch(e){error=e instanceof Error?e.message:String(e)}finally{busy=false;}}
+  async function execute(){if(!upload||busy)return;busy=true;error="";try{const data=await api(`/api/proton-drive/uploads/${encodeURIComponent(upload.id)}/execute`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({expectedSha256:upload.sourceSha256,confirmUpload:true})});upload=data.upload;completed=true;}catch(e){error=e instanceof Error?e.message:String(e)}finally{busy=false;}}
 </script>
 <div class="modal-backdrop proton-upload-backdrop" role="presentation" onclick={(event)=>event.target===event.currentTarget&&!busy&&onclose()}>
   <div class="modal proton-upload-dialog" role="dialog" aria-modal="true" aria-labelledby="proton-upload-title">

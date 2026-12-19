@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "./uuid";
   import{CircleCheck,CloudUpload,ExternalLink,KeyRound,LoaderCircle,LogOut,RefreshCw,ShieldAlert}from"@lucide/svelte";
   import{onDestroy,onMount}from"svelte";
   import{t}from"./i18n";
@@ -9,10 +10,10 @@
   const stateKey=()=>status?.state==="ready"&&status?.connected?"proton.connected":status?.state==="ready"?"proton.loginRequired":status?.state==="incompatible"?"proton.incompatible":status?.state==="not-installed"?"proton.notInstalled":"proton.unavailable";
   const formatBytes=(value:number)=>value<1024**3?`${(value/1024**2).toFixed(0)} MiB`:`${(value/1024**3).toFixed(1)} GiB`;
   async function load(){loading=true;notice="";try{const[config,current,history]=await Promise.all([api("/api/system-settings/proton-drive"),api("/api/proton-drive/status"),api("/api/proton-drive/uploads?limit=10")]);settings=config.settings;updatedAt=config.updatedAt;status=current;uploads=history.uploads??[];}catch(e){notice=e instanceof Error?e.message:String(e)}finally{loading=false;}}
-  async function save(){saving=true;notice="";try{const data=await api("/api/system-settings/proton-drive",{method:"PUT",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({settings,baseUpdatedAt:updatedAt})});settings=data.settings;updatedAt=data.updatedAt;notice=$t("proton.saved");}catch(e){notice=e instanceof Error?e.message:String(e)}finally{saving=false;}}
+  async function save(){saving=true;notice="";try{const data=await api("/api/system-settings/proton-drive",{method:"PUT",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({settings,baseUpdatedAt:updatedAt})});settings=data.settings;updatedAt=data.updatedAt;notice=$t("proton.saved");}catch(e){notice=e instanceof Error?e.message:String(e)}finally{saving=false;}}
   function poll(){if(!attempt||attempt.status!=="running")return;timer=setTimeout(async()=>{try{attempt=(await api(`/api/proton-drive/auth/attempts/${encodeURIComponent(attempt.id)}`)).attempt;if(attempt.status==="completed")await load();else poll();}catch(e){notice=e instanceof Error?e.message:String(e)}},2000);}
-  async function login(){notice="";try{attempt=(await api("/api/proton-drive/auth/attempts",{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:"{}"})).attempt;poll();}catch(e){notice=e instanceof Error?e.message:String(e)}}
-  async function logout(){if(!confirm($t("proton.logoutConfirm")))return;try{await api("/api/proton-drive/logout",{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:"{}"});await load();}catch(e){notice=e instanceof Error?e.message:String(e)}}
+  async function login(){notice="";try{attempt=(await api("/api/proton-drive/auth/attempts",{method:"POST",headers:{"Idempotency-Key":uuid()},body:"{}"})).attempt;poll();}catch(e){notice=e instanceof Error?e.message:String(e)}}
+  async function logout(){if(!confirm($t("proton.logoutConfirm")))return;try{await api("/api/proton-drive/logout",{method:"POST",headers:{"Idempotency-Key":uuid()},body:"{}"});await load();}catch(e){notice=e instanceof Error?e.message:String(e)}}
   onMount(()=>void load());onDestroy(()=>{if(timer)clearTimeout(timer)});
 </script>
 <section class="proton-settings">

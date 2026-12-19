@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { TEMP_STORAGE_MAX_BYTES, TEMP_SWEEP_INTERVAL_MS, TEMP_TASK_RETENTION_MS, TEMP_RETENTION_MS, TempStorageManager, type TempStorageEntry, type TempStorageOverview, type TempStorageScanStatus } from "./temp-storage.js";
 import type { DeckTask, Workspace } from "./types.js";
@@ -117,9 +118,27 @@ function safeRuntimeRoot(root:string,serviceUid:number){
   return{root:target,dedicated:!systemTempRoots.has(target)};
 }
 
-export function discoverRuntimeTempRoots(primaryRoot:string,workspaces:LocalWorkspace[],options:{serviceUid?:number;candidates?:RuntimeTempCandidate[];knownRoots?:RuntimeTempKnownRoot[]}={}):RootDescriptor[]{
+function defaultProtectedRoots(){
+  return[os.homedir(),process.env.HOME,process.cwd()].filter((item):item is string=>Boolean(item&&path.isAbsolute(item)));
+}
+
+// A root adopted from another process's TMPDIR is swept recursively, so it must never be a
+// home or workspace directory, an ancestor of one, or a folder inside a workspace.
+function adoptableRuntimeRoot(root:string,primary:string,workspaces:LocalWorkspace[],protectedRoots:string[]){
+  if(inside(root,primary))return false;
+  for(const item of protectedRoots)if(inside(root,normalized(item)))return false;
+  for(const workspace of workspaces){
+    const target=normalized(workspace.canonicalPath);
+    if(inside(root,target)||inside(target,root))return false;
+  }
+  return true;
+}
+
+export function discoverRuntimeTempRoots(primaryRoot:string,workspaces:LocalWorkspace[],options:{serviceUid?:number;candidates?:RuntimeTempCandidate[];knownRoots?:RuntimeTempKnownRoot[];protectedRoots?:string[]}={}):RootDescriptor[]{
   const serviceUid=options.serviceUid??process.getuid?.()??-1;
   const primary=normalized(primaryRoot),byRoot=new Map<string,RootDescriptor>();
+  const protectedRoots=options.protectedRoots??defaultProtectedRoots();
+  const adoptable=(root:string)=>adoptableRuntimeRoot(root,primary,workspaces,protectedRoots);
   byRoot.set(primary,{id:rootId(primary),root:primary,source:"workhouse",managedRoot:true,workspaces:[]});
   for(const workspace of workspaces.filter(item=>item.hostId==="local")){
     const root=workspaceTempRoot(primary,workspace.id),safe=safeRuntimeRoot(root,serviceUid);
@@ -128,7 +147,7 @@ export function discoverRuntimeTempRoots(primaryRoot:string,workspaces:LocalWork
   }
   for(const known of options.knownRoots??[]){
     const safe=safeRuntimeRoot(known.root,serviceUid);
-    if(!safe||safe.root===primary||inside(primary,safe.root))continue;
+    if(!safe||safe.root===primary||inside(primary,safe.root)||!adoptable(safe.root))continue;
     const linked=workspaces.filter(item=>item.hostId==="local"&&known.workspaceIds.includes(item.id));
     if(!linked.length)continue;
     byRoot.set(safe.root,{id:rootId(safe.root),root:safe.root,source:"workspace-runtime",managedRoot:safe.dedicated,workspaces:linked.map(item=>({id:item.id,displayName:item.displayName,canonicalPath:item.canonicalPath}))});
@@ -138,6 +157,7 @@ export function discoverRuntimeTempRoots(primaryRoot:string,workspaces:LocalWork
     const safe=safeRuntimeRoot(candidate.tempRoot,serviceUid);
     if(!safe)continue;
     if(safe.root!==primary&&inside(primary,safe.root))continue;
+    if(safe.root!==primary&&!adoptable(safe.root))continue;
     const linked=[...new Map(candidate.locations.map(location=>workspaceForLocation(location,workspaces)).filter((item):item is LocalWorkspace=>Boolean(item)).map(item=>[item.id,item])).values()];
     if(!linked.length)continue;
     const current=byRoot.get(safe.root)??{id:rootId(safe.root),root:safe.root,source:"workspace-runtime" as const,managedRoot:safe.dedicated,workspaces:[]};

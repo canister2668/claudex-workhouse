@@ -5,6 +5,7 @@ import { ja } from "./ja";
 import { ko } from "./ko";
 import { detectBrowserLocale, getCachedLocale, locale, setLocale } from "./locale-store";
 import { isSupportedLocale, type InterpolationValues, type SupportedLocale } from "./types";
+import { uuid } from "../uuid";
 
 export { locale, setLocale } from "./locale-store";
 export * from "./formatters";
@@ -60,7 +61,7 @@ export async function initializeLocale() {
     : getCachedLocale() ?? browser ?? "en";
   setLocale(resolved);
   if (response && response.saved !== true) {
-    try { await requestJson("/api/system-settings/locale", { method:"PUT", headers:{"Idempotency-Key":crypto.randomUUID()}, body:JSON.stringify({ locale:resolved }) }); } catch { /* server will remain authoritative once saving succeeds */ }
+    try { await requestJson("/api/system-settings/locale", { method:"PUT", headers:{"Idempotency-Key":uuid()}, body:JSON.stringify({ locale:resolved }) }); } catch { /* server will remain authoritative once saving succeeds */ }
   }
   return resolved;
 }
@@ -70,7 +71,7 @@ export async function saveLocale(next: SupportedLocale) {
   const previous = get(locale);
   setLocale(next);
   try {
-    const response: any = await requestJson("/api/system-settings/locale", { method:"PUT", headers:{"Idempotency-Key":crypto.randomUUID()}, body:JSON.stringify({ locale:next }) });
+    const response: any = await requestJson("/api/system-settings/locale", { method:"PUT", headers:{"Idempotency-Key":uuid()}, body:JSON.stringify({ locale:next }) });
     if (!isSupportedLocale(response?.locale)) throw new Error("Invalid locale response");
     setLocale(response.locale);
     return response.locale;

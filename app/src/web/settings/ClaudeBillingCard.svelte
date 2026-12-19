@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "../uuid";
   // Claude billing source: the signed-in subscription or a Console API key
   // (which spends the monthly Max/Team API credits). Saves on its own, like
   // the provider connection controls, because it changes who pays for the
@@ -57,7 +58,7 @@
   async function save(body: Record<string, unknown>) {
     saving = true;
     try {
-      const data = await requestJson("/api/system-settings/claude-billing", { method: "PUT", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify(body) });
+      const data = await requestJson("/api/system-settings/claude-billing", { method: "PUT", headers: { "Idempotency-Key": uuid() }, body: JSON.stringify(body) });
       if (data?.settings) apply(data.settings);
       apiKey = "";
       adminKey = "";

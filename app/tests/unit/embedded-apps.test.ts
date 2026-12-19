@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
 import Fastify from "fastify";
 import http from "node:http";
+import net from "node:net";
 import type { AddressInfo } from "node:net";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { EMBEDDED_APP_GATE_HEADER, embeddedAppRequestHeaders, parseEmbeddedApps, publicEmbeddedApp, registerEmbeddedApps } from "../../src/server/embedded-apps.js";
+import { EMBEDDED_APP_GATE_HEADER, embeddedAppRequestHeaders, embeddedAppTarget, parseEmbeddedApps, publicEmbeddedApp, registerEmbeddedApps } from "../../src/server/embedded-apps.js";
 import { normalizeEmbeddedApps } from "../../src/web/embedded-apps.js";
 
 describe("embedded app registry", () => {
@@ -94,6 +95,45 @@ describe("embedded app relay", () => {
     } finally {
       await app.close();
       upstream.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("embedded app relay target", () => {
+  const upstream = new URL("http://127.0.0.1:3420/");
+  it("keeps path and query on the registered upstream", () => {
+    expect(embeddedAppTarget("/api/apps/demo/x?y=1", upstream)?.toString()).toBe("http://127.0.0.1:3420/api/apps/demo/x?y=1");
+  });
+  it("refuses targets that would name another host", () => {
+    expect(embeddedAppTarget("http://attacker.example/api/apps/demo/x", upstream)).toBeNull();
+    expect(embeddedAppTarget("//attacker.example/api/apps/demo/x", upstream)).toBeNull();
+  });
+
+  it("never sends the gate token to a host named in an absolute-form request line", async () => {
+    const hits: Array<{ who: string; gate?: string }> = [];
+    const serve = (who: string) => http.createServer((req, res) => { hits.push({ who, gate: req.headers[EMBEDDED_APP_GATE_HEADER] as string }); res.end(who); });
+    const registered = serve("registered"), other = serve("other");
+    await Promise.all([registered, other].map(server => new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "embedded-apps-"));
+    fs.writeFileSync(path.join(dir, "gate"), "secret\n");
+    fs.writeFileSync(path.join(dir, "apps.json"), JSON.stringify({ apps: [{ id: "demo", upstream: `http://127.0.0.1:${(registered.address() as AddressInfo).port}`, gateTokenFile: path.join(dir, "gate") }] }));
+    const app = Fastify();
+    registerEmbeddedApps(app, path.join(dir, "apps.json"));
+    await app.listen({ port: 0, host: "127.0.0.1" });
+    try {
+      const otherPort = (other.address() as AddressInfo).port;
+      await new Promise<void>((resolve, reject) => {
+        const socket = net.connect((app.server.address() as AddressInfo).port, "127.0.0.1", () => socket.write(`GET http://127.0.0.1:${otherPort}/api/apps/demo/x HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`));
+        socket.on("data", () => {});
+        socket.on("error", reject);
+        socket.on("end", () => resolve());
+      });
+      expect(hits.filter(hit => hit.who === "other")).toEqual([]);
+    } finally {
+      await app.close();
+      registered.close();
+      other.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

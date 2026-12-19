@@ -3,6 +3,8 @@ import type {DeckTask} from "./types.js";
 const PREVIEW_LIMIT=320;
 const LIST_METADATA_KEYS=[
   "activity",
+  "workMode",
+  "automationLevel",
   "parallelAgents",
   "collaborationParticipantId",
   "collaborationSessionId",

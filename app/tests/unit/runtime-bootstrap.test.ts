@@ -29,6 +29,30 @@ describe("runtime bootstrap roots",()=>{
       });
     }finally{fs.rmSync(root,{recursive:true,force:true});}
   });
+  it("does not promote an app-issued Claude worker token into the restarted service",()=>{
+    // Placeholder values only; no real credential is involved.
+    const observe=(credential:string)=>{
+      const root=fs.mkdtempSync(path.join(os.tmpdir(),"launcher-token-"));
+      try{
+        fs.mkdirSync(path.join(root,"bin"));
+        fs.writeFileSync(path.join(root,"bin","runtime-bootstrap.mjs"),`
+          import fs from "node:fs";
+          const keys=["CLAUDE_CODE_OAUTH_TOKEN","CLAUDE_CODE_SUBPROCESS_ENV_SCRUB","CLAUDEX_WORKHOUSE_CLAUDE_CREDENTIAL"];
+          fs.writeFileSync("observed.json",JSON.stringify(Object.fromEntries(keys.map(k=>[k,process.env[k]??null]))));
+          process.exit(42);
+        `);
+        const result=spawnSync(process.execPath,[path.resolve("../bin/claudex-workhouse.mjs"),"start"],{
+          encoding:"utf8",env:{CLAUDEX_WORKHOUSE_ROOT:root,CLAUDEX_WORKHOUSE_SERVICE_HOME:root,CLAUDEX_WORKHOUSE_CURRENT_TASK_ID:"test",
+            CLAUDEX_WORKHOUSE_CLAUDE_CREDENTIAL:credential,CLAUDE_CODE_OAUTH_TOKEN:"placeholder-token",CLAUDE_CODE_SUBPROCESS_ENV_SCRUB:"1"}
+        });
+        expect(result.stderr).toContain("Runtime bootstrap failed (42)");
+        return JSON.parse(fs.readFileSync(path.join(root,"observed.json"),"utf8"));
+      }finally{fs.rmSync(root,{recursive:true,force:true});}
+    };
+    expect(observe("app-token")).toEqual({CLAUDE_CODE_OAUTH_TOKEN:null,CLAUDE_CODE_SUBPROCESS_ENV_SCRUB:null,CLAUDEX_WORKHOUSE_CLAUDE_CREDENTIAL:null});
+    // A token from the server's own environment stays the service's env token.
+    expect(observe("env-token")).toEqual({CLAUDE_CODE_OAUTH_TOKEN:"placeholder-token",CLAUDE_CODE_SUBPROCESS_ENV_SCRUB:null,CLAUDEX_WORKHOUSE_CLAUDE_CREDENTIAL:null});
+  });
   it("does not inherit an installer-owned provider path as a service override",()=>{
     const source=fs.readFileSync(path.resolve("..","bin","claudex-workhouse.mjs"),"utf8");
     expect(source).toContain('["CLAUDEX_WORKHOUSE_CODEX_BIN","CLAUDEX_WORKHOUSE_CLAUDE_BIN"]');

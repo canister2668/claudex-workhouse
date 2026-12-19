@@ -1,6 +1,6 @@
 {
   "name": "claudex-workhouse",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "private": true,
   "license": "AGPL-3.0-only",
   "repository": "https://github.com/canister2668/claudex-workhouse",
@@ -84,7 +84,7 @@
     ],
     "overrides": {
       "body-parser@>=2.0.0 <2.4.0": "2.4.0",
-      "cross-spawn@>=7.0.0 <7.1.0": "7.1.0",
+      "cross-spawn@>=7.0.0 <7.1.1": "7.1.1",
       "fast-uri@<3.1.8 >=3.0.0": "3.1.8",
       "fast-uri@<4.1.5 >=4.0.0": "4.1.5",
       "find-my-way@9.6.0": "9.7.0",

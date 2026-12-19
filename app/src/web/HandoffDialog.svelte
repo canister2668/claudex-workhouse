@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "./uuid";
   import { ArrowRight, Clipboard, GitCompareArrows, X } from "@lucide/svelte";
   import { t } from "./i18n";
   import ProviderExecutionPicker from "./ProviderExecutionPicker.svelte";
@@ -9,9 +10,9 @@
   const targetWorkspaces=()=>workspaces.filter(item=>item.hostId===targetHostId&&item.projectId===source.projectId);const hostLabel=(id:string)=>hosts.find(item=>item.id===id)?.displayName??id;
   async function load(){try{const[h,w]=await Promise.all([api("/api/hosts"),api(`/api/workspaces?projectId=${encodeURIComponent(source.projectId)}`)]);hosts=h.hosts??[];workspaces=w.workspaces??[];const other=hosts.find(item=>item.id!==(source.executionHostId??"local")&&item.status==="online")??hosts.find(item=>item.status==="online");targetHostId=other?.id??"";targetWorkspaceId=targetWorkspaces()[0]?.id??"";}catch(e){error=e instanceof Error?e.message:String(e)}}
   async function hostChanged(){targetWorkspaceId=targetWorkspaces()[0]?.id??"";}
-  async function createDraft(){busy=true;error="";try{const data=await api("/api/handoffs",{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({sourceTaskId:source.id,targetHostId,targetWorkspaceId,targetProvider,targetModel:targetModel||null,targetReasoningEffort:targetReasoningEffort==="default"?null:targetReasoningEffort,targetServiceTier,kind,includePatch,purpose,completed,tests,remaining,warnings,lastDecision})});draft=data.artifact;markdown=data.markdown;step=2;}catch(e){error=e instanceof Error?e.message:String(e)}finally{busy=false}}
-  async function validate(){busy=true;error="";try{await api(`/api/handoffs/${draft.id}`,{method:"PATCH",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({markdown})});validation=await api(`/api/handoffs/${draft.id}/validate`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({confirm:true})});step=3;}catch(e){error=e instanceof Error?e.message:String(e)}finally{busy=false}}
-  async function execute(){busy=true;error="";try{const data=await api(`/api/handoffs/${draft.id}/execute`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({confirmNewSession:true,confirmNoAutomaticPatch:true})});oncomplete(data.targetTask);}catch(e){error=e instanceof Error?e.message:String(e)}finally{busy=false}}
+  async function createDraft(){busy=true;error="";try{const data=await api("/api/handoffs",{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({sourceTaskId:source.id,targetHostId,targetWorkspaceId,targetProvider,targetModel:targetModel||null,targetReasoningEffort:targetReasoningEffort==="default"?null:targetReasoningEffort,targetServiceTier,kind,includePatch,purpose,completed,tests,remaining,warnings,lastDecision})});draft=data.artifact;markdown=data.markdown;step=2;}catch(e){error=e instanceof Error?e.message:String(e)}finally{busy=false}}
+  async function validate(){busy=true;error="";try{await api(`/api/handoffs/${draft.id}`,{method:"PATCH",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({markdown})});validation=await api(`/api/handoffs/${draft.id}/validate`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirm:true})});step=3;}catch(e){error=e instanceof Error?e.message:String(e)}finally{busy=false}}
+  async function execute(){busy=true;error="";try{const data=await api(`/api/handoffs/${draft.id}/execute`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirmNewSession:true,confirmNoAutomaticPatch:true})});oncomplete(data.targetTask);}catch(e){error=e instanceof Error?e.message:String(e)}finally{busy=false}}
   async function copy(){await navigator.clipboard.writeText(markdown)}
   load();
 </script>

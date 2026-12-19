@@ -50,17 +50,33 @@ let source:PersistentEventStream|null=null;
 let connected=false;
 let bootstrapping:Promise<void>|null=null;
 
-function publish(){for(const listener of listeners)listener(snapshot);}
+export function currentEmotionSnapshot(){return snapshot;}
+const scopes=new Map<(value:EmotionStreamSnapshot)=>void,()=>EmotionProvider|null>();
+function publish(provider?:EmotionProvider){
+  for(const listener of listeners){
+    const scope=provider&&scopes.get(listener)?.();
+    if(!scope||provider===scope)listener(snapshot);
+  }
+}
+function boundedStates(states:EmotionTaskStates,provider:EmotionProvider,next:EmotionStreamState){
+  if(!next.taskId)return states;
+  const rows={...states[provider]};
+  delete rows[next.taskId];
+  rows[next.taskId]=next;
+  const keys=Object.keys(rows);
+  for(let i=0;i<keys.length-512;i++)delete rows[keys[i]!];
+  return {...states,[provider]:rows};
+}
 // Each event carries the whole state. The translation keys are absent whenever the
 // line is model-authored, so they are reset explicitly instead of surviving the
 // merge and mistranslating the next line.
 function update(key:"state"|"codexState"|"grokState"|"deepseekState"|"ollamaState"|"antigravityState",value:unknown){
   if(!value||typeof value!=="object")return;
-  const next=mergeEmotionState(snapshot[key],value),provider:EmotionProvider=key==="state"?"claude":key==="codexState"?"codex":key==="grokState"?"grok":key==="deepseekState"?"deepseek":key==="ollamaState"?"ollama":"antigravity",taskStates=next.taskId?{...snapshot.taskStates,[provider]:{...snapshot.taskStates[provider],[next.taskId]:next}}:snapshot.taskStates;
+  const next=mergeEmotionState(snapshot[key],value),provider:EmotionProvider=key==="state"?"claude":key==="codexState"?"codex":key==="grokState"?"grok":key==="deepseekState"?"deepseek":key==="ollamaState"?"ollama":"antigravity",taskStates=boundedStates(snapshot.taskStates,provider,next);
   const outfitChanged=next.outfit!==snapshot[key].outfit;
   snapshot={...snapshot,[key]:next,taskStates};
   if(outfitChanged)saveAppearance();
-  publish();
+  publish(provider);
 }
 function stop(){source?.stop();source=null;connected=false;}
 // A bare EventSource only retries after a transport-level drop. Any HTTP error
@@ -98,8 +114,9 @@ function bootstrap(){
   return bootstrapping;
 }
 
-export function subscribeEmotionStream(listener:(value:EmotionStreamSnapshot)=>void){
+export function subscribeEmotionStream(listener:(value:EmotionStreamSnapshot)=>void,scope?:()=>EmotionProvider|null){
+  if(scope)scopes.set(listener,scope);
   const first=listeners.size===0;listeners.add(listener);listener(snapshot);
   if(first){document.addEventListener("visibilitychange",visibility);window.addEventListener("online",online);void bootstrap();start();}
-  return()=>{listeners.delete(listener);if(!listeners.size){document.removeEventListener("visibilitychange",visibility);window.removeEventListener("online",online);stop();}};
+  return()=>{scopes.delete(listener);listeners.delete(listener);if(!listeners.size){document.removeEventListener("visibilitychange",visibility);window.removeEventListener("online",online);stop();}};
 }

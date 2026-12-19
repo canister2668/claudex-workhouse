@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "./uuid";
   import{onMount}from"svelte";
   import{ExternalLink,X}from"@lucide/svelte";
   import{pullRequestDraft}from"./pull-request";
@@ -10,7 +11,7 @@
   async function createPullRequest(){
     if(busy||!confirmed||!preview?.eligible)return;busy=true;error="";
     try{
-      const data=await api(`/api/tasks/${task.provider}/${encodeURIComponent(task.id)}/pull-request`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({title,body,base,draft,confirm:true})});
+      const data=await api(`/api/tasks/${task.provider}/${encodeURIComponent(task.id)}/pull-request`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({title,body,base,draft,confirm:true})});
       url=data.url;oncreated(data.task);
     }catch(value){error=value instanceof Error?value.message:String(value);}finally{busy=false;}
   }

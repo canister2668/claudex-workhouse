@@ -71,6 +71,22 @@ describe("emotion stream",()=>{
     unsubscribe();
   });
 
+  it("updates only matching avatar subscribers and keeps the latest snapshot",async()=>{
+    const {subscribeEmotionStream,currentEmotionSnapshot}=await import("../../src/web/emotion-stream");
+    const listener=vi.fn();
+    const stop=subscribeEmotionStream(listener,()=>"codex");
+    try{
+      await vi.advanceTimersByTimeAsync(0);
+      listener.mockClear();
+      const stream=FakeEventSource.instances[0]!;
+      stream.emit("grok-emotion",{emotion:"curious",taskId:"grok:1"});
+      expect(listener).not.toHaveBeenCalled();
+      expect(currentEmotionSnapshot().grokState.emotion).toBe("curious");
+      stream.emit("codex-emotion",{emotion:"thinking",taskId:"codex:1"});
+      expect(listener).toHaveBeenCalledTimes(1);
+    }finally{stop();}
+  });
+
   it("routes every provider event from the one connection",async()=>{
     const { subscribeEmotionStream }=await import("../../src/web/emotion-stream");
     let latest:any=null;

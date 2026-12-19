@@ -9,6 +9,7 @@ import type {AppConfig} from "../config.js";
 import {DeckDatabase} from "../db/client.js";
 import {runCommand,stripAnsi} from "../process.js";
 import type {AgentProvider,CreateTaskInput,DeckTask,ProjectConfig,UnifiedStatus} from "../types.js";
+import {localSessionProject} from "./session-project.js";
 import {automationLevel} from "../automation-level.js";
 import {resolveExecutionPolicy} from "../execution-policy.js";
 import {resolveTranscriptFile} from "../claude-transcript.js";
@@ -23,6 +24,7 @@ import {seedTaskEmotion} from "../task-emotion-seed.js";
 import {prepareExternalMcpEnvironment} from "../external-mcp-runtime.js";
 import{markWorkerStateStopped,stopWindowsWorker,usesWindowsWorkerLiveness,workerLivenessHeld}from"../worker-liveness.js";
 import{emotionMcpEnvironment}from"../emotion-mcp-policy.js";
+import{missingWorkerFailedTask,waitForWorkerSpawn,workerSpawnFailedTask}from"../provider-worker-launch.js";
 
 const now=()=>new Date().toISOString();
 const active=(status:string)=>["pending","queued","running","waiting","unknown"].includes(status);
@@ -49,8 +51,9 @@ export class AnthropicCompatibleProvider implements AgentProvider{
     if(!candidate||!/^[a-z0-9][a-z0-9._:/-]{0,98}$/i.test(candidate))throw Object.assign(new Error(`${configured.label} model is required.`),{statusCode:400});
     return candidate;
   }
+  private async refreshMissingWorker(task:DeckTask){const failed=missingWorkerFailedTask(task,this.stateFile(task.id),`claudex-workhouse-${this.id}:`);if(!failed)return task;const saved=await this.db.upsertTask(failed);this.snapshot.applyAll([saved]);return saved;}
   private async refresh(task:DeckTask){
-    let stat:fs.Stats;try{stat=fs.statSync(this.stateFile(task.id));}catch{return task;}
+    let stat:fs.Stats;try{stat=fs.statSync(this.stateFile(task.id));}catch{return this.refreshMissingWorker(task);}
     const signature={dev:stat.dev,ino:stat.ino,size:stat.size,mtimeMs:stat.mtimeMs},previous=this.signatures.get(task.id);
     if(previous&&previous.dev===signature.dev&&previous.ino===signature.ino&&previous.size===signature.size&&previous.mtimeMs===signature.mtimeMs&&!active(task.status))return task;
     this.signatures.set(task.id,signature);
@@ -63,8 +66,7 @@ export class AnthropicCompatibleProvider implements AgentProvider{
   async listTasks(){const stored=await this.snapshot.load().catch(()=>this.snapshot.current()),rows=await Promise.all(stored.map(task=>this.refresh(task)));this.snapshot.applyAll(rows);return rows;}
   getTask(task:DeckTask){return this.refresh(task);}
   private sessionProject(task:DeckTask):ProjectConfig{
-    const project=this.config.projects.find(item=>item.id===task.projectId);if(project)return project;
-    if(task.cwd)try{if(fs.statSync(task.cwd).isDirectory())return{id:task.projectId,name:task.cwd,path:task.cwd,realPath:task.cwd,enabled:true,error:null};}catch{}
+    const project=localSessionProject(this.config,task);if(project)return project;
     throw Object.assign(new Error("Session working directory is unavailable."),{statusCode:404});
   }
   private async launch(input:CreateTaskInput,mode:"new"|"resume"|"fork",sourceSessionId:string|null,parentThreadId:string|null){
@@ -83,8 +85,9 @@ export class AnthropicCompatibleProvider implements AgentProvider{
     const providerPrompt=[input.prompt,externalMcp.promptSuffix].filter(Boolean).join("\n\n");
     if(Object.keys(externalMcp.metadata).length){task=await this.db.upsertTask({...task,metadata:{...task.metadata,...externalMcp.metadata}});this.snapshot.applyAll([task]);}
     const childEnvironment={...process.env,
-      ...providerEnvironment,CLAUDEX_WORKHOUSE_ROOT:appRoot,CLAUDEX_WORKHOUSE_APP_ROOT:appRoot,CLAUDEX_WORKHOUSE_DATA_ROOT:dataRoot,CLAUDEX_WORKHOUSE_RUNTIME_PROFILE:runtimeProfile,CLAUDEX_WORKHOUSE_CONVERSATION_ATTACHMENTS:JSON.stringify(runtimeProfile==="conversation"?conversationAttachmentPaths(input.prompt,path.join(this.config.dataDir,"uploads")):[]),CLAUDEX_WORKHOUSE_PROVIDER_ID:this.id,CLAUDEX_WORKHOUSE_PROVIDER_LABEL:backend.label,...emotionMcpEnvironment(this.id,this.config.port,id,assignedSessionId,runtimeProfile),CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_MCP_URL:`http://127.0.0.1:${this.config.port}/mcp/claudex-workhouse`,CLAUDEX_WORKHOUSE_CURRENT_TASK_ID:id,CLAUDEX_WORKHOUSE_CURRENT_SESSION_ID:assignedSessionId,CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_TOKEN:managedProviderToken,CLAUDEX_WORKHOUSE_DELEGATION_SETTINGS:JSON.stringify(delegationSettings),TMPDIR:taskTempDir,TMP:taskTempDir,TEMP:taskTempDir,...(mode!=="resume"?{CLAUDEX_WORKHOUSE_CLAUDE_SESSION_ID:assignedSessionId}:{}),...externalMcp.environment};
+      ...providerEnvironment,CLAUDEX_WORKHOUSE_ROOT:appRoot,CLAUDEX_WORKHOUSE_APP_ROOT:appRoot,CLAUDEX_WORKHOUSE_DATA_ROOT:dataRoot,CLAUDEX_WORKHOUSE_RUNTIME_PROFILE:runtimeProfile,CLAUDEX_WORKHOUSE_CONVERSATION_ATTACHMENTS:JSON.stringify(runtimeProfile==="conversation"||runtimeProfile==="browser"?conversationAttachmentPaths(input.prompt,path.join(this.config.dataDir,"uploads")):[]),CLAUDEX_WORKHOUSE_PROVIDER_ID:this.id,CLAUDEX_WORKHOUSE_PROVIDER_LABEL:backend.label,...emotionMcpEnvironment(this.id,this.config.port,id,assignedSessionId,runtimeProfile),CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_MCP_URL:`http://127.0.0.1:${this.config.port}/mcp/claudex-workhouse`,CLAUDEX_WORKHOUSE_CURRENT_TASK_ID:id,CLAUDEX_WORKHOUSE_CURRENT_SESSION_ID:assignedSessionId,CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_TOKEN:managedProviderToken,CLAUDEX_WORKHOUSE_DELEGATION_SETTINGS:JSON.stringify(delegationSettings),TMPDIR:taskTempDir,TMP:taskTempDir,TEMP:taskTempDir,...(mode!=="resume"?{CLAUDEX_WORKHOUSE_CLAUDE_SESSION_ID:assignedSessionId}:{}),...externalMcp.environment};
     const child=spawn(process.execPath,[workerPath,this.stateFile(id),id,this.config.claudeBinary,mode,input.project.realPath,marker,profile,model,effort,workMode,sourceSessionId??"",providerPrompt],{cwd:input.project.realPath,detached:true,shell:false,windowsHide:true,stdio:"ignore",env:childEnvironment});
+    try{await waitForWorkerSpawn(child);}catch(error){task=await this.db.upsertTask(workerSpawnFailedTask(task,error));this.snapshot.applyAll([task]);throw Object.assign(new Error(task.error??"Worker process could not start."),{statusCode:503,code:"WORKER_SPAWN_FAILED"});}
     child.unref();task=await this.db.upsertTask({...task,log:`${backend.label} worker started.`,pid:child.pid??null,pgid:child.pid??null});this.snapshot.applyAll([task]);return task;
   }
   createTask(input:CreateTaskInput){return this.launch(input,"new",null,null);}

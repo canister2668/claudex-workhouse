@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from "vitest";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { ProviderAuthManager, antigravityAuthHosts, claudeAuthHosts,grokAuthHosts, maskEmail, parseClaudeAuthStatus, parseCodexAccount, providerAuthLimits, validateAntigravityAuthUrl, validateClaudeAuthUrl, validateCodexAuthUrl,validateGrokAuthUrl } from "../../src/server/provider-auth.js";
+import { ProviderAuthManager, antigravityAuthHosts, claudeAuthHosts, describeAuthUrlTarget, grokAuthHosts, maskEmail, parseClaudeAuthStatus, parseCodexAccount, providerAuthLimits, validateAntigravityAuthUrl, validateClaudeAuthUrl, validateCodexAuthUrl, validateGrokAuthUrl } from "../../src/server/provider-auth.js";
+import { isClaudeLoginExpiredError, readClaudeAuthMeta, recordClaudeReloginRequired } from "../../src/server/claude-auth-state.js";
 import { resetCodexAppServerPool } from "../../src/server/codex/app-server.js";
 import { screenHelperCommand } from "../../src/server/pty-helpers/command.js";
 
@@ -22,10 +24,28 @@ describe("provider auth parsing and URL boundaries",()=>{
     expect(screenHelperCommand("/opt/w","claude-auth-pty",["claude"],"linux")).toEqual({command:"python3",args:[path.join("/opt/w","bin","claude-auth-pty.py"),"claude"]});
   });
   test("accepts only the observed exact Claude authentication hosts",()=>{
-    expect(claudeAuthHosts).toEqual(["claude.com","platform.claude.com"]);
+    expect(claudeAuthHosts).toEqual(["claude.com","claude.ai","platform.claude.com"]);
     expect(validateClaudeAuthUrl("https://claude.com/oauth/authorize?x=1")).toContain("claude.com");
+    expect(validateClaudeAuthUrl("https://claude.ai/oauth/authorize?x=1")).toContain("claude.ai");
     expect(validateClaudeAuthUrl("https://platform.claude.com/oauth/authorize")).toContain("platform.claude.com");
-    for(const value of ["http://claude.com/x","https://evil.claude.com/x","https://claude.com.evil.test/x","https://user@claude.com/x","javascript:alert(1)","data:text/plain,x","https://127.0.0.1/x"])expect(validateClaudeAuthUrl(value)).toBeNull();
+    for(const value of [
+      "http://claude.com/x",
+      "http://claude.ai/x",
+      "https://evil.claude.com/x",
+      "https://evil.claude.ai/x",
+      "https://claude.com.evil.test/x",
+      "https://claude.ai.evil.com/oauth/authorize",
+      "https://claude.ai@evil.com/oauth/authorize",
+      "https://claude.com@evil.com/x",
+      "https://user@claude.com/x",
+      "https://user@claude.ai/x",
+      "https://user:pass@claude.ai/x",
+      "https://claude.ai:8443/oauth/authorize",
+      "javascript:alert(1)",
+      "data:text/plain,x",
+      "https://127.0.0.1/x"
+    ])expect(validateClaudeAuthUrl(value)).toBeNull();
+    expect(describeAuthUrlTarget("https://claude.ai/oauth/authorize?token=SECRET123")).toEqual({host:"claude.ai",path:"/oauth/authorize",protocol:"https:"});
   });
   test("accepts official Codex auth hosts and rejects lookalikes",()=>{
     expect(validateCodexAuthUrl("https://auth.openai.com/codex/device")).toContain("auth.openai.com");
@@ -45,8 +65,15 @@ describe("provider auth parsing and URL boundaries",()=>{
   test("preserves unknown status instead of guessing disconnected",()=>{
     expect(providerAuthLimits.timeoutMs).toBe(300000);
     expect(parseClaudeAuthStatus("not-json").state).toBe("unknown");
+    expect(parseClaudeAuthStatus("not-json",1)).toMatchObject({state:"unknown",errorCategory:"status_failed"});
     expect(parseClaudeAuthStatus(JSON.stringify({loggedIn:false})).state).toBe("disconnected");
+    expect(parseClaudeAuthStatus(JSON.stringify({loggedIn:false}),1)).toMatchObject({state:"disconnected",errorCategory:null});
+    expect(parseClaudeAuthStatus(JSON.stringify({loggedIn:true}),1)).toMatchObject({state:"unknown",errorCategory:"status_failed"});
     expect(parseClaudeAuthStatus(JSON.stringify({loggedIn:true,authMethod:"claude.ai",subscriptionType:"max",email:"person@example.com"}))).toMatchObject({state:"connected",accountType:"claude.ai",planType:"max",emailMasked:"p***@example.com"});
+    expect(parseClaudeAuthStatus(JSON.stringify({loggedIn:true,authMethod:"oauth_token"}),0,{oauthTokenPresent:true})).toMatchObject({state:"connected",accountType:"oauth_token",longLivedToken:true});
+    expect(parseClaudeAuthStatus(JSON.stringify({loggedIn:true,authMethod:"oauth_token"}),0,{oauthTokenPresent:true,apiKeyEnvPresent:true})).toMatchObject({state:"connected",longLivedToken:true,apiKeyOverrideWarning:true});
+    expect(isClaudeLoginExpiredError("Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again, or use `claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN for unattended jobs")).toBe(true);
+    expect(isClaudeLoginExpiredError("ENOENT: file not found")).toBe(false);
     expect(parseCodexAccount({requiresOpenaiAuth:false,account:null}).state).toBe("unknown");
     expect(parseCodexAccount({requiresOpenaiAuth:true,account:null}).state).toBe("disconnected");
     expect(parseCodexAccount({requiresOpenaiAuth:true,account:{type:"chatgpt",planType:"unknown",email:"person@example.com"}})).toMatchObject({state:"connected",planType:null,emailMasked:"p***@example.com"});
@@ -126,6 +153,64 @@ describe("Claude official CLI PTY bridge",()=>{
   });
   test("times out, blocks duplicates, and cancels active attempts on shutdown",async()=>{
     const root=temp(),fake=fakeClaude(root),manager=new ProviderAuthManager(config(root,fake.binary),()=>{}, {timeoutMs:1_000});const started=await manager.start("claude","subscription","owner@example.com");const events:any[]=[];manager.subscribe("claude",started.attemptId,event=>events.push(event));await expect(manager.start("claude","console","owner@example.com")).rejects.toMatchObject({code:"AUTH_ALREADY_RUNNING"});await waitFor(()=>events.some(event=>event.type==="auth/timeout"),4000);expect(events.at(-1)).toMatchObject({state:"timeout",errorCategory:"auth_timeout"});const next=await manager.start("claude","sso","owner@example.com");const shutdownEvents:any[]=[];manager.subscribe("claude",next.attemptId,event=>shutdownEvents.push(event));manager.shutdown();expect(shutdownEvents.at(-1)).toMatchObject({state:"cancelled",errorCategory:"server_shutdown"});
+  });
+  test("logs only blocked hostname and path when rejecting a non-official Claude URL",async()=>{
+    const root=temp(),binary=path.join(root,"claude-evil"),logs:Array<{level:string;message:string;fields?:Record<string,unknown>}>=[];
+    fs.writeFileSync(binary,`#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  printf 'Visit https://claude.ai.evil.com/oauth/authorize?secret=TOPSECRET999\\n'
+  printf 'Paste code here if prompted > '
+  sleep 2
+  exit 0
+fi
+printf '{"loggedIn":false}\\n'
+exit 1
+`);fs.chmodSync(binary,0o700);
+    const manager=new ProviderAuthManager(config(root,binary),()=>{},{log:(level,message,fields)=>{logs.push({level,message,fields});}});
+    const started=await manager.start("claude","subscription","owner@example.com");
+    expect(started).toMatchObject({state:"failed",errorCategory:"auth_url_rejected",url:null});
+    const warning=logs.find(item=>item.level==="warn"&&item.fields?.blockedHost==="claude.ai.evil.com");
+    expect(warning?.fields).toMatchObject({provider:"claude",blockedHost:"claude.ai.evil.com",path:"/oauth/authorize"});
+    expect(JSON.stringify(logs)).not.toContain("TOPSECRET999");
+    manager.shutdown();
+  });
+  test("surfaces reloginRequired after expiry and clears it with lastAuthenticatedAt after re-login",async()=>{
+    const root=temp(),fake=fakeClaude(root),dataDir=path.join(root,"data");
+    recordClaudeReloginRequired(dataDir,"login_time_limit");
+    const manager=new ProviderAuthManager(config(root,fake.binary));
+    const before=(await manager.refreshAll()).find(item=>item.provider==="claude");
+    expect(before).toMatchObject({state:"disconnected",reloginRequired:true,errorCategory:"relogin_required"});
+    const started=await manager.start("claude","subscription","owner@example.com");
+    const events:any[]=[];manager.subscribe("claude",started.attemptId,event=>events.push(event));
+    await manager.submitCode("claude",started.attemptId,started.inputNonce!,"ONE-TIME-CODE-456");
+    await waitFor(()=>events.some(event=>event.type==="auth/completed"));
+    const after=manager.getCached().find(item=>item.provider==="claude");
+    expect(after).toMatchObject({state:"connected",reloginRequired:false,errorCategory:null});
+    expect(typeof after?.lastAuthenticatedAt).toBe("string");
+    expect(readClaudeAuthMeta(dataDir)).toMatchObject({reloginRequired:false});
+    manager.shutdown();
+  },15000);
+  test("extracts ANSI-stripped, chunked, and line-wrapped URLs in claude-auth-pty.py",()=>{
+    const helperDir=path.join(sourceRoot,"bin");
+    const output=execFileSync("python3",["-c",`
+import importlib.util, json, pathlib
+spec = importlib.util.spec_from_file_location("claude_auth_pty", pathlib.Path(${JSON.stringify(helperDir)}) / "claude-auth-pty.py")
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+ansi = mod.clean(b"\\x1b[32mVisit https://claude.ai/oauth/authorize?z-abc\\x1b[0m\\r\\nPaste code here > ")
+wrapped = "https://claude.ai/oauth/authorize?code_challenge=aaaaaaaaaaaaaaaaaaaa\\n&state=bbbbbbbbbbbbbbbbbbbb\\nPaste code here > "
+partial = "Visit https://claude.ai/oauth/authorize?part"
+print(json.dumps({
+  "ansi": mod.extract_urls(ansi, final=False),
+  "wrapped": mod.extract_urls(wrapped, final=False),
+  "partial_streaming": mod.extract_urls(partial, final=False),
+  "partial_final": mod.extract_urls(partial, final=True),
+}))
+`],{encoding:"utf8"});
+    const parsed=JSON.parse(output);
+    expect(parsed.ansi).toEqual(["https://claude.ai/oauth/authorize?z-abc"]);
+    expect(parsed.wrapped).toEqual(["https://claude.ai/oauth/authorize?code_challenge=aaaaaaaaaaaaaaaaaaaa&state=bbbbbbbbbbbbbbbbbbbb"]);
+    expect(parsed.partial_streaming).toEqual([]);
+    expect(parsed.partial_final).toEqual(["https://claude.ai/oauth/authorize?part"]);
   });
 });
 

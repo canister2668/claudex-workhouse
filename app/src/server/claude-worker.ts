@@ -11,6 +11,8 @@ import {automationLevel,executionPolicyTurnInstructions} from "./automation-leve
 import {beginWorkerEmotion,claudeEmotionForTool,updateWorkerEmotion} from "./worker-emotion.js";
 import { sanitizeSensitiveText, sanitizeSensitiveValue } from "./sensitive-data.js";
 import {appendClaudeCreditLedger} from "./claude-billing.js";
+import {isClaudeLoginExpiredError,recordClaudeReloginRequired} from "./claude-auth-state.js";
+import {CLAUDE_CREDENTIAL_ENV,isClaudeTokenRejected,recordClaudeTokenRejected} from "./claude-long-lived-token.js";
 import {claudeCallCostUsd,type ClaudeCallUsage} from "./claude-pricing.js";
 import {createTextDeltaBatcher} from "./text-delta-batcher.js";
 import {ProviderOutputBlockTracker} from "./provider-output-block.js";
@@ -126,15 +128,15 @@ holdWorkerLiveness(statePath);
 atomicWrite(state);
 spool.append({ type:"task_started", content:`Claudex Workhouse ${providerLabel} worker started.`, threadId:state.sessionId });
 
-const emotionTool=`mcp__${EMOTION_MCP_SERVER_ID}__${EMOTION_MCP_TOOL_NAME}`,managedTools=["mcp__claudex-workhouse__request_user_input_async","mcp__claudex-workhouse__managed_provider_models","mcp__claudex-workhouse__managed_provider_task_create","mcp__claudex-workhouse__managed_provider_task_get","mcp__claudex-workhouse__managed_provider_task_wait","mcp__claudex-workhouse__managed_provider_task_resume"];
+const emotionTool=`mcp__${EMOTION_MCP_SERVER_ID}__${EMOTION_MCP_TOOL_NAME}`,managedTools=["mcp__claudex-workhouse__request_user_input_async","mcp__claudex-workhouse__managed_provider_models","mcp__claudex-workhouse__managed_provider_task_create","mcp__claudex-workhouse__managed_provider_task_get","mcp__claudex-workhouse__managed_provider_task_wait","mcp__claudex-workhouse__managed_provider_task_resume","mcp__claudex-workhouse__managed_provider_task_schedule_list","mcp__claudex-workhouse__managed_provider_task_schedule_cancel"];
 const restrictedTools=profile.tools[0]!=="default",extraTools=[...(emotionMcpUrl?[emotionTool]:[]),...(managedMcpUrl?managedTools:[]),...externalMcp.allowedTools];
 // A conversation keeps every file tool off. The exception is a file the user
 // attached to this very turn: its path is already in the prompt, and without
 // Read the model is told to look at a screenshot it has no way to open. Read
 // alone cannot search, list or run anything, and the sandbox root added below
 // is the uploads directory rather than the workspace.
-const conversationAttachments=runtimeProfile==="conversation"?parseConversationAttachments(productEnv("CONVERSATION_ATTACHMENTS")):[];
-const conversationReadTools=conversationAttachments.length?["Read"]:[];
+let conversationAttachments=runtimeProfile==="conversation"?parseConversationAttachments(productEnv("CONVERSATION_ATTACHMENTS")):[];
+let conversationReadTools=conversationAttachments.length?["Read"]:[];
 let tools=runtimeProfile==="conversation"?[...(emotionMcpUrl?[emotionTool]:[]),...conversationReadTools]:restrictedTools?[...profile.tools,...extraTools]:profile.tools,allowedTools=runtimeProfile==="conversation"?tools:restrictedTools?[...profile.tools,...extraTools]:extraTools;
 let isolatedRuntime=runtimeProfile==="conversation";
 const args = ["-p", "--output-format", "stream-json", "--include-partial-messages", "--verbose", "--permission-mode", profile.mode];
@@ -324,6 +326,22 @@ child.once("close", async(code, signal) => {
     state.result=pendingResult;
     const failureDetail=sanitizeSensitiveText((pendingResultError?pendingResult:null)||stderrTail.trim()).slice(-2000);
     state.error=state.status==="failed"?`${code!==0?`${providerLabel} exited with code ${code}`:`${providerLabel} task failed.`}${failureDetail?`: ${failureDetail}`:""}`:null;
+    // Which credential this run used: set by the server at launch, never the token itself.
+    const credentialKind=process.env[CLAUDE_CREDENTIAL_ENV],usedToken=credentialKind==="app-token"||credentialKind==="env-token";
+    const authFailed=isClaudeLoginExpiredError(failureDetail)||isClaudeLoginExpiredError(state.error)||(usedToken&&(isClaudeTokenRejected(failureDetail)||isClaudeTokenRejected(state.error)));
+    if(providerId==="claude"&&state.status==="failed"&&authFailed){
+      state.authExpired=true;
+      state.errorCode="CLAUDE_AUTH_EXPIRED";
+      const dataDir=path.dirname(path.dirname(statePath));
+      if(usedToken){
+        // The long-lived token, not the stored login, was rejected: flag the
+        // token (an app-issued one stops being used) and leave the login alone.
+        state.authCredential="long-lived-token";
+        try{recordClaudeTokenRejected(dataDir,credentialKind as "app-token"|"env-token",process.env.CLAUDE_CODE_OAUTH_TOKEN);}catch{/* best-effort */}
+      }else{
+        try{recordClaudeReloginRequired(dataDir,"login_time_limit");}catch{/* best-effort */}
+      }
+    }
     updateWorkerEmotion(root,providerId,state.status==="completed"?"done":state.status==="failed"?"disappointed":"neutral",state.sessionId);
   }
   state.updatedAt = new Date().toISOString();

@@ -47,6 +47,18 @@ describe("Codex workspace location persistence",()=>{
     expect((provider as any).pendingThreadCacheRows.has("thread")).toBe(false);
   });
 
+  it("settles the optimistic list cache after atomic settings saves and restores it on rollback",async()=>{
+    const directory=temporaryRoot(),stored={threadId:"thread",permissionProfile:":read-only",metadata:{workMode:"plan",automationLevel:"read"}};
+    const provider=new CodexProvider({dataDir:directory,root:directory,projects:[]} as any,{getCodexThread:async()=>stored} as any);
+    (provider as any).catalog.validate=async(input:any)=>({...validated,permissionProfile:input.permissionProfile});
+    const updated=await provider.updateThreadSettings("thread",{automationLevel:"confirm"},async row=>row);
+    expect(updated).toMatchObject({permissionProfile:":workspace",metadata:{automationLevel:"confirm",workMode:"default"}});
+    expect((provider as any).optimisticThreadRows.size).toBe(0);
+    await expect(provider.updateThreadSettings("thread",{automationLevel:"read"},async()=>{throw new Error("rollback");})).rejects.toThrow("rollback");
+    expect((provider as any).optimisticThreadRows.size).toBe(0);
+    expect((provider as any).threadSnapshots.get(false).threads.get("thread")).toBe(updated);
+  });
+
   it("recovers the first thread-list location from its persisted task",()=>{
     expect(resolveCodexThreadLocation(
       {id:"thread",cwd:null},

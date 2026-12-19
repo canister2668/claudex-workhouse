@@ -106,7 +106,7 @@ export function geminiCliEnvironment(config:Pick<AppConfig,"dataDir">,settings:A
   if(questionChannel){
     fs.mkdirSync(questionChannel.directory,{recursive:true,mode:0o700});
     questionSettings=path.join(questionChannel.directory,"gemini-question-settings.json");
-    fs.writeFileSync(questionSettings,JSON.stringify({mcpServers:{"claudex-workhouse":{httpUrl:`http://127.0.0.1:${questionChannel.port}/mcp/claudex-workhouse`,headers:{Authorization:`Bearer ${questionChannel.token}`,[EMOTION_MCP_TASK_HEADER]:questionChannel.taskId},includeTools:runtimeProfile==="default"?["request_user_input_async","managed_provider_models","managed_provider_task_create","managed_provider_task_get","managed_provider_task_wait","managed_provider_task_resume","workspace_instructions_read","workspace_instructions_update"]:["request_user_input_async"],trust:true}}}),{encoding:"utf8",mode:0o600});
+    fs.writeFileSync(questionSettings,JSON.stringify({mcpServers:{"claudex-workhouse":{httpUrl:`http://127.0.0.1:${questionChannel.port}/mcp/claudex-workhouse`,headers:{Authorization:`Bearer ${questionChannel.token}`,[EMOTION_MCP_TASK_HEADER]:questionChannel.taskId},includeTools:runtimeProfile==="default"?["request_user_input_async","managed_provider_models","managed_provider_task_create","managed_provider_task_get","managed_provider_task_wait","managed_provider_task_resume","managed_provider_task_schedule_list","managed_provider_task_schedule_cancel","workspace_instructions_read","workspace_instructions_update"]:["request_user_input_async"],trust:true}}}),{encoding:"utf8",mode:0o600});
   }
   return{
     ...providerBaseEnvironment(),
@@ -141,9 +141,11 @@ export function antigravityTaskEnvironment(config:Pick<AppConfig,"dataDir">,task
   const mcpServers=mcp?.mcpServers&&typeof mcp.mcpServers==="object"?mcp.mcpServers:{};
   const externalBundle=readExternalMcpBundle(externalMcpBundleFile,taskId),external=externalBundle?externalMcpForAntigravity(externalBundle):{mcpServers:{},environment:{}};
   const emotionServer={[EMOTION_MCP_SERVER_ID]:{url:emotionMcpUrl("antigravity",port),headers:{[EMOTION_MCP_TASK_HEADER]:taskId,[EMOTION_MCP_PROFILE_HEADER]:runtimeProfile}}};
-  const profileServers=runtimeProfile==="browser"?{}:runtimeProfile==="conversation"?emotionServer:{...mcpServers,...external.mcpServers,...emotionServer,...(managedProviderToken?{"claudex-workhouse":{url:`http://127.0.0.1:${port}/mcp/claudex-workhouse`,headers:{Authorization:"Bearer ${CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_TOKEN}",[EMOTION_MCP_TASK_HEADER]:"${CLAUDEX_WORKHOUSE_CURRENT_TASK_ID}"}}}:{})};
+  // agy does not expand ${VAR} placeholders in mcp_config.json headers, so the
+  // task-scoped values are written directly (the file is 0600 in the task home).
+  const profileServers=runtimeProfile==="browser"?{}:runtimeProfile==="conversation"?emotionServer:{...mcpServers,...external.mcpServers,...emotionServer,...(managedProviderToken?{"claudex-workhouse":{url:`http://127.0.0.1:${port}/mcp/claudex-workhouse`,headers:{Authorization:`Bearer ${managedProviderToken}`,[EMOTION_MCP_TASK_HEADER]:taskId}}}:{})};
   const scoped={...mcp,mcpServers:profileServers};
   fs.mkdirSync(taskConfig,{recursive:true,mode:0o700});
-  fs.writeFileSync(path.join(taskConfig,"mcp_config.json"),`${JSON.stringify(scoped,null,2)}\n`,{encoding:"utf8",mode:0o600});
+  const scopedFile=path.join(taskConfig,"mcp_config.json");fs.writeFileSync(scopedFile,`${JSON.stringify(scoped,null,2)}\n`,{encoding:"utf8",mode:0o600});try{fs.chmodSync(scopedFile,0o600);}catch{}
   return{...providerBaseEnvironment(),...executionEnvironment(settings),...(runtimeProfile==="default"?external.environment:{}),HOME:taskHome,...(process.platform==="win32"?{USERPROFILE:taskHome}:{}),AGY_CLI_DISABLE_AUTO_UPDATE:"true",NO_COLOR:"1",...(runtimeProfile==="default"&&managedProviderToken?{CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_MCP_URL:`http://127.0.0.1:${port}/mcp/claudex-workhouse`,CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_TOKEN:managedProviderToken}:{}),...(runtimeProfile==="default"&&externalMcpBundleFile?{[EXTERNAL_MCP_BUNDLE_ENV]:externalMcpBundleFile}:{})};
 }

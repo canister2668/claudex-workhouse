@@ -17,6 +17,7 @@ import type { ActiveSourceSnapshot } from "./collaboration/orchestrator.js";
 import { ProviderResultAdapter } from "./collaboration/provider-result.js";
 import { isLoopbackAddress } from "./security/auth.js";
 import type { CollaborationParticipant, CollaborationRun, CollaborationSession, DeckTask, ProviderId } from "./types.js";
+import {ManagedScheduleStore,parseScheduleReference,scheduleReference,validateStartAt,type ManagedSchedule,type ManagedScheduleInput} from "./managed-provider-schedule.js";
 import {normalizeWorkspaceInstructionProfile,workspaceInstructionProfileSchema,workspaceInstructionSettingKey} from "./workspace-instructions.js";
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -45,6 +46,10 @@ type ProviderExecutionGate=(provider:ProviderId,model?:string|null)=>Promise<voi
 export class ManagedProviderBridge{
   private owner=crypto.randomUUID();
   private results=new ProviderResultAdapter();
+  private scheduleStore?:ManagedScheduleStore;
+  private scheduleTimer:NodeJS.Timeout|null=null;
+  private scheduleTick:Promise<void>|null=null;
+  private get schedules(){return this.scheduleStore??=new ManagedScheduleStore(this.db);}
   constructor(private db:DeckDatabase,private collaboration:CollaborationOrchestrator,private refreshTask:RefreshTask,private resumeTask:ResumeTask,private beforeProviderExecution:ProviderExecutionGate=async()=>{},private modelCatalog?:()=>Promise<ManagedModelCatalog>){}
 
   async models(input:{provider:ProviderId;model?:string}){
@@ -162,12 +167,13 @@ export class ManagedProviderBridge{
     return{sourceTaskId:source.id,provider:source.provider,content:input.prompt.trim(),capturedAt,source:"current-request"};
   }
 
-  async create(source:DeckTask,input:{provider:ProviderId;prompt:string;title?:string;sourceContent?:string;automationLevel?:AutomationLevel;model?:string|null;reasoningEffort?:string|null;serviceTier?:"priority"|null;idempotencyKey:string}){
+  async create(source:DeckTask,input:{provider:ProviderId;prompt:string;title?:string;sourceContent?:string;automationLevel?:AutomationLevel;model?:string|null;reasoningEffort?:string|null;serviceTier?:"priority"|null;startAt?:string;idempotencyKey:string}){
     const settings=await effectiveDelegationSettings(this.db),selected=settings[input.provider],requested=input.model??selected.model;
     const catalog=this.modelCatalog?await this.modelCatalog():null;
     if(catalog&&!input.model)requireEnabledModels(catalog.settings,[{provider:input.provider,model:requested}]);
     const model=requested&&requested!=="default"&&catalog?resolveManagedModel(catalog.settings,input.provider,requested):requested;
     await this.beforeProviderExecution(input.provider,model);
+    if(input.startAt!==undefined)return this.schedule(source,input,settings,model);
     return this.idempotent(source,"create",input.idempotencyKey,input,async()=>{
       if(settings[input.provider].launchMode!=="managed")throw Object.assign(new Error(`${input.provider} delegation is configured for direct execution, not Claudex Workhouse managed execution.`),{statusCode:409,code:"MANAGED_DELEGATION_DISABLED"});
       // Omitting automationLevel keeps the historical contract: the target
@@ -187,11 +193,110 @@ export class ManagedProviderBridge{
     });
   }
 
-  async get(source:DeckTask,input:{taskId:string}){const task=await this.linkedTask(source,input.taskId);return this.snapshot(task,typeof task.metadata?.managedProviderCollaborationId==="string"?task.metadata.managedProviderCollaborationId:null);}
+  // Deferred start: validated now, persisted, and launched by the scheduler at
+  // startAt through the same create path (its own idempotency key), so the
+  // launched task is an ordinary managed task owned by the same source.
+  private async schedule(source:DeckTask,input:{provider:ProviderId;prompt:string;title?:string;sourceContent?:string;automationLevel?:AutomationLevel;model?:string|null;reasoningEffort?:string|null;serviceTier?:"priority"|null;startAt?:string;idempotencyKey:string},settings:Awaited<ReturnType<typeof effectiveDelegationSettings>>,model:string|null|undefined){
+    const startAt=validateStartAt(input.startAt!);
+    return this.idempotent(source,"create",input.idempotencyKey,input,async()=>{
+      if(settings[input.provider].launchMode!=="managed")throw Object.assign(new Error(`${input.provider} delegation is configured for direct execution, not Claudex Workhouse managed execution.`),{statusCode:409,code:"MANAGED_DELEGATION_DISABLED"});
+      const sourceAutomation=automationLevel(source.metadata?.automationLevel,source.permissionProfile);
+      const targetAutomationLevel=input.automationLevel?assertAutomationWithinSource(input.automationLevel,sourceAutomation):sourceAutomation;
+      assertAutomationSupported(input.provider,targetAutomationLevel);
+      const stored:ManagedScheduleInput={provider:input.provider,prompt:input.prompt,automationLevel:targetAutomationLevel,model:model??null,...(input.title!==undefined?{title:input.title}:{}),...(input.sourceContent!==undefined?{sourceContent:input.sourceContent}:{}),...(input.reasoningEffort!==undefined?{reasoningEffort:input.reasoningEffort}:{}),...(input.serviceTier!==undefined?{serviceTier:input.serviceTier}:{})};
+      const record=await this.schedules.add({sourceTaskId:source.id,executionHostId:source.executionHostId!,workspaceId:source.workspaceId!,input:stored,startAt});
+      await this.db.appendAudit({createdAt:new Date().toISOString(),actor:`agent-task:${source.id}`,action:"managed-provider-schedule",provider:input.provider,taskId:source.id,projectId:source.projectId,hostId:source.executionHostId,workspaceId:source.workspaceId,outcome:"success",detail:`schedule=${record.id};startAt=${startAt};automation=${targetAutomationLevel}`});
+      return this.scheduleSnapshot(source,record);
+    });
+  }
+
+  private async scheduleSnapshot(source:DeckTask,record:ManagedSchedule){
+    const workspace=await this.db.getWorkspace(record.workspaceId);
+    let task:ManagedProviderSnapshot|null=null;
+    if(record.taskId)task=await this.get(source,{taskId:record.taskId}).catch(()=>null);
+    return{provider:record.input.provider,ownership:"claudex-workhouse" as const,source:"claudex-workhouse" as const,workspace:workspace?.displayName??record.workspaceId,workspaceId:record.workspaceId,scheduleId:scheduleReference(record.id),startAt:record.startAt,scheduleStatus:record.status,title:record.input.title??null,model:record.input.model??null,
+      taskId:task?.taskId??scheduleReference(record.id),collaborationId:task?.collaborationId??record.collaborationId,threadId:task?.threadId??null,status:task?.status??record.status,result:task?.result??null,error:task?.error??record.error};
+  }
+
+  private async scheduleFor(source:DeckTask,id:string){
+    const record=(await this.schedules.list()).find(item=>item.id===id);
+    if(!record||record.executionHostId!==source.executionHostId||record.workspaceId!==source.workspaceId)throw Object.assign(new Error("Scheduled managed task not found in the current Claudex Workhouse workspace scope."),{statusCode:404});
+    return record;
+  }
+
+  async listSchedules(source:DeckTask,input:{includeFinished?:boolean}={}){
+    const records=(await this.schedules.list()).filter(item=>item.executionHostId===source.executionHostId&&item.workspaceId===source.workspaceId&&(input.includeFinished||item.status==="scheduled"||item.status==="starting")).sort((a,b)=>a.startAt.localeCompare(b.startAt));
+    return{schedules:await Promise.all(records.map(record=>this.scheduleSnapshot(source,record)))};
+  }
+
+  async cancelSchedule(source:DeckTask,input:{scheduleId:string}){
+    const id=parseScheduleReference(input.scheduleId)??input.scheduleId,record=await this.schedules.cancel(id,{executionHostId:source.executionHostId!,workspaceId:source.workspaceId!});
+    await this.db.appendAudit({createdAt:new Date().toISOString(),actor:`agent-task:${source.id}`,action:"managed-provider-schedule-cancel",provider:record.input.provider,taskId:source.id,projectId:source.projectId,hostId:source.executionHostId,workspaceId:source.workspaceId,outcome:"success",detail:`schedule=${record.id}`});
+    return this.scheduleSnapshot(source,record);
+  }
+
+  // Launches due schedules. Each launch reuses the record's launch key, so a
+  // crash between claim and finish retries without creating a second task.
+  async runDueSchedules(){
+    const due=await this.schedules.claimDue();
+    for(const record of due){
+      try{
+        const source=await this.db.getTask(record.sourceTaskId);
+        if(!source)throw Object.assign(new Error("The source task of this schedule no longer exists."),{code:"MANAGED_SCHEDULE_SOURCE_MISSING"});
+        const scoped={...source,executionHostId:record.executionHostId,workspaceId:record.workspaceId} as DeckTask;
+        const launched=await this.create(scoped,{...record.input,idempotencyKey:record.launchKey}) as ManagedProviderSnapshot;
+        await this.schedules.finish(record.id,{status:"started",taskId:launched.taskId,collaborationId:launched.collaborationId,error:null});
+      }catch(error){
+        const message=error instanceof Error?error.message:String(error),collaborationId=typeof (error as any)?.collaborationId==="string"?(error as any).collaborationId:null;
+        await this.schedules.finish(record.id,{status:"failed",error:message,collaborationId}).catch(()=>{});
+        await this.db.appendAudit({createdAt:new Date().toISOString(),actor:"managed-provider-scheduler",action:"managed-provider-schedule-launch",provider:record.input.provider,taskId:record.sourceTaskId,projectId:null,hostId:record.executionHostId,workspaceId:record.workspaceId,outcome:"failure",detail:`schedule=${record.id};error=${message.slice(0,300)}`}).catch(()=>{});
+      }
+    }
+  }
+
+  // Owner view for the web UI: every workspace, pending plus recent failures.
+  async ownerSchedules(){
+    const cutoff=Date.now()-24*60*60_000,records=(await this.schedules.list()).filter(item=>item.status==="scheduled"||item.status==="starting"||item.status==="failed"&&Date.parse(item.updatedAt)>=cutoff).sort((a,b)=>a.startAt.localeCompare(b.startAt));
+    return Promise.all(records.map(record=>this.publicSchedule(record)));
+  }
+
+  private async publicSchedule(record:ManagedSchedule){
+    const source=await this.db.getTask(record.sourceTaskId).catch(()=>null),prompt=record.input.prompt.replace(/\s+/g," ").trim();
+    return{id:record.id,provider:record.input.provider,model:record.input.model??null,title:record.input.title??null,promptPreview:prompt.length>120?`${prompt.slice(0,119)}…`:prompt,automationLevel:record.input.automationLevel??null,startAt:record.startAt,status:record.status,error:record.error,attempts:record.attempts,taskId:record.taskId,executionHostId:record.executionHostId,workspaceId:record.workspaceId,sourceTaskId:record.sourceTaskId,sourceTitle:source?.title??null,sourceProvider:source?.provider??null,createdAt:record.createdAt,updatedAt:record.updatedAt};
+  }
+
+  async ownerCancelSchedule(id:string,actor:string){
+    const record=await this.schedules.cancel(id);
+    await this.db.appendAudit({createdAt:new Date().toISOString(),actor,action:"managed-provider-schedule-cancel",provider:record.input.provider,taskId:record.sourceTaskId,projectId:null,hostId:record.executionHostId,workspaceId:record.workspaceId,outcome:"success",detail:`schedule=${record.id};by=owner`});
+    return this.publicSchedule(record);
+  }
+
+  async ownerStartSchedule(id:string,actor:string){
+    const record=await this.schedules.startNow(id);
+    await this.db.appendAudit({createdAt:new Date().toISOString(),actor,action:"managed-provider-schedule-start-now",provider:record.input.provider,taskId:record.sourceTaskId,projectId:null,hostId:record.executionHostId,workspaceId:record.workspaceId,outcome:"success",detail:`schedule=${record.id};by=owner`});
+    if(!this.scheduleTick)this.scheduleTick=this.runDueSchedules().catch(()=>{}).finally(()=>{this.scheduleTick=null;});
+    await this.scheduleTick;
+    const latest=(await this.schedules.list()).find(item=>item.id===id);
+    return this.publicSchedule(latest??record);
+  }
+
+  startScheduler(intervalMs=30_000){
+    if(this.scheduleTimer)return;
+    const tick=()=>{if(this.scheduleTick)return;this.scheduleTick=this.runDueSchedules().catch(()=>{}).finally(()=>{this.scheduleTick=null;});};
+    this.scheduleTimer=setInterval(tick,intervalMs);this.scheduleTimer.unref?.();
+    setTimeout(tick,Math.min(intervalMs,15_000)).unref?.();
+  }
+
+  async stopScheduler(){if(this.scheduleTimer)clearInterval(this.scheduleTimer);this.scheduleTimer=null;await this.scheduleTick;}
+
+  async get(source:DeckTask,input:{taskId:string}):Promise<any>{
+    const scheduleId=parseScheduleReference(input.taskId);
+    if(scheduleId)return this.scheduleSnapshot(source,await this.scheduleFor(source,scheduleId));
+    const task=await this.linkedTask(source,input.taskId);return this.snapshot(task,typeof task.metadata?.managedProviderCollaborationId==="string"?task.metadata.managedProviderCollaborationId:null);}
 
   async wait(source:DeckTask,input:{taskId:string;timeoutMs?:number}){
     const deadline=Date.now()+Math.min(Math.max(input.timeoutMs??60_000,1000),120_000);let snapshot=await this.get(source,input);
-    while(!TERMINAL.has(snapshot.status)&&Date.now()<deadline){await delay(500);snapshot=await this.get(source,input);}
+    while(!TERMINAL.has(snapshot.status)&&snapshot.status!=="scheduled"&&snapshot.status!=="cancelled"&&Date.now()<deadline){await delay(500);snapshot=await this.get(source,input);}
     return snapshot;
   }
 
@@ -234,12 +339,24 @@ export class ManagedProviderBridge{
   }
 }
 
+// Owner routes for the web UI. They are registered after the global /api
+// authentication and request-guard hooks, which therefore apply to them.
+function registerManagedScheduleRoutes(app:FastifyInstance,bridge:ManagedProviderBridge){
+  const params=z.object({scheduleId:z.string().uuid()}),body=z.object({confirm:z.literal(true)});
+  const actor=(request:any)=>typeof request.actor==="string"?request.actor:"owner";
+  app.get("/api/managed-schedules",async()=>({schedules:await bridge.ownerSchedules()}));
+  app.post("/api/managed-schedules/:scheduleId/cancel",{config:{rateLimit:{max:30,timeWindow:"1 minute"}}},async request=>{const {scheduleId}=params.parse(request.params);body.parse(request.body);return{schedule:await bridge.ownerCancelSchedule(scheduleId,actor(request))};});
+  app.post("/api/managed-schedules/:scheduleId/start-now",{config:{rateLimit:{max:10,timeWindow:"1 minute"}}},async request=>{const {scheduleId}=params.parse(request.params);body.parse(request.body);return{schedule:await bridge.ownerStartSchedule(scheduleId,actor(request))};});
+}
+
 function textResult(value:unknown){return{content:[{type:"text" as const,text:JSON.stringify(value,null,2)}]};}
 
 export const workspaceInstructionsUpdateToolSchema={markdown:z.string().max(32_768),expectedRevision:z.number().int().min(0),idempotencyKey:z.string().uuid()};
 
 export function registerManagedProviderMcp(app:FastifyInstance,bridge:ManagedProviderBridge,extension?:unknown,dataRoot?:string){
-  const createSchema={provider:providerSchema.describe("Managed target provider. A new task is created even when it matches the source provider."),prompt:z.string().trim().min(1).max(20_000),title:z.string().trim().min(1).max(100).optional(),sourceContent:z.string().trim().min(1).max(20_000).optional(),automationLevel:z.enum(["full","auto","confirm","read"]).optional().describe("Access mode for the managed target. Omit to inherit this source task's effective mode. Any level at or below the source's authority may be selected; a higher one is refused."),model:z.string().trim().min(1).max(120).nullable().optional(),reasoningEffort:z.string().trim().min(1).max(30).nullable().optional(),serviceTier:z.enum(["priority"]).nullable().optional(),idempotencyKey:z.string().uuid()};
+  const createSchema={provider:providerSchema.describe("Managed target provider. A new task is created even when it matches the source provider."),prompt:z.string().trim().min(1).max(20_000),title:z.string().trim().min(1).max(100).optional(),sourceContent:z.string().trim().min(1).max(20_000).optional(),automationLevel:z.enum(["full","auto","confirm","read"]).optional().describe("Access mode for the managed target. Omit to inherit this source task's effective mode. Any level at or below the source's authority may be selected; a higher one is refused."),model:z.string().trim().min(1).max(120).nullable().optional(),reasoningEffort:z.string().trim().min(1).max(30).nullable().optional(),serviceTier:z.enum(["priority"]).nullable().optional(),startAt:z.string().datetime({offset:true}).optional().describe("Optional deferred start (ISO 8601 with offset, 1 minute to 7 days ahead), e.g. just after a provider quota window resets. The schedule is persistent across restarts and returns a schedule:<id> reference usable with get/wait/cancel; at startAt Claudex Workhouse launches it as an ordinary managed task. Omit to start now."),idempotencyKey:z.string().uuid()};
+  // Test doubles may stand in for the bridge without a scheduler.
+  if(typeof bridge.startScheduler==="function"){bridge.startScheduler();app.addHook("onClose",async()=>{await bridge.stopScheduler();});registerManagedScheduleRoutes(app,bridge);}
   const assertLocal=(ip:string|undefined,headers:Record<string,unknown>)=>{if(headers["cf-ray"]||!isLoopbackAddress(ip))throw Object.assign(new Error("The managed provider MCP endpoint is local-only."),{statusCode:403});};
   const handleManagedProvider=async(request:any,reply:any)=>{
     assertLocal(request.ip,request.headers as Record<string,unknown>);
@@ -255,8 +372,10 @@ export function registerManagedProviderMcp(app:FastifyInstance,bridge:ManagedPro
       return textResult({accepted:true,requestId:card.id,delivery:"next-user-message"});
     });
     server.tool("managed_provider_task_create","Create a separately visible, persistent Claudex Workhouse-managed session for the explicitly named target provider and model. Set automationLevel to choose the target's access mode: read for analysis or review, full/auto for implementation. Omit it and the target inherits this source task's effective mode, including full-auto when active here; a level above this source task's own authority is refused. Several managed sessions may run against the same workspace at once, including several writers, so an existing writer never blocks creation. Its execution deadline is managed independently by Claudex Workhouse; use get/wait to observe it without shortening that deadline.",createSchema,{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.create(source,input)));
-    server.tool("managed_provider_task_get","Get a Claudex Workhouse-owned provider task in the current execution host and Workspace. The reference may be a Workhouse task ID, provider job ID, or provider thread ID.",{taskId:z.string().min(3).max(200)},{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.get(source,input)));
+    server.tool("managed_provider_task_get","Get a Claudex Workhouse-owned provider task in the current execution host and Workspace. The reference may be a Workhouse task ID, provider job ID, provider thread ID, or a schedule:<id> reference from a scheduled create.",{taskId:z.string().min(3).max(200)},{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.get(source,input)));
     server.tool("managed_provider_task_wait","Observe a Claudex Workhouse-owned provider task in the current execution host and Workspace for up to two minutes. A running result only means this observation ended; it does not stop, fail, or shorten the persistent task.",{taskId:z.string().min(3).max(200),timeoutMs:z.number().int().min(1000).max(120_000).optional()},{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.wait(source,input)));
+    server.tool("managed_provider_task_schedule_list","List managed tasks scheduled with startAt in the current execution host and Workspace, soonest first. Each entry shows the schedule reference, startAt, schedule status, and the launched task once started.",{includeFinished:z.boolean().optional()},{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.listSchedules(source,input)));
+    server.tool("managed_provider_task_schedule_cancel","Cancel a managed task that was scheduled with startAt and has not started yet. Started tasks are unaffected.",{scheduleId:z.string().min(3).max(200)},{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.cancelSchedule(source,input)));
     server.tool("managed_provider_task_resume","Send a follow-up in the confirmed managed provider thread and keep the new turn under Claudex Workhouse ownership.",{taskId:z.string().min(3).max(200),prompt:z.string().trim().min(1).max(20_000),idempotencyKey:z.string().uuid()},{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.resume(source,input)));
     server.tool("workspace_instructions_read","Read the managed Markdown settings for the workspace assigned to the current task; the target workspace is fixed and cannot be selected. Activation, sources, and completion policy remain owner-only. Updates apply to the next task, while the current session snapshot remains unchanged.",{}, {readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},async()=>textResult(await bridge.readInstructions(source)));
     server.tool("workspace_instructions_update","Update only the managed Markdown for the workspace assigned to the current task; the target workspace is fixed and cannot be selected. Activation, sources, completion policy, and agent edit permission remain owner-only. The change applies to the next task, while the current session snapshot remains unchanged.",workspaceInstructionsUpdateToolSchema,{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.updateInstructions(source,input)));

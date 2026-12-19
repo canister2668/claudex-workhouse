@@ -2,7 +2,7 @@ import { persistAsyncUserInput } from "./async-user-input.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { CodexAppServerClient, connectCodexAppServerWithRetry } from "./codex/app-server.js";
+import { CodexAppServerClient, connectCodexAppServerWithRetry, resumeCodexThread } from "./codex/app-server.js";
 import { codexProviderError, codexTurnError } from "./codex/provider-error.js";
 import { waitForCodexCompaction } from "./codex/compaction.js";
 import { StreamSpool } from "./stream-events.js";
@@ -13,6 +13,7 @@ import { cleanupUserInputFiles, persistUserInput, userInputRecord, waitForUserIn
 import { codexContextUsage, codexTaskOutputUsage, compactedContext, type CodexOutputUsageBaseline, type ProviderContextUsage, type ProviderOutputUsage } from "./provider-context.js";
 import {ApprovalLoopError,approvalRequestDisposition,assertCodexPolicy,sandboxBootstrapErrorCategory,type ExecutionPolicy} from "./execution-policy.js";
 import {executionPolicyTurnInstructions} from "./automation-level.js";
+import {codexTurnMode} from "./codex/turn-mode.js";
 import {beginWorkerEmotion,codexEmotionForItem,updateWorkerEmotion} from "./worker-emotion.js";
 import { sanitizeSensitiveValue } from "./sensitive-data.js";
 import {mergePersistedImageOutputs} from "./image-outputs.js";
@@ -138,7 +139,10 @@ function appendNotification(message: {method:string;params?:any}) {
     else trackChildAgent(eventThreadId,"running");
   }
   if (message.method === "thread/started") return spool.append({ ...base, type:"task_started", content:"Codex thread started." });
-  if (message.method === "thread/closed") return spool.append({ ...base, type:isRoot?"task_stopped":"agent_completed", content:isRoot?"Codex thread closed.":"Subagent thread closed.", terminal:isRoot, metadata:{...base.metadata,agentThreadId:isRoot?undefined:eventThreadId} });
+  if (message.method === "thread/closed") {
+    if(isRoot)return;
+    return spool.append({ ...base, type:"agent_completed", content:"Subagent thread closed.", metadata:{...base.metadata,agentThreadId:eventThreadId} });
+  }
   if (message.method === "turn/started") return spool.append({ ...base, type:isRoot?"turn_started":"agent_progress", content:isRoot?"Codex turn started.":"Subagent turn started.", metadata:{...base.metadata,agentThreadId:isRoot?undefined:eventThreadId,kind:isRoot?undefined:"turn_started"} });
   if (message.method === "turn/completed") {
     const status=p.turn?.status;
@@ -197,7 +201,10 @@ function appendNotification(message: {method:string;params?:any}) {
     const contextUsage=compactedContext(previous,null);write({contextUsage});
     return spool.append({ ...base, type:"context_compaction", content:"Context compacted.",metadata:{...base.metadata,contextUsage} });
   }
-  if (message.method === "error") return spool.append({ ...base, type:p.willRetry ? "tool_progress" : isRoot?"task_failed":"agent_failed", content:p.error?.message ?? "Codex error.", terminal:isRoot&&!p.willRetry, metadata:{...base.metadata,willRetry:Boolean(p.willRetry),providerError:codexProviderError(p.error),agentThreadId:isRoot?undefined:eventThreadId} });
+  if (message.method === "error") {
+    if(isRoot&&!p.willRetry)return; // The turn waiter owns the terminal event.
+    return spool.append({ ...base, type:p.willRetry ? "tool_progress" : "agent_failed", content:p.error?.message ?? "Codex error.", metadata:{...base.metadata,willRetry:Boolean(p.willRetry),providerError:codexProviderError(p.error),agentThreadId:isRoot?undefined:eventThreadId} });
+  }
   return spool.append({ ...base, type:"unknown", content:`Codex notification: ${message.method}`, metadata:{ nativeMethod:message.method, payload:p } });
 }
 
@@ -213,14 +220,28 @@ function write(patch: Record<string, unknown>) {
   fs.renameSync(temporary, stateFile);
 }
 
+// A terminal state releases the queue's per-thread gate. Close the native
+// writer first, otherwise an immediate resume can hit "already has an active
+// writer". Ignore shutdown notifications, especially interrupted/failed turns.
+let shutdown:Promise<void>|undefined;
+function closeWriter(interrupt=false) {
+  if(shutdown)return shutdown;
+  finished=true;
+  if(client){client.onNotification=null;client.onClose=null;client.onServerRequest=null;}
+  approvalAbort.abort();
+  return shutdown=(async()=>{
+    if(interrupt&&client&&threadId&&turnId)await client.request("turn/interrupt",{threadId,turnId},5000).catch(()=>{});
+    await client?.close().catch(()=>{});
+  })();
+}
 async function stop() {
   if (finished) return;
-  if (client && threadId && turnId) await client.request("turn/interrupt", { threadId, turnId }, 5000).catch(() => {});
-  approvalAbort.abort();
+  await closeWriter(true);
   recordCreditRun();
-  write({ status: "stopped", error: null, completedAt: new Date().toISOString() });
+  cleanupApprovalFiles(stateFile);
+  cleanupUserInputFiles(stateFile);
+  write({ status: "stopped", activity:"stopped", error: null, completedAt: new Date().toISOString() });
   spool.append({ type:"task_stopped", content:"Claudex Workhouse stopped the Codex task.", threadId, turnId, terminal:true });
-  await client?.close().catch(() => {});
   process.exit(0);
 }
 process.once("SIGTERM", () => { void stop(); });
@@ -279,6 +300,7 @@ try {
   // forbids every write, and the uploads directory is added as its own root
   // rather than widening the workspace.
   const conversationAttachments=runtimeProfile==="conversation"?parseConversationAttachments(process.env.CLAUDEX_WORKHOUSE_CONVERSATION_ATTACHMENTS):[];
+  let extraTurnImages:string[]=[];
   for(const directory of new Set(conversationAttachments.map(item=>path.dirname(item))))if(!runtimeWorkspaceRoots.includes(directory))runtimeWorkspaceRoots.push(directory);
   let developerInstructions=runtimeProfile==="conversation"?[conversationAttachments.length?"Claudex Workhouse conversation-only runtime: answer only the supplied conversation prompt. Do not modify files, run commands, browse, delegate work, or turn the exchange into an implementation task.":"Claudex Workhouse conversation-only runtime: answer only the supplied conversation prompt. Do not inspect or modify files, run commands, browse, delegate work, or turn the exchange into an implementation task.",conversationAttachmentInstruction(conversationAttachments),CONVERSATION_EMOTION_INSTRUCTION].filter(Boolean).join("\n\n"):`${claudexWorkhouseCollaborationInstructions(delegationSettings)}\n\n${executionPolicyTurnInstructions("codex",automationLevel,cwd)}`;
   const common = { cwd:effectiveCwd, runtimeWorkspaceRoots, model: settings.model ?? null, approvalPolicy, sandbox, config:restrictedRuntimeConfig, developerInstructions };
@@ -293,7 +315,7 @@ try {
   const response = rewind?.branch
     ? await client.request("thread/fork", { threadId: sourceThreadId, beforeTurnId: rewind.beforeTurnId, ...common, excludeTurns: true }, 30000)
     : mode === "resume" || mode === "compact"
-    ? await client.request("thread/resume", { threadId: sourceThreadId, ...common, excludeTurns: true }, 30000)
+    ? await resumeCodexThread(client,sourceThreadId,common)
     : await client.request("thread/start", { ...common, serviceTier: settings.serviceTier ?? null, ephemeral: false, experimentalRawEvents: false }, 30000);
   threadId = response.thread?.id;
   if (!threadId) throw new Error("Codex app-server returned no thread ID.");
@@ -302,9 +324,13 @@ try {
   beginWorkerEmotion(root,"codex",prompt,threadId);
   write({ status: "running", threadId, activity:"model_starting", log: "Codex thread ready.",requestedAutomation:executionPolicy.requestedAutomation,effectiveSandbox:executionPolicy.effectiveSandbox,effectiveApprovalPolicy:approvalPolicy,executionBackend:executionPolicy.executionBackend });
   const completion = new Promise<any>((resolve, reject) => {
+    client!.turnThreadId=threadId;
     client!.onClose=reject;
     client!.onNotification = (message) => {
-      appendNotification(message);
+      try{appendNotification(message);}catch(error){reject(error);return;}
+      if(message.method==="thread/closed"&&(message.params?.threadId??message.params?.thread?.id)===threadId){
+        reject(new Error("Codex thread closed before the turn completed."));
+      }
       if (message.method === "turn/started" && message.params?.threadId === threadId) {
         turnId = message.params.turn?.id ?? turnId; write({ turnId, status: "running",activity:"model_thinking",modelTurnStarted:true });
       }
@@ -318,16 +344,20 @@ try {
       if (message.method === "error" && message.params?.threadId === threadId && !message.params?.willRetry) reject(codexTurnError(message.params.error));
     };
   });
+  // A runtime can fail while turn/start is still pending. Observe the early
+  // rejection immediately, retaining the original rejected promise to await.
+  void completion.catch(()=>{});
   if(mode==="compact"){
     await client.request("thread/compact/start",{threadId},30000);
     await waitForCodexCompaction(completion);
+    await closeWriter();
+    write({status:"completed",activity:"completed",completedAt:new Date().toISOString(),result:"Context compacted.",error:null});
     spool.append({type:"task_completed",content:"Codex context compaction completed.",threadId,terminal:true,metadata:{operation:"context_compaction"}});
-    finished=true;write({status:"completed",completedAt:new Date().toISOString(),result:"Context compacted.",error:null});
   } else {
   let outputSchema:Record<string,unknown>|null=null;
   const turn = await client.request("turn/start", {
     threadId,
-    input: [{ type: "text", text: prompt, text_elements: [] }],
+    input: [{ type: "text", text: prompt, text_elements: [] },...extraTurnImages.map(item=>({ type:"localImage", path:item }))],
     model: settings.model ?? null,
     effort: settings.reasoningEffort ?? null,
     serviceTier: settings.serviceTier ?? null,
@@ -335,7 +365,7 @@ try {
     runtimeWorkspaceRoots,
     approvalPolicy,
     sandboxPolicy,
-    collaborationMode: settings.workMode === "plan" ? { mode:"plan", settings:{ model:settings.model, reasoning_effort:settings.reasoningEffort ?? null, developer_instructions:null } } : null,
+    ...codexTurnMode(settings,response.model,mode==="resume"&&runtimeProfile==="default"?{level:automationLevel,workspace:effectiveCwd}:undefined),
     outputSchema
   }, 30000);
   turnId = turn.turn?.id ?? turnId;
@@ -344,21 +374,21 @@ try {
   if(Array.isArray(finalTurn?.items)){const item=[...finalTurn.items].reverse().find((value:any)=>value?.type==="agentMessage"&&value.delivery!=="async"&&typeof value.text==="string"&&value.text.trim());if(item){const recovered={id:typeof item.id==="string"?item.id:null,text:item.text.trim()},previous=finalAgentMessage as {id:string|null;text:string}|null;if(!previous||previous.text!==recovered.text){finalAgentMessage=recovered;finalAgentMessageSpooled=false;}else if(!previous.id&&recovered.id)finalAgentMessage=recovered;}}
   const completed=finalTurn?.status === "completed";
   if(completed&&finalAgentMessage&&!finalAgentMessageSpooled){spool.append({type:"message_completed",content:finalAgentMessage.text,threadId,turnId,itemId:finalAgentMessage.id,metadata:{role:"agent",phase:"final_answer",recoveredFromCompletedTurn:true}});finalAgentMessageSpooled=true;}
-  finished = true;
+  await closeWriter();
   const providerError=completed?null:codexProviderError(finalTurn?.error);
-  spool.append({type:completed?"task_completed":"task_failed",content:completed?"Codex turn completed.":finalTurn?.error?.message??"Codex turn failed.",threadId,turnId,terminal:true,metadata:providerError?{providerError}:undefined});
   write({ status: completed ? "completed" : "failed", activity:completed?"completed":"failed", completedAt: new Date().toISOString(), result: finalAgentMessage?.text??null, finalMessageId:finalAgentMessage?.id??null, error: finalTurn?.error?.message ?? null, providerError });
+  spool.append({type:completed?"task_completed":"task_failed",content:completed?"Codex turn completed.":finalTurn?.error?.message??"Codex turn failed.",threadId,turnId,terminal:true,metadata:providerError?{providerError}:undefined});
   updateWorkerEmotion(root,"codex",completed?"done":"disappointed",threadId);
   }
 } catch (error) {
-  finished = true;
+  await closeWriter();
   updateWorkerEmotion(root,"codex","disappointed",threadId);
   if(error instanceof ApprovalLoopError||approvalCircuitBroken){
     write({status:"failed",activity:"approval-loop-detected",completedAt:new Date().toISOString(),error:error instanceof Error?error.message:String(error)});
   }else{
     const message=error instanceof Error?error.message:String(error),errorCategory=sandboxBootstrapErrorCategory(error),providerError=(error as {providerError?:unknown})?.providerError;
-    spool.append({type:"task_failed",content:message,threadId,turnId,terminal:true,metadata:{...(errorCategory?{errorCategory}:{}),...(providerError?{providerError}:{})}});
     write({status:"failed",activity:errorCategory?"sandbox-bootstrap-failed":"failed",completedAt:new Date().toISOString(),error:message,errorCategory,...(providerError?{providerError}:{})});
+    spool.append({type:"task_failed",content:message,threadId,turnId,terminal:true,metadata:{...(errorCategory?{errorCategory}:{}),...(providerError?{providerError}:{})}});
   }
 } finally {
   recordCreditRun();

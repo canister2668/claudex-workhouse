@@ -1,5 +1,7 @@
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { collaborationTurnPresentation, displayEvents, firstConversationOutput, groupProcessEvents, isFinalAssistantOutput, latestOutputRunId, organizeConversation, shortAgentName } from "../../src/web/conversation.js";
+import { collaborationTurnPresentation, displayEvents, fileEventPath, firstConversationOutput, groupProcessEvents, isFinalAssistantOutput, latestOutputRunId, organizeConversation, shortAgentName } from "../../src/web/conversation.js";
 import { parallelAgentCards } from "../../src/web/parallel-agents.js";
 
 describe("conversation presentation", () => {
@@ -649,5 +651,16 @@ describe("turn identity", () => {
     const turns = organizeConversation(events, "", false, null);
     expect(turns.length).toBeGreaterThan(1);
     expect(new Set(turns.map((turn) => turn.id)).size).toBe(turns.length);
+  });
+
+  it("names the target of a file change that has only started",()=>{
+    // Antigravity reports the start with targetPath so it is not counted as a change yet.
+    expect(fileEventPath({metadata:{targetPath:" notes.txt ",pathBase:"task-cwd"}})).toBe("notes.txt");
+    expect(fileEventPath({metadata:{path:"src/a.ts",targetPath:"ignored.ts"}})).toBe("src/a.ts");
+    expect(fileEventPath({metadata:{}})).toBe("");
+    expect(fileEventPath({})).toBe("");
+    // The live "editing <file>" label reads the same helper instead of metadata.path alone.
+    const svelte=fs.readFileSync(path.join(process.cwd(),"src","web","Conversation.svelte"),"utf8");
+    expect(svelte).toContain('$t("conversation.editingFile",{file:fileEventPath(e) || $t("conversation.file")})');
   });
 });

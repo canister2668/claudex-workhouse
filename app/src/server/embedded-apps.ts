@@ -77,6 +77,18 @@ export function embeddedAppRequestHeaders(headers: FastifyRequest["headers"], ga
   return out;
 }
 
+// The relay forwards path and query only. Resolving the raw request target
+// against the upstream would let an absolute-form request line
+// (`GET http://other.host/api/apps/<id>/ HTTP/1.1`) replace the upstream host,
+// and the gate token would be sent to that host.
+export function embeddedAppTarget(rawUrl: string, upstream: URL): URL | null {
+  let incoming: URL;
+  try { incoming = new URL(rawUrl, "http://claudex.invalid"); } catch { return null; }
+  if (!rawUrl.startsWith("/") || incoming.origin !== "http://claudex.invalid") return null;
+  const target = new URL(`${incoming.pathname}${incoming.search}`, upstream.origin);
+  return target.origin === upstream.origin ? target : null;
+}
+
 function gateToken(app: EmbeddedApp) {
   if (!app.gateTokenFile) return null;
   try { return fs.readFileSync(app.gateTokenFile, "utf8").trim() || null; } catch { return null; }
@@ -86,7 +98,8 @@ async function relay(apps: () => EmbeddedApp[], request: FastifyRequest, reply: 
   const appId = String((request.params as Record<string, string>).appId ?? "");
   const app = apps().find(item => item.id === appId);
   if (!app) throw Object.assign(new Error("Embedded app is not registered."), { statusCode: 404, code: "EMBEDDED_APP_NOT_FOUND" });
-  const target = new URL(request.raw.url ?? request.url, app.upstream);
+  const target = embeddedAppTarget(request.raw.url ?? request.url, app.upstream);
+  if (!target) throw Object.assign(new Error("Embedded app request target is invalid."), { statusCode: 400, code: "EMBEDDED_APP_TARGET_INVALID" });
   const hasBody = request.method !== "GET" && request.method !== "HEAD";
   const abort = new AbortController();
   reply.raw.on("close", () => { if (!reply.raw.writableFinished) abort.abort(); });

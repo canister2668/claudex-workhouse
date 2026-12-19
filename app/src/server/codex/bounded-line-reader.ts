@@ -55,7 +55,7 @@ export class BoundedLineReader {
     if (!part.length) return;
     if (this.discarding) { this.discarding.bytes += part.length; return; }
     if (this.size + part.length > this.maxLineBytes) {
-      const head = Buffer.concat([...this.chunks, part.subarray(0, Math.max(0, OVERSIZED_HEAD_BYTES - this.size))]).subarray(0, OVERSIZED_HEAD_BYTES);
+      const head = Buffer.concat([...this.chunks, part], Math.min(OVERSIZED_HEAD_BYTES,this.size+part.length));
       this.discarding = { head: head.toString("utf8"), bytes: this.size + part.length };
       this.chunks = []; this.size = 0;
       return;

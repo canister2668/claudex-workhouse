@@ -180,7 +180,7 @@ export class DeckDatabase {
     lines.on("line", (line) => {
       const receivedAt=Date.now();
       let response:{id:number;ok:boolean;workerMs?:number;result?:unknown;error?:string};
-      try{response=JSON.parse(line);}catch{this.recoverWorker("Database worker returned an invalid response.");return;}
+      try{response=JSON.parse(line);}catch(error){const detail=error instanceof Error?error.message.slice(0,160):"parse error";this.stderrTail=`${this.stderrTail}\n[client] invalid response bytes=${Buffer.byteLength(line)} op=${this.activeId===null?"none":(this.outstanding.get(this.activeId)?.operation??"unknown")} ${sanitizeSensitiveText(detail)}`.slice(-STDERR_TAIL_BYTES);this.recoverWorker("Database worker returned an invalid response.");return;}
       if(this.abandonedId===response.id){
         const abandoned=this.outstanding.get(response.id);
         if(abandoned)this.record(abandoned,response.ok?"ok":"error",receivedAt,line,response.workerMs);
@@ -347,6 +347,9 @@ export class DeckDatabase {
   listProviderTasks(provider: string, limit = 5000) { return this.request<DeckTask[]>("list_provider_tasks", { provider, limit }, 60_000); }
   // One session's rows via tasks_thread_idx. A full provider listing carries
   // every prompt/result/log and can outlast the request timeout on its own.
+  recentOwnedTurns(provider:string,threadId:string,limit:12|36){
+    return this.request<DeckTask[]>("list_provider_tasks",{provider,threadId,recentOwned:true,limit});
+  }
   listThreadTasks(provider:string,threadId:string){return this.request<DeckTask[]>("list_provider_tasks",{provider,threadId});}
   listThreadImageOutputs(provider:string,threadId:string){return this.request<unknown[][]>("list_thread_image_outputs",{provider,threadId});}
   listProviderTaskLinksByThreads(provider:string,threadIds:string[]){return this.request<any[]>("list_provider_task_links_by_threads",{provider,threadIds:threadIds.slice(0,100)});}
@@ -369,7 +372,8 @@ export class DeckDatabase {
   enqueueSessionMessage(item:Record<string,unknown>){return this.request<any>("enqueue_session_message",{item});}
   updateSessionMessage(id:string,prompt:string,updatedAt:string){return this.request<any|null>("update_session_message",{id,prompt,updatedAt});}
   listSessionMessages(provider:string,threadId:string){return this.request<any[]>("list_session_messages",{provider,threadId});}
-  listQueuedSessionMessages(limit=100){return this.request<any[]>("list_queued_session_messages",{limit});}
+  listQueuedSessionMessages(limit=100,keysOnly=false){return this.request<any[]>("list_queued_session_messages",{limit,keysOnly});}
+  taskStreamStatus(id:string){return this.request<string|null>("get_task",{id,statusOnly:true}).then(status=>status??undefined);}
   listCreditWaitingSessionMessages(limit=100){return this.request<any[]>("list_credit_waiting_session_messages",{limit});}
   deferSessionMessageCredit(id:string,error:string,updatedAt:string){return this.request<any>("defer_session_message_credit",{id,error:sanitizeSensitiveText(error),updatedAt});}
   clearSessionMessageCreditWait(id:string,updatedAt:string){return this.request<any>("clear_session_message_credit_wait",{id,updatedAt});}

@@ -9,7 +9,7 @@ export const STREAM_REPLAY_LIMIT = 2000;
 export const STREAM_TTL_MS = 24 * 60 * 60 * 1000;
 const STREAM_CACHE_TTL_MS = 10 * 60 * 1000;
 const STREAM_CACHE_MAX_FILES = 64;
-const STREAM_CACHE_MAX_SOURCE_BYTES = 128 * 1024 * 1024;
+const STREAM_CACHE_MAX_SOURCE_BYTES = 64 * 1024 * 1024;
 
 type CachedStreamFile = {
   dev:number;
@@ -24,6 +24,7 @@ type CachedStreamFile = {
 };
 
 const streamFileCache=new Map<string,CachedStreamFile>();
+export function expireStreamCache(){pruneStreamFileCache(Date.now());}
 
 const CLAUDE_WORK_AFTER_RESULT=new Set(["turn_started","message_delta","message_completed","command_started","command_completed","tool_started","tool_completed","file_change_started","file_change_completed","agent_started","agent_progress"]);
 export function staleClaudeTerminalSequences(events:ReadonlyArray<Pick<StreamEvent,"type"|"terminal"|"sequence">>){
@@ -47,38 +48,76 @@ export function sseResumeSequence(lastEventId:unknown,after:unknown){
 function fileKey(taskId: string) { return crypto.createHash("sha256").update(taskId).digest("hex"); }
 export function streamFile(root: string, taskId: string) { return path.join(root, "data", "stream-events", `${fileKey(taskId)}.ndjson`); }
 
-function lastSequence(file: string) {
-  for (const candidate of [file, `${file}.1`]) {
-    try {
-      const lines = fs.readFileSync(candidate, "utf8").trim().split("\n");
-      const value = JSON.parse(lines.at(-1) ?? "{}").sequence;
-      if (Number.isSafeInteger(value)) return value;
-    } catch {}
+// On handover only the tail is needed. Grow the window only for unusually
+// large events or an interrupted final append. Never restart at sequence 1
+// merely because the last line was torn.
+function spoolTail(file:string){
+  let separator=false;
+  for(const candidate of [file,file+".1"]){
+    let fd:number|undefined;
+    try{
+      fd=fs.openSync(candidate,"r");
+      const size=fs.fstatSync(fd).size;
+      for(let length=Math.min(size,4096);length;length=Math.min(size,length*2)){
+        const buf=Buffer.allocUnsafe(length);
+        const read=fs.readSync(fd,buf,0,length,size-length);
+        if(read!==length)break;
+        if(candidate===file)separator=buf[length-1]!==10;
+        let end=length;
+        while(end>0){
+          const start=buf.lastIndexOf(10,end-1)+1;
+          if(start===0&&length<size)break;
+          if(start<end){
+            try{
+              const sequence=JSON.parse(buf.toString("utf8",start,end)).sequence;
+              if(Number.isSafeInteger(sequence))return {sequence,separator};
+            }catch{/* skip torn records */}
+          }
+          end=start-1;
+        }
+        if(length===size)break;
+      }
+    }catch{/* missing file or rotation */}finally{if(fd!==undefined)fs.closeSync(fd);}
   }
-  return 0;
+  return {sequence:0,separator};
 }
 
 export class StreamSpool {
   private sequence: number;
+  private separator:boolean;
+  private readonly prefix:string;
+  private bytes=0;
+  private initialized=false;
   readonly file: string;
   constructor(root: string, readonly taskId: string, readonly provider: ProviderId) {
     this.file = streamFile(root, taskId);
     fs.mkdirSync(path.dirname(this.file), { recursive:true, mode:0o700 });
     try { fs.chmodSync(path.dirname(this.file), 0o700); } catch {}
-    this.sequence = lastSequence(this.file);
+    this.prefix=path.basename(this.file).slice(0,16);
+    const tail=spoolTail(this.file);
+    this.sequence=tail.sequence;
+    this.separator=tail.separator;
   }
 
   append(value: Partial<AgentEvent> & { type:string; content?:string; threadId?:string|null; turnId?:string|null; itemId?:string|null; terminal?:boolean }) {
     try {
-      if (fs.existsSync(this.file) && fs.statSync(this.file).size >= STREAM_MAX_BYTES) {
+      // Each task has one writer. Recheck on takeover and after write errors.
+      if(!this.initialized||this.bytes>=STREAM_MAX_BYTES){
+        const stat=fs.statSync(this.file,{throwIfNoEntry:false});
+        this.bytes=stat?.size??0;
+        if(stat&&(stat.mode&0o777)!==0o600)fs.chmodSync(this.file,0o600);
+        this.initialized=true;
+      }
+      if (this.bytes >= STREAM_MAX_BYTES) {
         fs.rmSync(`${this.file}.1`, { force:true });
         fs.renameSync(this.file, `${this.file}.1`);
+        this.bytes=0;
       }
       const normalized = normalizeAgentEvent({ ...value, provider:this.provider, content:value.content ?? "" }, this.provider);
       const event: StreamEvent = {
         ...normalized,
         sequence:++this.sequence,
-        eventId:`${fileKey(this.taskId).slice(0,16)}:${this.sequence}`,
+        eventId:`${this.prefix}:${this.sequence}`,
         taskId:this.taskId,
         threadId:value.threadId ?? null,
         turnId:value.turnId ?? null,
@@ -86,10 +125,13 @@ export class StreamSpool {
         terminal:Boolean(value.terminal),
         timestamp:value.timestamp ?? new Date().toISOString()
       };
-      fs.appendFileSync(this.file, `${JSON.stringify(event)}\n`, { encoding:"utf8", mode:0o600 });
-      try { fs.chmodSync(this.file, 0o600); } catch {}
+      const line=(this.separator?"\n":"")+JSON.stringify(event)+"\n";
+      fs.appendFileSync(this.file,line,{encoding:"utf8",mode:0o600});
+      this.separator=false;
+      this.bytes+=Buffer.byteLength(line);
       return event;
     } catch (error) {
+      this.initialized=false;
       return { error:error instanceof Error ? error.message : String(error) };
     }
   }
@@ -117,6 +159,15 @@ function pruneStreamFileCache(now:number){
 function readCachedFile(file:string,taskId:string){
   let descriptor:number|undefined;
   try{
+    // Missing rotations and unchanged files are common on an idle stream.
+    // Re-stat the opened descriptor on a miss to handle concurrent rotation.
+    const cached=streamFileCache.get(file);
+    const info=fs.statSync(file,{throwIfNoEntry:false});
+    if(!info){streamFileCache.delete(file);return null;}
+    if(cached&&info.dev===cached.dev&&info.ino===cached.ino&&info.size===cached.offset){
+      cached.lastUsed=Date.now();
+      return cached;
+    }
     descriptor=fs.openSync(file,"r");
     const stat=fs.fstatSync(descriptor),previous=streamFileCache.get(file),same=Boolean(previous&&previous.dev===stat.dev&&previous.ino===stat.ino&&stat.size>=previous.offset);
     const start=same?previous!.offset:0,remaining=Math.max(0,stat.size-start),chunk=Buffer.allocUnsafe(remaining);let read=0;
@@ -124,9 +175,17 @@ function readCachedFile(file:string,taskId:string){
     while(read<remaining){const count=fs.readSync(descriptor,chunk,read,remaining-read,start+read);if(!count)break;read+=count;}
     const bytes=read===chunk.length?chunk:chunk.subarray(0,read),combined=same&&previous!.remainder.length?Buffer.concat([previous!.remainder,bytes]):bytes;
     const newline=combined.lastIndexOf(10),complete=newline>=0?combined.subarray(0,newline):Buffer.alloc(0),remainder=newline>=0?combined.subarray(newline+1):combined;
-    const added=complete.length?parseLines(complete,taskId):[],events=(same?[...previous!.events,...added]:added).slice(-STREAM_REPLAY_LIMIT),now=Date.now();
-    const fileChanges=(same?previous!.fileChanges:[]).concat(added.filter(isFileChange)).slice(-1000);
-    const lifecycle=(same?previous!.lifecycle:[]).concat(added.filter(isLifecycle)).slice(-1000);
+    const added=complete.length?parseLines(complete,taskId):[],now=Date.now();
+    const events=same?previous!.events:[];
+    for(const event of added)events.push(event);
+    if(events.length>STREAM_REPLAY_LIMIT)events.splice(0,events.length-STREAM_REPLAY_LIMIT);
+    const fileChanges=same?previous!.fileChanges:[],lifecycle=same?previous!.lifecycle:[];
+    for(const event of added){
+      if(isFileChange(event))fileChanges.push(event);
+      if(isLifecycle(event))lifecycle.push(event);
+    }
+    if(fileChanges.length>1000)fileChanges.splice(0,fileChanges.length-1000);
+    if(lifecycle.length>1000)lifecycle.splice(0,lifecycle.length-1000);
     const value:CachedStreamFile={fileChanges,lifecycle,dev:stat.dev,ino:stat.ino,offset:start+read,remainder:Buffer.from(remainder),events,firstSequence:same?(previous!.firstSequence??added[0]?.sequence??null):(added[0]?.sequence??null),lastUsed:now};
     streamFileCache.set(file,value);pruneStreamFileCache(now);return value;
   }catch{streamFileCache.delete(file);return null;}
@@ -155,13 +214,22 @@ export function createStreamEndCheck(initialStatus:string,readStatus:()=>Promise
 export function readStreamEvents(root: string, taskId: string, afterSequence = 0, limit = STREAM_REPLAY_LIMIT) {
   const file = streamFile(root, taskId);
   const rotated=readCachedFile(`${file}.1`,taskId),current=readCachedFile(file,taskId);
-  const all = [...(rotated?.events??[]),...(current?.events??[])];
+  return replayWindow(rotated,current,afterSequence,limit);
+}
+
+function replayWindow(rotated:CachedStreamFile|null,current:CachedStreamFile|null,afterSequence:number,limit:number){
   const firstSequence = rotated?.firstSequence??current?.firstSequence??null;
-  const latestSequence = all.at(-1)?.sequence ?? 0;
+  const latestSequence = current?.events.at(-1)?.sequence ?? rotated?.events.at(-1)?.sequence ?? 0;
   if(afterSequence>0&&afterSequence>=latestSequence)return{events:[],firstSequence,latestSequence,replayMissed:false};
-  const pending=all.filter((event)=>event.sequence>afterSequence);
+  const pending:StreamEvent[]=[];
+  for(const events of [rotated?.events,current?.events]){
+    if(!events?.length||events[events.length-1]!.sequence<=afterSequence)continue;
+    let i=events.length;
+    while(i&&events[i-1]!.sequence>afterSequence)i--;
+    for(;i<events.length;i++)pending.push(events[i]!);
+  }
   const boundedLimit=Math.max(1,Math.min(STREAM_REPLAY_LIMIT,limit));
-  const firstCachedSequence=all[0]?.sequence??null;
+  const firstCachedSequence=rotated?.events[0]?.sequence??current?.events[0]?.sequence??null;
   const replayMissed = afterSequence > 0 && ((firstSequence !== null && afterSequence < firstSequence - 1) || (firstCachedSequence!==null&&afterSequence<firstCachedSequence-1) || pending.length > boundedLimit);
   return { events:replayMissed ? [] : pending.slice(-boundedLimit), firstSequence, latestSequence, replayMissed };
 }
@@ -201,13 +269,43 @@ export function mergeStreamAgentLifecycle(replay:StreamEvent[],lifecycle:StreamE
   return [...bySequence.values()].sort((left,right)=>left.sequence-right.sequence);
 }
 
-export function cleanupStreamEvents(root: string) {
+// A single tick reads both files once, with separate resume cursors per viewer.
+type ReplayReader=(after:number)=>ReturnType<typeof readStreamEvents>;
+type Subscriber=(read:ReplayReader)=>void;
+const channels=new Map<string,{listeners:Set<Subscriber>;timer:ReturnType<typeof setInterval>}>();
+export function followStream(root:string,taskId:string,listener:Subscriber){
+  const file=streamFile(root,taskId);
+  let channel=channels.get(file);
+  if(!channel){
+    const listeners=new Set<Subscriber>();
+    const timer=setInterval(()=>{
+      const rotated=readCachedFile(file+".1",taskId),current=readCachedFile(file,taskId);
+      // A slow or disconnected client must not stop another viewer.
+      for(const notify of listeners)notify(after=>replayWindow(rotated,current,after,STREAM_REPLAY_LIMIT));
+    },250);
+    timer.unref?.();
+    channel={listeners,timer};
+    channels.set(file,channel);
+  }
+  const active=channel;
+  active.listeners.add(listener);
+  return ()=>{
+    if(active.listeners.delete(listener)&&!active.listeners.size){
+      clearInterval(active.timer);
+      channels.delete(file);
+    }
+  };
+}
+
+export async function cleanupStreamEvents(root: string) {
   const directory = path.join(root, "data", "stream-events");
   try {
-    for (const name of fs.readdirSync(directory)) {
+    for (const name of await fs.promises.readdir(directory)) {
       const file = path.join(directory, name);
-      const stat = fs.statSync(file);
-      if (stat.isFile() && Date.now()-stat.mtimeMs > STREAM_TTL_MS){fs.rmSync(file,{force:true});streamFileCache.delete(file);}
+      if(!/^[a-f0-9]{64}\.ndjson(?:\.1)?$/.test(name))continue;
+      const stat = await fs.promises.lstat(file).catch(()=>null);
+      if(channels.has(file.replace(/\.1$/,"")))continue;
+      if (stat?.isFile() && Date.now()-stat.mtimeMs > STREAM_TTL_MS){await fs.promises.rm(file,{force:true});streamFileCache.delete(file);}
     }
   } catch {}
 }

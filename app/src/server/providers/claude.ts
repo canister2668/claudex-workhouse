@@ -1,3 +1,4 @@
+import { claudeCredentialEnvironment, resolveClaudeCredential, resolveClaudeTokenFile } from "../claude-long-lived-token.js";
 import crypto from "node:crypto";
 import {effectiveDelegationSettings} from "../execution-defaults.js";
 import fs from "node:fs";
@@ -9,6 +10,7 @@ import type { AppConfig } from "../config.js";
 import { DeckDatabase } from "../db/client.js";
 import { runCommand, stripAnsi } from "../process.js";
 import type { AgentProvider, CreateTaskInput, DeckTask, ProjectConfig, UnifiedStatus } from "../types.js";
+import {localSessionProject} from "./session-project.js";
 import { automationLevel } from "../automation-level.js";
 import { normalizeDelegationSettings } from "../delegation-settings.js";
 import { localizedTaskSuffix, normalizeStoredLocale } from "../ui-locale.js";
@@ -29,6 +31,7 @@ import {prepareExternalMcpEnvironment} from "../external-mcp-runtime.js";
 import{markWorkerStateStopped,stopWindowsWorker,usesWindowsWorkerLiveness,workerLivenessHeld}from"../worker-liveness.js";
 import{workspaceInstructionFollowUpMetadata}from"../workspace-instructions.js";
 import{emotionMcpEnvironment}from"../emotion-mcp-policy.js";
+import{missingWorkerFailedTask,waitForWorkerSpawn,workerSpawnFailedTask}from"../provider-worker-launch.js";
 
 function now() { return new Date().toISOString(); }
 
@@ -91,15 +94,16 @@ export class ClaudeProvider implements AgentProvider {
 
   private stateFile(id: string) { return path.join(this.stateDir, `${id.replaceAll(":", "_")}.json`); }
   warmTaskSnapshot(startupTasks:DeckTask[]){this.taskSnapshot.prime(startupTasks.filter(task=>task.provider==="claude"));}
+  private async refreshMissingWorker(task:DeckTask){const failed=missingWorkerFailedTask(task,this.stateFile(task.id),"claudex-workhouse:");if(!failed)return task;const saved=await this.db.upsertTask(failed);this.taskSnapshot.applyAll([saved]);return saved;}
   private async refresh(task: DeckTask): Promise<DeckTask> {
     const stateFile=this.stateFile(task.id);let stat:fs.Stats;
-    try{stat=fs.statSync(stateFile);}catch{return task;}
+    try{stat=fs.statSync(stateFile);}catch{return this.refreshMissingWorker(task);}
     const prematureTerminal=this.processMatches(task)&&staleClaudeTerminalSequences(readStreamEvents(this.config.dataRoot,task.id).events).size>0;
     const signature={dev:stat.dev,ino:stat.ino,size:stat.size,mtimeMs:stat.mtimeMs},previous=this.workerStateSignatures.get(task.id),same=Boolean(previous&&previous.dev===signature.dev&&previous.ino===signature.ino&&previous.size===signature.size&&previous.mtimeMs===signature.mtimeMs),active=["pending","queued","running","waiting","unknown"].includes(task.status);
     if(same&&!prematureTerminal&&(!active||this.processMatches(task)))return task;
     this.workerStateSignatures.set(task.id,signature);
     let state:any;try{state=JSON.parse(fs.readFileSync(stateFile,"utf8"));}catch{return task;}
-    const merged:DeckTask={ ...task, threadId: state.sessionId ?? task.threadId, providerSessionId:state.sessionId??task.providerSessionId??task.threadId, status: state.status as UnifiedStatus, updatedAt: state.updatedAt ?? task.updatedAt, result: state.result ?? task.result, error: state.error ?? null, log: stripAnsi(state.log ?? task.log), pid: state.pid ?? task.pid, pgid: state.pgid ?? task.pgid, processStart: state.processStart ?? task.processStart, metadata:{...task.metadata,activity:state.activity ?? task.metadata?.activity,contextUsage:state.contextUsage??task.metadata?.contextUsage,outputUsage:state.outputUsage??task.metadata?.outputUsage,contextCapabilities:state.contextCapabilities??task.metadata?.contextCapabilities} };
+    const merged:DeckTask={ ...task, threadId: state.sessionId ?? task.threadId, providerSessionId:state.sessionId??task.providerSessionId??task.threadId, status: state.status as UnifiedStatus, updatedAt: state.updatedAt ?? task.updatedAt, result: state.result ?? task.result, error: state.error ?? null, log: stripAnsi(state.log ?? task.log), pid: state.pid ?? task.pid, pgid: state.pgid ?? task.pgid, processStart: state.processStart ?? task.processStart, metadata:{...task.metadata,activity:state.activity ?? task.metadata?.activity,contextUsage:state.contextUsage??task.metadata?.contextUsage,outputUsage:state.outputUsage??task.metadata?.outputUsage,contextCapabilities:state.contextCapabilities??task.metadata?.contextCapabilities,...(state.authExpired?{authExpired:true,...(state.authCredential==="long-lived-token"?{authCredential:"long-lived-token"}:{})}:{})} };
     if(prematureTerminal&&merged.status==="completed"){merged.status="running";merged.result=null;merged.error=null;}
     if(["pending","queued","running","waiting"].includes(merged.status)&&!this.processMatches(merged)){
       const updatedAt=state.startedAt??state.updatedAt??task.updatedAt;merged.status="stopped";merged.updatedAt=updatedAt;
@@ -296,22 +300,26 @@ export class ClaudeProvider implements AgentProvider {
     // API-credit mode: the CLI prefers ANTHROPIC_API_KEY over the subscription
     // login, and the worker records each run's cost for the credit display.
     const claudeApiKey=claudeApiKeyForLaunch(dataRoot),claudeBilling=claudeApiKey?"api":"subscription";
+    // Only a Claude worker ever receives the long-lived token. Resolved per
+    // launch so a token stored, deleted, or rejected takes effect at once.
+    const claudeCredential=resolveClaudeCredential({dataDir:this.config.dataDir,tokenFile:resolveClaudeTokenFile(this.config),apiCreditsActive:Boolean(claudeApiKey)});
     // The ledger path is always set so a value inherited by the server process
     // cannot make a subscription run count against the API credit.
     const billingEnvironment:Record<string,string>=claudeApiKey?{ANTHROPIC_API_KEY:claudeApiKey,CLAUDEX_WORKHOUSE_CLAUDE_CREDIT_LEDGER:claudeCreditLedgerFile(dataRoot)}:{CLAUDEX_WORKHOUSE_CLAUDE_CREDIT_LEDGER:""};
     // Per session, like the Codex speed tier: "priority" asks for fast mode.
     const serviceTier=input.serviceTier==="priority"?"priority":null,fastMode=serviceTier==="priority"&&claudeModelSupportsFastMode(model);
-    const workerEnvironment={CLAUDEX_WORKHOUSE_RUNTIME_PROFILE:runtimeProfile,CLAUDEX_WORKHOUSE_CONVERSATION_ATTACHMENTS:JSON.stringify(runtimeProfile==="conversation"?conversationAttachmentPaths(input.prompt,path.join(this.config.dataDir,"uploads")):[]),CLAUDEX_WORKHOUSE_DELEGATION_SETTINGS:JSON.stringify(delegationSettings),...emotionMcpEnvironment("claude",this.config.port,id,assignedSessionId,runtimeProfile),CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_MCP_URL:`http://127.0.0.1:${this.config.port}/mcp/claudex-workhouse`,CLAUDEX_WORKHOUSE_CURRENT_TASK_ID:id,CLAUDEX_WORKHOUSE_CURRENT_SESSION_ID:assignedSessionId,CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_TOKEN:managedProviderToken,CLAUDEX_WORKHOUSE_CLAUDE_SWITCH_MODELS_ON_FLAG:String(claudeExecutionSettings.switchModelsOnFlag),...(!resumesSession?{CLAUDEX_WORKHOUSE_CLAUDE_SESSION_ID:assignedSessionId}:{}),...billingEnvironment,CLAUDEX_WORKHOUSE_CLAUDE_FAST_MODE:String(fastMode)};
+    const workerEnvironment={CLAUDEX_WORKHOUSE_RUNTIME_PROFILE:runtimeProfile,CLAUDEX_WORKHOUSE_CONVERSATION_ATTACHMENTS:JSON.stringify(runtimeProfile==="conversation"||runtimeProfile==="browser"?conversationAttachmentPaths(input.prompt,path.join(this.config.dataDir,"uploads")):[]),CLAUDEX_WORKHOUSE_DELEGATION_SETTINGS:JSON.stringify(delegationSettings),...emotionMcpEnvironment("claude",this.config.port,id,assignedSessionId,runtimeProfile),CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_MCP_URL:`http://127.0.0.1:${this.config.port}/mcp/claudex-workhouse`,CLAUDEX_WORKHOUSE_CURRENT_TASK_ID:id,CLAUDEX_WORKHOUSE_CURRENT_SESSION_ID:assignedSessionId,CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_TOKEN:managedProviderToken,CLAUDEX_WORKHOUSE_CLAUDE_SWITCH_MODELS_ON_FLAG:String(claudeExecutionSettings.switchModelsOnFlag),...(!resumesSession?{CLAUDEX_WORKHOUSE_CLAUDE_SESSION_ID:assignedSessionId}:{}),...billingEnvironment,CLAUDEX_WORKHOUSE_CLAUDE_FAST_MODE:String(fastMode)};
     const externalMcp=await prepareExternalMcpEnvironment({db:this.db,taskTempDir,taskId:id,provider:"claude",runtimeProfile,port:this.config.port});
     const providerPrompt=[input.prompt,externalMcp.promptSuffix].filter(Boolean).join("\n\n");
     const createdAt = now();
-    let task: DeckTask = { id, provider: "claude", nativeId, threadId: assignedSessionId,providerSessionId:assignedSessionId, projectId: input.project.id, cwd: input.project.realPath, title: input.title ?? input.prompt.replace(/\s+/g, " ").slice(0, 80), prompt: input.prompt, status: "pending", createdAt, updatedAt: createdAt, result: null, error: null, log: "Claude worker starting.", owned: true, pid: null, pgid: null, processStart: null, commandMarker: marker, parentThreadId, permissionProfile: profile, requestedModel: model === "default" ? null : model, requestedReasoningEffort: effort === "default" ? null : effort, requestedServiceTier: serviceTier, settingsUpdatedAt: createdAt, executionHostId:input.executionHostId??"local",workspaceId:input.workspaceId??null,workChainId:input.workChainId??null,metadata:{...(input.boardRole?{boardRole:input.boardRole}:{}),workMode,runtimeProfile,automationLevel:level,switchModelsOnFlag:claudeExecutionSettings.switchModelsOnFlag,claudeBilling,fastMode,managedProviderCapabilityHash,...externalMcp.metadata,tempDirectory:taskTempDir,requestedAutomation:executionPolicy.requestedAutomation,effectiveSandbox:executionPolicy.effectiveSandbox,effectiveApprovalPolicy:executionPolicy.effectiveApprovalPolicy,executionBackend:executionPolicy.executionBackend,executionUiLabel:executionPolicy.uiLabel} };
+    let task: DeckTask = { id, provider: "claude", nativeId, threadId: assignedSessionId,providerSessionId:assignedSessionId, projectId: input.project.id, cwd: input.project.realPath, title: input.title ?? input.prompt.replace(/\s+/g, " ").slice(0, 80), prompt: input.prompt, status: "pending", createdAt, updatedAt: createdAt, result: null, error: null, log: "Claude worker starting.", owned: true, pid: null, pgid: null, processStart: null, commandMarker: marker, parentThreadId, permissionProfile: profile, requestedModel: model === "default" ? null : model, requestedReasoningEffort: effort === "default" ? null : effort, requestedServiceTier: serviceTier, settingsUpdatedAt: createdAt, executionHostId:input.executionHostId??"local",workspaceId:input.workspaceId??null,workChainId:input.workChainId??null,metadata:{...(input.boardRole?{boardRole:input.boardRole}:{}),workMode,runtimeProfile,automationLevel:level,switchModelsOnFlag:claudeExecutionSettings.switchModelsOnFlag,claudeBilling,claudeCredential:claudeCredential.kind,fastMode,managedProviderCapabilityHash,...externalMcp.metadata,tempDirectory:taskTempDir,requestedAutomation:executionPolicy.requestedAutomation,effectiveSandbox:executionPolicy.effectiveSandbox,effectiveApprovalPolicy:executionPolicy.effectiveApprovalPolicy,executionBackend:executionPolicy.executionBackend,executionUiLabel:executionPolicy.uiLabel} };
     if(!resumesSession)this.reservedOwnedSessions.add(assignedSessionId);
     try{
       task=await this.db.upsertTask(task);this.taskSnapshot.applyAll([task]);await this.deleteSessionMirror(assignedSessionId).catch(()=>{});
       seedTaskEmotion(dataRoot,"claude",id,assignedSessionId);
-      const child = spawn(process.execPath, [workerPath, this.stateFile(id), id, this.config.claudeBinary, mode, input.project.realPath, marker, profile, model, effort, workMode, resumeAt&&sessionId?`${sessionId}#${resumeAt}`:sessionId ?? "", providerPrompt], { cwd: input.project.realPath, detached: true, shell: false, windowsHide: true, stdio: "ignore",env:{...process.env,
+      const child = spawn(process.execPath, [workerPath, this.stateFile(id), id, this.config.claudeBinary, mode, input.project.realPath, marker, profile, model, effort, workMode, resumeAt&&sessionId?`${sessionId}#${resumeAt}`:sessionId ?? "", providerPrompt], { cwd: input.project.realPath, detached: true, shell: false, windowsHide: true, stdio: "ignore",env:{...claudeCredentialEnvironment(process.env,claudeCredential),
         CLAUDEX_WORKHOUSE_ROOT:appRoot,CLAUDEX_WORKHOUSE_APP_ROOT:appRoot,CLAUDEX_WORKHOUSE_DATA_ROOT:dataRoot,TMPDIR:taskTempDir,TMP:taskTempDir,TEMP:taskTempDir,...workerEnvironment,...externalMcp.environment} });
+      try{await waitForWorkerSpawn(child);}catch(error){task=await this.db.upsertTask(workerSpawnFailedTask(task,error));this.taskSnapshot.applyAll([task]);throw Object.assign(new Error(task.error??"Worker process could not start."),{statusCode:503,code:"WORKER_SPAWN_FAILED"});}
       child.unref();
       task=await this.db.upsertTask({...task,log:"Claude worker started.",pid:child.pid??null,pgid:child.pid??null});this.taskSnapshot.applyAll([task]);
       return task;
@@ -326,11 +334,8 @@ export class ClaudeProvider implements AgentProvider {
   // for scope=all sessions in unconfigured folders — the cwd recovered from
   // the transcript (Claude already ran there, so it is a known-good path).
   private sessionProject(task: DeckTask): ProjectConfig {
-    const project = this.config.projects.find((item) => item.id === task.projectId);
+    const project = localSessionProject(this.config, task);
     if (project) return project;
-    if (task.cwd) {
-      try { if (fs.statSync(task.cwd).isDirectory()) return { id: task.projectId, name: task.cwd, path: task.cwd, realPath: task.cwd, enabled: true, error: null }; } catch { /* fall through */ }
-    }
     throw Object.assign(new Error("Session working directory is unavailable."), { statusCode: 404 });
   }
   async sendMessage(task: DeckTask, prompt: string) {

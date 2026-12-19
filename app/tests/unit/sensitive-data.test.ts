@@ -16,6 +16,7 @@ describe("sensitive data sanitization",()=>{
     ["Authorization: Bearer abcdef012345",`Authorization: Bearer ${REDACTED}`],
     ["OPENAI_API_KEY=abcdef012345",`OPENAI_API_KEY=${REDACTED}`],
     ["ANTHROPIC_API_KEY='abcdef012345'",`ANTHROPIC_API_KEY=${REDACTED}`],
+    ["CLAUDE_CODE_OAUTH_TOKEN='oat01_abcdef012345'",`CLAUDE_CODE_OAUTH_TOKEN=${REDACTED}`],
     ['{"access_token":"abcdef","refresh_token":"uvwxyz"}',`{"access_token":"${REDACTED}","refresh_token":"${REDACTED}"}`],
     ["-----BEGIN PRIVATE KEY-----\nabcdef\n-----END PRIVATE KEY-----",REDACTED],
     ["https://example.test/callback?code=visible&access_token=hidden",`https://example.test/callback?code=${REDACTED}&access_token=${REDACTED}`],

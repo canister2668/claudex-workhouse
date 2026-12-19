@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "./uuid";
   import { ArrowDown, ArrowUp, Check, EllipsisVertical, FileCode2, GitBranch, GitCommitHorizontal, RefreshCw, ShieldAlert, TriangleAlert } from "@lucide/svelte";
   import { onMount } from "svelte";
   import { locale, t as i18n, formatDateTime } from "./i18n";
@@ -43,7 +44,7 @@
     notice="";
     try{
       const result=await api(`/api/workspaces/${workspace.id}/git/operation`,{
-        method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify(action)
+        method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify(action)
       });
       status=result.status??status;
       workspace.lastGitStatus=status;
@@ -66,7 +67,7 @@
     activePath=path;
     diff="";
     try{
-      const data=await api(`/api/workspaces/${workspace.id}/git/diff`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({path,staged})});
+      const data=await api(`/api/workspaces/${workspace.id}/git/diff`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({path,staged})});
       if(request===diffRequest)diff=data.diff||t("noChanges");
     }catch(error){if(request===diffRequest)notice=error instanceof Error?error.message:String(error);}
   }

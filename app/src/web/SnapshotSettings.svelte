@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "./uuid";
   import {onMount} from "svelte";
   import {ArchiveRestore, CircleAlert, Database, Pin, PinOff, RefreshCw, ScanSearch, Trash2} from "@lucide/svelte";
   import {formatDateTime,formatFileSize,locale,t} from "./i18n";
@@ -6,7 +7,6 @@
   export let api:(path:string,init?:RequestInit)=>Promise<any>;
   type Item={id:string;kind:string;origin:string;state:string;createdAt:string;sizeBytes:number;fileCount:number;verification:string;pinned:boolean;protectedReason:string|null;purgeAfter:string|null;lastError:string|null};
   let items:Item[]=[],summary:any=null,legacy:any=null,view:"ready"|"trashed"|"error"|"legacy"="ready",loading=false,busy="",notice="",degraded="";
-  const uuid=()=>crypto.randomUUID();
   const visible=()=>items.filter(item=>item.state===view);
   async function load(){loading=true;notice="";try{const[list,totals]=await Promise.all([api("/api/snapshots"),api("/api/snapshots/summary")]);items=list.items??[];summary=totals.summary;degraded=totals.status==="degraded"?totals.error??$t("snapshot.degraded"):"";}catch(error){notice=error instanceof Error?error.message:String(error);}finally{loading=false;}}
   async function mutate(item:Item,action:"pin"|"trash"|"untrash"|"purge"){

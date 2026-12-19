@@ -26,7 +26,7 @@ function redactText(value: string, preserveSourceIdentifiers = false): string {
     .replace(/\b(Authorization\s*:\s*Bearer\s+)[^\s,;]+/gi, `$1${REDACTED}`)
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, `$1${REDACTED}`)
     .replace(/(["'])(authorization|proxy[-_]?authorization|cookie|set[-_]?cookie|password|passwd|secret|client[-_]?secret|token|access[-_]?token|refresh[-_]?token|id[-_]?token|session[-_]?token|api[-_]?key|apikey|private[-_]?key|credential|credentials)\1(\s*:\s*)(["'])([\s\S]*?)\4/gi, (_match, quote, key, separator) => `${quote}${key}${quote}${separator}"${REDACTED}"`)
-    .replace(/(\b(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|GITHUB_TOKEN|GH_TOKEN|WORKER_TOKEN|AUTHORIZATION|PASSWORD|PASSWD|CLIENT_SECRET|ACCESS_TOKEN|REFRESH_TOKEN|ID_TOKEN|SESSION_TOKEN|API_KEY|TOKEN|SECRET)\b\s*=\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s\r\n]+)/g, `$1${REDACTED}`)
+    .replace(/(\b(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|GITHUB_TOKEN|GH_TOKEN|WORKER_TOKEN|AUTHORIZATION|PASSWORD|PASSWD|CLIENT_SECRET|ACCESS_TOKEN|REFRESH_TOKEN|ID_TOKEN|SESSION_TOKEN|API_KEY|TOKEN|SECRET)\b\s*=\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s\r\n]+)/g, `$1${REDACTED}`)
     .replace(/(\bAuthorization\s*:\s*)(?!Bearer\b|\[REDACTED\])([^\s,;&]+)/gi, `$1${REDACTED}`);
   const assignments = preserveSourceIdentifiers
     ? structured

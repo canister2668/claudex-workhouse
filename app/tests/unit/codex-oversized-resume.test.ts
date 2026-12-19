@@ -51,6 +51,15 @@ describe("bounded app-server line reader", () => {
 });
 
 describe("Codex app-server oversized responses", () => {
+  it("signals a dropped terminal event to the waiting worker without mistaking item data for a terminal event",()=>{
+    const client:any=Object.create(CodexAppServerClient.prototype),closed=vi.fn();
+    client.pending=new Map();client.stderr="";client.onClose=closed;client.turnThreadId="root";
+    client.handleOversizedLine({head:'{"method":"turn/completed","params":{"threadId":"child"',bytes:70000000});
+    client.handleOversizedLine({head:'{"method":"item/completed","params":{"method":"turn/completed"',bytes:70000000});
+    expect(closed).not.toHaveBeenCalled();
+    client.handleOversizedLine({head:'{"method":"turn/completed","params":{',bytes:70000000});
+    expect(closed).toHaveBeenCalledWith(expect.objectContaining({code:"APP_SERVER_NOTIFICATION_TOO_LARGE"}));
+  });
   it("fails only the request the oversized response answered", async () => {
     const client: any = Object.create(CodexAppServerClient.prototype);
     client.pending = new Map(); client.stderr = "";

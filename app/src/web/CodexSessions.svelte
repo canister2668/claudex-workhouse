@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "./uuid";
   import SessionListState from "./SessionListState.svelte";
   export let onresetfilters:()=>void;
   import { Activity, Archive, ArchiveRestore, ArrowRightLeft, Bot, Check, ChevronDown, ChevronUp, CircleAlert, Clipboard, FileText, GitBranch, GitPullRequest, LoaderCircle, MoreVertical, Pencil, Settings, Square, Trash2, Clock3, X } from "@lucide/svelte";
@@ -23,7 +24,7 @@
   import { compactModelLabel, effortLabel, ownershipLabel, permissionLabel as permLabel, relativeTime, shortId, sourceLabel, statusLabel } from "./session-ui";
   import ApprovalPanel from "./ApprovalPanel.svelte";
   import UserInputPanel from "./UserInputPanel.svelte";
-  import type { TaskState } from "./task-state";
+  import { terminalSnapshot, type TaskState } from "./task-state";
   import ContextMeter from "./ContextMeter.svelte";
   import { latestContextUsage, type ContextUsage } from "./context-usage";
   import WorkModeChips from "./WorkModeChips.svelte";
@@ -44,7 +45,7 @@
   import { shouldAutoFoldSessionChrome } from "./scroll-navigation";
   import { createLatestRequestGate } from "./latest-request";
   import { sessionSearchMatch } from "./session-search";
-  import { recoverCodexSessionLocation } from "./codex-session-location";
+  import { recoverCodexSessionLocation, withCodexSettings } from "./codex-session-location";
   import { isTransientApiError } from "./api-client";
   import type { ApiRequestOptions } from "./api-client";
   import TaskOutcomeSummary from "./TaskOutcomeSummary.svelte";
@@ -77,9 +78,9 @@
   export let providerQuota:any=null;
   export let onDetail:((open:boolean,taskId?:string|null)=>void)|null=null;
   export let onOpenTask:((task:any)=>void)|null=null;
-  export let onOpenFile:((file:{path:string;pathBase:"workspace"|"task-cwd";sourceTaskId?:string;workspaceId?:string;line?:number;initialEdit?:boolean})=>void)|null=null;
+  export let onOpenFile:((file:{path:string;pathBase:"workspace"|"task-cwd";sourceTaskId?:string;workspaceId?:string;line?:number;initialEdit?:boolean;review?:boolean})=>void)|null=null;
   export let codexAvatar:string="Gpt-Sol";
-  export function closeDetail(){ stopLive(); discardLive(); selected=null; selectedAssistId=null; assistOpen=false; renameEditing=false;locationRecoveryLoading=false; liveMode="History"; }
+  export function closeDetail(){ detailRequests.begin();turnRequests.begin();turnsLoading=false;stopLive();discardLive();turns=[];events=[];handoffEvents=[]; selected=null; selectedAssistId=null; assistOpen=false; renameEditing=false;locationRecoveryLoading=false; liveMode="History"; }
   export async function refreshSessions(){
     const current=selected;
     await load(true,false);
@@ -103,7 +104,7 @@
   }
   $: syncRunningHistoryPreference(selected);
   let headingCollapsed=false;let headingKey="";let outcomeMobileExpanded=false;let outcomeMobileDismissed=false;let outcomeTaskKey="";let outcomeDesktopOpen=false;
-  $: {const nextHeadingKey=selected?.threadId??selected?.taskId??"";if(nextHeadingKey!==headingKey){headingKey=nextHeadingKey;headingCollapsed=false;}}
+  $: {const nextHeadingKey=selected?.threadId??selected?.taskId??"";if(nextHeadingKey!==headingKey){headingKey=nextHeadingKey;headingCollapsed=Boolean(selected?.status==="completed");}}
   $: {const nextOutcomeTaskKey=selected?.taskId??selected?.threadId??"";if(nextOutcomeTaskKey!==outcomeTaskKey){outcomeTaskKey=nextOutcomeTaskKey;outcomeMobileExpanded=false;outcomeMobileDismissed=false;outcomeDesktopOpen=false;}}
   // Mirrors the Claude detail view: phones fade the whole chrome, while wider
   // screens keep bottom controls fixed and fold only the heading while reading.
@@ -122,7 +123,20 @@
   const recentFrom=(rows:Session[])=>{const activeRows=rows.filter(item=>["pending","queued","running","waiting"].includes(item.status));return [...(activeRows.length?activeRows:rows)].sort((a,b)=>String(b.updatedAt??"").localeCompare(String(a.updatedAt??"")))[0];};
   function publishRecent(){publishRecentItem(recentFrom(sessions));}
   let recentLoading=false;
-  const scopedSessions=(rows:Session[])=>rows.filter(item=>sessionMatchesConversationScope(item,sessionScope,$taskState,classificationContext));
+  function completedSession(row:Session,task:any){
+    if(!row.taskId||task?.provider!=="codex"||task.id!==row.taskId||
+      !terminalSnapshot({status:row.status,updatedAt:row.updatedAt},task))return row;
+    return {...row,status:task.status,updatedAt:task.updatedAt,canStop:false};
+  }
+  function scopedSessions(rows:Session[]){
+    const linked=new Map($taskState.filter(task=>task.provider==="codex").map(task=>[task.id,task]));
+    return rows.filter(item=>sessionMatchesConversationScope(item,sessionScope,$taskState,classificationContext))
+      .map(row=>completedSession(row,linked.get(row.taskId)));
+  }
+  function syncOpenTask(row:Session|null,task:any){
+    if(row&&completedSession(row,task)!==row)finishSelected(task.status);
+  }
+  $: syncOpenTask(selected,outcomeDeckTask);
   // Native Codex threads can arrive before the matching Workhouse task list.
   // Re-apply the scope when task metadata catches up so linked threads cannot
   // remain stranded in the provider tab.
@@ -130,10 +144,44 @@
     $taskState;classificationContext;
     const scoped=scopedSessions(sessions);
     if(scoped.length!==sessions.length){sessions=scoped;publishRecent();}
+    else if(scoped.some((row,i)=>row!==sessions[i])){sessions=scoped;publishRecent();}
   }
-  async function pollRecent(){if(!active||recentLoading||document.visibilityState==="hidden")return;recentLoading=true;try{const d=await api("/api/codex/threads?limit=20&archived=false",{}, {caller:"CodexSessions.pollRecent"}),rows=scopedSessions(d.sessions??[]);publishRecentItem(recentFrom(rows));const refreshed=selected?.threadId?rows.find((item:Session)=>item.threadId===selected?.threadId):null;if(refreshed&& !sending && !followupStarting && refreshed.ownership==="claudex-workhouse" && activeStatus(refreshed.status) && (refreshed.taskId!==selected?.taskId || !activeStatus(selected?.status??""))){await open(refreshed);}else if(refreshed?.canMutate)applySelectedLocation(refreshed);}catch{}finally{recentLoading=false;}}
+  async function pollRecent(){
+    if(!active||recentLoading||loading||loadingMore||document.visibilityState==="hidden")return;
+    recentLoading=true;
+    const generation=detailRequests.value(),taskId=selected?.taskId;
+    const current=()=>detailRequests.isCurrent(generation)&&taskId===selected?.taskId;
+    try{
+      const d=await api("/api/codex/threads?limit=20&archived=false&recent=true",{}, {caller:"CodexSessions.pollRecent"});
+      if(!current())return;
+      const rows=scopedSessions(d.sessions??[]);
+      publishRecentItem(recentFrom(rows));
+      const refreshed=selected?.threadId?rows.find(item=>item.threadId===selected?.threadId):null;
+      if(!refreshed||!selected)return;
+      if(!sending&&!followupStarting&&refreshed.ownership==="claudex-workhouse"&&activeStatus(refreshed.status)){
+        const different=refreshed.taskId&&refreshed.taskId!==taskId;
+        if(different&&selected.status==="failed"){
+          // Thread timestamps can predate a failed attempt. Verify the actual
+          // writer before switching to it, even when the thread date is equal.
+          const {task}=await api("/api/tasks/codex/"+encodeURIComponent(refreshed.taskId!));
+          if(current()&&!sending&&!followupStarting&&task?.id===refreshed.taskId&&task.owned&&task.threadId===selected?.threadId&&activeStatus(task.status)){
+            await openTaskSession(task);
+          }
+          return;
+        }
+        if((different||!activeStatus(selected.status))&&Date.parse(refreshed.updatedAt)>Date.parse(selected.updatedAt)){
+          await open(refreshed);
+          return;
+        }
+      }
+      if(refreshed.canMutate){
+        selected=withCodexSettings(selected,refreshed);
+        applySelectedLocation(refreshed);
+      }
+    }catch{/* retry on the next visible poll */}finally{recentLoading=false;}
+  }
   let loading=true;let loadingMore=false;let initialLoadComplete=false;let filterApplying=false;let filterStage:"debounce"|"request"="request";let filterSlow=false;let filterSlowTimer:ReturnType<typeof setTimeout>|null=null;let stale=false;let syncedAt:string|null=null;let error="";let search="";let deleteOpen=false;let deleteAcknowledged=false;
-  const loadRequests=createLatestRequestGate();
+  const loadRequests=createLatestRequestGate(),detailRequests=createLatestRequestGate(),turnRequests=createLatestRequestGate();
   function beginFilterFeedback(stage:"debounce"|"request"="request"){filterApplying=true;filterStage=stage;filterSlow=false;if(filterSlowTimer)clearTimeout(filterSlowTimer);filterSlowTimer=stage==="request"?setTimeout(()=>filterSlow=true,900):null;}
   function finishFilterFeedback(){filterApplying=false;filterSlow=false;if(filterSlowTimer)clearTimeout(filterSlowTimer);filterSlowTimer=null;}
   // Invalidate an in-flight result as soon as search text changes, including
@@ -166,12 +214,13 @@
   let events:AgentEvent[]=[];let handoffEvents:AgentEvent[]=[];let liveMode:"Live"|"Delayed"|"History"="History";let liveUnsubscribe:(()=>void)|null=null;let liveScope=0;let lastLiveSequence=0;const liveIds=new Set<string>();let liveQueue:AgentEvent[]=[];let liveTimer:ReturnType<typeof setTimeout>|null=null;
   let contextUsage:ContextUsage|null=null;
   $: contextUsage=latestContextUsage(events,selected?.contextUsage??selected?.metadata?.contextUsage);
-  $: historyEvents=codexTurnsToEvents(turns,selected?.cwd??null);
+  $: historyCwd=selected?.cwd??null;
+  $: historyEvents=codexTurnsToEvents(turns,historyCwd);
   $: conversationHistory=codexConversationEvents(historyEvents,handoffEvents,true);
   $: conversationEvents=codexConversationEvents(conversationHistory,events,Boolean(selected&&activeStatus(selected.status)),showRunningHistory?3:1);
   $: detailFileEntries=collectChangedFiles(conversationEvents);
   const detailFileCanOpen=(file:ChangedFileEntry)=>Boolean(selected?.workspaceId&&onOpenFile&&file.pathBase!=="unresolved"&&(file.pathBase==="workspace"||selected?.taskId));
-  const openDetailFile=(file:ChangedFileEntry)=>{if(detailFileCanOpen(file))onOpenFile?.({path:file.path,pathBase:file.pathBase as "workspace"|"task-cwd",sourceTaskId:selected?.taskId??undefined,workspaceId:selected?.workspaceId});};
+  const openDetailFile=(file:ChangedFileEntry)=>{if(detailFileCanOpen(file))onOpenFile?.({path:file.path,pathBase:file.pathBase as "workspace"|"task-cwd",sourceTaskId:selected?.taskId??undefined,workspaceId:selected?.workspaceId,review:true});};
   // Same result entry points as the App session view: in place when wide,
   // the composer badge sheet when compact.
   $: selectedOutcomeAvailable=Boolean(selected&&!followupStarting&&["completed","failed"].includes(selected.status)&&hasTaskOutcomeDetails(taskOutcomeSummary(selectedOutcomeTask,conversationEvents)));
@@ -190,9 +239,14 @@
       const d=await api(searching?`/api/codex/search?q=${encodeURIComponent(search.trim())}&limit=50${!reset&&nextCursor?`&cursor=${nextCursor}`:""}`:`/api/codex/threads?${params(reset?null:nextCursor)}`,{signal:loadRequests.signal()}, {caller:"CodexSessions.load"});
       if(!loadRequests.isCurrent(generation))return;
       const rows=scopedSessions(searching?d.results:d.sessions);
-      sessions=reset?rows:[...sessions,...rows.filter((x:Session)=>!sessions.some(y=>y.threadId===x.threadId&&y.jobId===x.jobId))];
+      if(reset)sessions=rows;
+      else{
+        const key=(row:Session)=>JSON.stringify([row.threadId,row.jobId]);
+        const existing=new Set(sessions.map(key));
+        sessions=[...sessions,...rows.filter((row:Session)=>!existing.has(key(row)))];
+      }
       const refreshed=selected?.threadId?sessions.find(item=>item.threadId===selected?.threadId):null;
-      if(refreshed?.canMutate)applySelectedLocation(refreshed);
+      if(refreshed?.canMutate&&selected){selected=withCodexSettings(selected,refreshed);applySelectedLocation(refreshed);}
       if(reset&&bulkMode)bulkSelected=new Set([...bulkSelected].filter(id=>sessions.some(item=>item.threadId===id)));
       nextCursor=d.nextCursor;stale=searching?Boolean(d.fallback):d.stale;syncedAt=searching?new Date().toISOString():d.syncedAt;capabilities=searching?{...capabilities,search:!d.fallback}:d.capabilities??{};error="";publishRecent();
     }catch(e){if(loadRequests.isCurrent(generation))error=isTransientApiError(e)?"":e instanceof Error?e.message:String(e);}
@@ -217,8 +271,11 @@
   function finishSelected(status:string){if(!selected||!terminalStatus(status)||!activeStatus(selected.status))return;setSelectedStatus(status);flushLive();liveMode="History";stopLive();if(selected?.taskId)void loadEvents(selected.taskId,true);if(selected?.threadId)void moreTurns(true);}
   function receiveLive(event:AgentEvent){if(event.eventId&&liveIds.has(event.eventId))return;if(event.eventId){liveIds.add(event.eventId);if(liveIds.size>2000)liveIds.delete(liveIds.values().next().value!);}lastLiveSequence=Math.max(lastLiveSequence,event.sequence??0);liveQueue.push(event);if(!liveTimer)liveTimer=setTimeout(flushLive,100);if(event.terminal)finishSelected(event.type==="task_completed"?"completed":event.type==="task_stopped"?"stopped":"failed");}
   function stopLive(){liveScope++;liveUnsubscribe?.();liveUnsubscribe=null;}
-  function startLive(){stopLive();if(selected?.ownership!=="claudex-workhouse"){liveMode="History";return;}if(!active||!selected?.taskId||!activeStatus(selected.status)||document.visibilityState!=="visible"){liveMode=selected&&activeStatus(selected.status)?"Delayed":"History";return;}liveMode="Delayed";const taskId=selected.taskId,scope=liveScope,current=()=>liveScope===scope&&selected?.taskId===taskId;liveUnsubscribe=subscribeTaskLiveness({provider:"codex",taskId,after:lastLiveSequence,onChange:()=>{},onStatus:(status)=>{if(current())liveMode=status==="live"?"Live":"Delayed";},onEvent:(event)=>{if(current())receiveLive(event);},onResync:()=>{if(!current())return;liveMode="Delayed";if(selected?.taskId)void loadEvents(selected.taskId,true);else if(selected?.threadId)void moreTurns(true);void reconcileSelectedStatus();}});}
-  async function loadEvents(taskId:string,preserveLive=false){try{const d=await api(`/api/tasks/codex/${encodeURIComponent(taskId)}/events`);if(selected?.taskId!==taskId||!canApplyLiveSnapshot(lastLiveSequence,d.latestSequence))return;const snapshot=Array.isArray(d.events)?d.events:[];events=preserveLive&&events.length?mergeTerminalSnapshot(snapshot,events):snapshot;lastLiveSequence=Math.max(lastLiveSequence,liveSnapshotSequence(d.latestSequence));if(typeof d.status==="string"&&terminalStatus(d.status))finishSelected(d.status);}catch{}}
+  function startLive(){stopLive();if(selected?.ownership!=="claudex-workhouse"){liveMode="History";return;}if(!active||!selected?.taskId||!activeStatus(selected.status)||document.visibilityState!=="visible"){liveMode=selected&&activeStatus(selected.status)?"Delayed":"History";return;}liveMode="Delayed";const taskId=selected.taskId,scope=liveScope,current=()=>liveScope===scope&&selected?.taskId===taskId;const unsubscribe=subscribeTaskLiveness({provider:"codex",taskId,after:lastLiveSequence,onChange:()=>{},onStatus:(status)=>{if(current())liveMode=status==="live"?"Live":"Delayed";},onEvent:(event)=>{if(current())receiveLive(event);},onResync:()=>{if(!current())return;liveMode="Delayed";if(selected?.taskId)void loadEvents(selected.taskId,true);else if(selected?.threadId)void moreTurns(true);void reconcileSelectedStatus();}});
+    // Buffered replay can finish this task synchronously during subscription.
+    if(current())liveUnsubscribe=unsubscribe;else unsubscribe();
+  }
+  async function loadEvents(taskId:string,preserveLive=false){try{const d=await api(`/api/tasks/codex/${encodeURIComponent(taskId)}/events`,{signal:detailRequests.signal()});if(selected?.taskId!==taskId||!canApplyLiveSnapshot(lastLiveSequence,d.latestSequence))return;const snapshot=Array.isArray(d.events)?d.events:[];events=preserveLive&&events.length?mergeTerminalSnapshot(snapshot,events):snapshot;lastLiveSequence=Math.max(lastLiveSequence,liveSnapshotSequence(d.latestSequence));if(typeof d.status==="string"&&terminalStatus(d.status))finishSelected(d.status);}catch{}}
   let locationRecoveryLoading=false;
   function applySelectedLocation(location:Session){
     if(!selected||!location.canMutate||location.threadId!==selected.threadId)return;
@@ -237,15 +294,23 @@
     }catch{}finally{if(selected?.taskId===current.taskId)locationRecoveryLoading=false;}
   }
   let reconcileLoading=false;
-  async function reconcileSelectedStatus(){const current=selected;if(reconcileLoading||!current?.taskId||current.ownership!=="claudex-workhouse"||!activeStatus(current.status)||document.visibilityState==="hidden")return;reconcileLoading=true;try{const d=await api(`/api/tasks/codex/${encodeURIComponent(current.taskId)}`);if(selected?.taskId!==current.taskId||!d?.task)return;taskState.upsert(d.task);const open:Session=recoverCodexSessionLocation(selected!,d.task);const status=String(d.task.status??open.status);if(open.canMutate)applySelectedLocation(open);if(terminalStatus(status))finishSelected(status);else if(activeStatus(status)){const updated:Session={...open,status,updatedAt:d.task.updatedAt??open.updatedAt,canStop:true};selected=updated;sessions=sessions.map(item=>item.taskId===current.taskId||item.threadId===updated.threadId?updated:item);publishRecent();}}catch{}finally{reconcileLoading=false;}}
-  async function open(item:Session){stopLive();discardLive();locationRecoveryLoading=false;const linked=item.taskId?$taskState.find((task:any)=>task.id===item.taskId):null,recovered=recoverCodexSessionLocation(item,linked);selected={...recovered,canStop:Boolean(item.canStop&&activeStatus(item.status))};syncRunningHistoryPreference(selected);selectedAssistId=null;assistOpen=false;turns=[];turnCursor=null;actionOpen=false;events=[];handoffEvents=[];lastLiveSequence=0;liveIds.clear();const recovery=selected.canMutate?Promise.resolve():recoverSelectedLocation(selected);if(item.taskId)await Promise.allSettled([loadEvents(item.taskId),recovery]);else await recovery;
+  async function reconcileSelectedStatus(){const current=selected;if(reconcileLoading||!current?.taskId||current.ownership!=="claudex-workhouse"||!activeStatus(current.status)||document.visibilityState==="hidden")return;reconcileLoading=true;try{const d=await api(`/api/tasks/codex/${encodeURIComponent(current.taskId)}`);if(selected?.taskId!==current.taskId||!d?.task||!activeStatus(selected!.status))return;taskState.upsert(d.task);const open:Session=recoverCodexSessionLocation(selected!,d.task);const status=String(d.task.status??open.status);if(open.canMutate)applySelectedLocation(open);if(terminalStatus(status))finishSelected(status);else if(activeStatus(status)){const updated:Session={...open,status,updatedAt:d.task.updatedAt??open.updatedAt,canStop:true};selected=updated;sessions=sessions.map(item=>item.taskId===current.taskId||item.threadId===updated.threadId?updated:item);publishRecent();}}catch{}finally{reconcileLoading=false;}}
+  async function open(item:Session){
+    const generation=detailRequests.begin();
+    turnRequests.begin();turnsLoading=false;
+    liveMode=activeStatus(item.status)?"Delayed":"History";
+    stopLive();discardLive();locationRecoveryLoading=false;const linked=item.taskId?$taskState.find((task:any)=>task.id===item.taskId):null,recovered=recoverCodexSessionLocation(item,linked);selected={...recovered,canStop:Boolean(item.canStop&&activeStatus(item.status))};syncRunningHistoryPreference(selected);selectedAssistId=null;assistOpen=false;turns=[];turnCursor=null;actionOpen=false;events=[];handoffEvents=[];lastLiveSequence=0;liveIds.clear();const recovery=selected.canMutate?Promise.resolve():recoverSelectedLocation(selected);if(item.taskId)await loadEvents(item.taskId);
+    if(!detailRequests.isCurrent(generation)||selected?.taskId!==item.taskId)return;
+    startLive();
     // A running task's stream is task-local. It can already contain startup
     // events while still omitting every completed turn that came before it.
     // Always hydrate native thread history for an active session; the
     // conversation window below still limits collapsed history to the latest
     // answered turn, so this restores the prior output card without expanding
     // the entire transcript.
-    if(item.threadId&&(!events.length||activeStatus(item.status)))await moreTurns(true);startLive();}
+    if(item.threadId&&!turnsLoading&&(!events.length||activeStatus(selected.status)))await moreTurns(true);
+    await recovery;
+  }
   export async function openTaskSession(task:any){
     if(task?.id)taskState.upsert(task);
     const cached=sessions.find(item=>item.threadId&&item.threadId===task.threadId);
@@ -255,10 +320,10 @@
       ownership:task.ownership??cached?.ownership??(task.owned?"claudex-workhouse":"external"),status:task.status??cached?.status??"unknown",archived:cached?.archived??false,
       effectiveModel:task.effectiveModel??cached?.effectiveModel??null,
       requestedModel:task.requestedModel??cached?.requestedModel??null,requestedReasoningEffort:task.requestedReasoningEffort??cached?.requestedReasoningEffort??null,
-      requestedServiceTier:task.requestedServiceTier??cached?.requestedServiceTier??null,permissionProfile:task.permissionProfile??cached?.permissionProfile??null,
+      requestedServiceTier:task.requestedServiceTier===undefined?cached?.requestedServiceTier??null:task.requestedServiceTier,permissionProfile:task.permissionProfile??cached?.permissionProfile??null,settingsUpdatedAt:task.settingsUpdatedAt,
       updatedAt:task.updatedAt??cached?.updatedAt??new Date().toISOString(),canMutate:Boolean(task.threadId),canStop:Boolean(task.owned&&["pending","queued","running","waiting"].includes(task.status)),metadata:task.metadata??cached?.metadata??{},contextUsage:task.metadata?.contextUsage??cached?.contextUsage??null
     };
-    await open(item);
+    await open(withCodexSettings(item,cached));
   }
   export async function openSearchResult(result:any){
     const cached=sessions.find(item=>item.threadId===result.threadId);
@@ -269,14 +334,31 @@
     await tick();const needle=String(result.match??"").trim(),card=[...document.querySelectorAll<HTMLElement>(".bubble")].find(item=>needle&&item.textContent?.includes(needle));
     card?.classList.add("history-search-target");card?.scrollIntoView({block:"center"});setTimeout(()=>card?.classList.remove("history-search-target"),1800);
   }
-  async function moreTurns(reset=false){if(!selected?.threadId||turnsLoading)return;turnsLoading=true;try{const p=new URLSearchParams({limit:"8"});if(!reset&&turnCursor)p.set("cursor",turnCursor);const d=await api(`/api/codex/threads/${selected.threadId}/turns?${p}`,{}, {caller:"CodexSessions.moreTurns"});const chronological=[...(d.turns??[])].reverse();turns=reset?chronological:[...chronological,...turns];turnCursor=d.nextCursor;}catch(e){error=e instanceof Error?e.message:String(e)}finally{turnsLoading=false}}
+  async function moreTurns(reset=false){
+    if(!selected?.threadId||turnsLoading)return;
+    const generation=turnRequests.begin(),threadId=selected.threadId;
+    turnsLoading=true;
+    try{
+      const p=new URLSearchParams({limit:"8"});
+      if(!reset&&turnCursor)p.set("cursor",turnCursor);
+      const d=await api(`/api/codex/threads/${threadId}/turns?${p}`,{signal:turnRequests.signal()}, {caller:"CodexSessions.moreTurns"});
+      if(!turnRequests.isCurrent(generation)||selected?.threadId!==threadId)return;
+      const chronological=[...(d.turns??[])].reverse();
+      turns=reset?chronological:[...chronological,...turns];turnCursor=d.nextCursor;
+    }catch(e){if(turnRequests.isCurrent(generation))error=e instanceof Error?e.message:String(e);}
+    finally{if(turnRequests.isCurrent(generation))turnsLoading=false;}
+  }
   async function toggleRunningHistory(){const next=!showRunningHistory,sessionId=selected?.threadId??selected?.taskId;showRunningHistory=next;if(sessionId)writeRunningHistoryPreference(localStorage,"codex",sessionId,next);if(next&&selected?.threadId&&!turns.length)await moreTurns(true);}
-  async function mutate(suffix:string,method="POST",body:any={},keepDraft=false){if(!selected?.threadId||sending)return null;const followupHandoff=suffix==="messages"?(flushLive(),[...events]):[];sending=true;followupStarting=suffix==="messages";try{const d=await api(`/api/codex/threads/${selected.threadId}/${suffix}`,{method,headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify(body)});if(suffix==="messages"){stopLive();discardLive();const started={...d.task,status:d.task.status??"running",updatedAt:d.task.updatedAt??new Date().toISOString()},latestPrompt=String(started.prompt??body?.prompt??selected.preview??"");taskState.upsert(started);selected={...selected,status:started.status,taskId:started.id,preview:latestPrompt,canStop:Boolean(started.owned),updatedAt:started.updatedAt};sessions=sessions.map(item=>item.threadId===selected?.threadId?selected!:item);publishRecent();if(!keepDraft){followup="";msgAttachments=[];}handoffEvents=followupHandoff;events=[];lastLiveSequence=0;liveIds.clear();startLive()}if(suffix==="fork"){if(d?.task)taskState.upsert(d.task);await load();selected=null}if(suffix==="archive"||suffix==="unarchive"){selected=null;await load()}actionOpen=false;return d;}catch(e){error=e instanceof Error?e.message:String(e);return null;}finally{sending=false;followupStarting=false;}}
+  async function mutate(suffix:string,method="POST",body:any={},keepDraft=false){if(!selected?.threadId||sending)return null;const generation=detailRequests.value(),taskId=selected.taskId,draft=followup,attachments=msgAttachments;const followupHandoff=suffix==="messages"?(flushLive(),[...events]):[];sending=true;followupStarting=suffix==="messages";try{const d=await api(`/api/codex/threads/${selected.threadId}/${suffix}`,{method,headers:{"Idempotency-Key":uuid()},body:JSON.stringify(body)});if(!detailRequests.isCurrent(generation)||selected?.taskId!==taskId){if(d.task)taskState.upsert(d.task);return d;}if(suffix==="messages"){stopLive();discardLive();const started={...d.task,status:d.task.status??"running",updatedAt:d.task.updatedAt??new Date().toISOString()},latestPrompt=String(started.prompt??body?.prompt??selected.preview??"");taskState.upsert(started);selected={...selected,status:started.status,taskId:started.id,preview:latestPrompt,canStop:Boolean(started.owned),updatedAt:started.updatedAt};sessions=sessions.map(item=>item.threadId===selected?.threadId?selected!:item);publishRecent();if(!keepDraft){if(followup===draft)followup="";if(msgAttachments===attachments)msgAttachments=[];}handoffEvents=followupHandoff;events=[];lastLiveSequence=0;liveIds.clear();startLive()}if(suffix==="fork"){if(d?.task)taskState.upsert(d.task);closeDetail();await load()}if(suffix==="archive"||suffix==="unarchive"){closeDetail();await load()}actionOpen=false;return d;}catch(e){error=e instanceof Error?e.message:String(e);return null;}finally{sending=false;followupStarting=false;}}
   async function queueFollowup(){
     if(!selected?.taskId||!selected.threadId||!messageQueueRef||sending||(!followup.trim()&&!msgAttachments.length))return;
     sending=true;
     try{
-      if(await messageQueueRef.enqueue(withAttachments(followup,msgAttachments))){followup="";msgAttachments=[];}
+      const draft=followup,attachments=msgAttachments,threadId=selected.threadId;
+      if(await messageQueueRef.enqueue(withAttachments(draft,attachments))&&selected?.threadId===threadId){
+        if(followup===draft)followup="";
+        if(msgAttachments===attachments)msgAttachments=[];
+      }
     }finally{sending=false;}
   }
   async function sendFollowup(){
@@ -285,9 +367,19 @@
     await mutate("messages","POST",{prompt:withAttachments(followup,msgAttachments)});
   }
   async function queuedTaskStarted(task:any){if(!selected||task.threadId!==selected.threadId||task.provider!=="codex"||task.id===selected.taskId)return;await openTaskSession(task);}
-  async function stop(){if(!selected?.taskId)return;sending=true;try{await api(`/api/tasks/codex/${encodeURIComponent(selected.taskId)}/stop`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:"{}"});setSelectedStatus("stopped");selected={...selected,canStop:false};}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
-  async function toggleFollow(){if(!selected?.taskId||selected.ownership==="claudex-workhouse")return;sending=true;try{const enabled=selected.controlState!=="follow",data=await api(`/api/tasks/codex/${encodeURIComponent(selected.taskId)}/follow`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({enabled})});selected={...selected,controlState:data.controlState};}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
-  async function takeControl(){if(!selected?.taskId||selected.ownership==="claudex-workhouse"||!confirm($t("session.takeControlConfirm")))return;sending=true;try{const data=await api(`/api/tasks/codex/${encodeURIComponent(selected.taskId)}/take-control`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({confirm:true})});await openTaskSession(data.task);}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
+  async function stop(){
+    if(!selected?.taskId||sending)return;
+    const taskId=selected.taskId;
+    sending=true;
+    try{
+      const data=await api(`/api/tasks/codex/${encodeURIComponent(taskId)}/stop`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:"{}"});
+      if(data?.task)taskState.upsert(data.task);
+      if(selected?.taskId===taskId)finishSelected(data?.task?.status??"stopped");
+    }catch(e){if(selected?.taskId===taskId)error=e instanceof Error?e.message:String(e);}
+    finally{sending=false;}
+  }
+  async function toggleFollow(){if(!selected?.taskId||selected.ownership==="claudex-workhouse")return;sending=true;try{const enabled=selected.controlState!=="follow",data=await api(`/api/tasks/codex/${encodeURIComponent(selected.taskId)}/follow`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({enabled})});selected={...selected,controlState:data.controlState};}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
+  async function takeControl(){if(!selected?.taskId||selected.ownership==="claudex-workhouse"||!confirm($t("session.takeControlConfirm")))return;sending=true;try{const data=await api(`/api/tasks/codex/${encodeURIComponent(selected.taskId)}/take-control`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirm:true})});await openTaskSession(data.task);}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
   const selectedDeckTask=()=>selected?.taskId?$taskState.find((task:any)=>task.id===selected?.taskId):null;
   $: outcomeDeckTask=selected?.taskId?$taskState.find((task:any)=>task.id===selected?.taskId):null;
   $: selectedOutcomeTask=selected?{...selected,...(outcomeDeckTask??{}),status:selected.status,result:outcomeDeckTask?.result??selected.result??null,error:outcomeDeckTask?.error??selected.error??null,metadata:{...selected.metadata,...outcomeDeckTask?.metadata}}:selected;
@@ -297,22 +389,22 @@
     return (rows.join("\n\n")||String(task?.log??selected?.preview??"").trim()).slice(-20000);
   }
   function openAssist(){assistSourceContent=currentAssistSource();const active=activeStatus(selected?.status??"");assistPrompt=$t(active?"assist.defaultActivePrompt":"assist.defaultCompletedPrompt",{provider:"Codex",content:assistSourceContent});assistTargetProvider="claude";assistTargetModel="";assistTargetEffort="default";assistTargetTier=null;assistOpen=true;}
-  async function createAssist(){if(!selected?.taskId||!selected.workspaceId||!assistTargetModel||!assistPrompt.trim()||!assistSourceContent.trim()||sending)return;sending=true;try{const data=await api(`/api/tasks/codex/${encodeURIComponent(selected.taskId)}/assist`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({targetProvider:assistTargetProvider,executionHostId:selected.executionHostId??"local",workspaceId:selected.workspaceId,title:$t("assist.sessionTitle",{title:selected.title}),prompt:assistPrompt,sourceContent:assistSourceContent,model:assistTargetModel,reasoningEffort:assistTargetEffort,serviceTier:assistTargetTier})});selectedAssistId=data.session.id;assistOpen=false;assistPrompt="";assistSourceContent="";}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
+  async function createAssist(){if(!selected?.taskId||!selected.workspaceId||!assistTargetModel||!assistPrompt.trim()||!assistSourceContent.trim()||sending)return;sending=true;try{const data=await api(`/api/tasks/codex/${encodeURIComponent(selected.taskId)}/assist`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({targetProvider:assistTargetProvider,executionHostId:selected.executionHostId??"local",workspaceId:selected.workspaceId,title:$t("assist.sessionTitle",{title:selected.title}),prompt:assistPrompt,sourceContent:assistSourceContent,model:assistTargetModel,reasoningEffort:assistTargetEffort,serviceTier:assistTargetTier})});selectedAssistId=data.session.id;assistOpen=false;assistPrompt="";assistSourceContent="";}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
   const handoffSource=()=>selected?{...selected,id:selected.taskId,provider:"codex",threadId:selected.threadId,result:selected.preview??null,owned:selected.ownership==="claudex-workhouse"}:null;
   async function handoffCompleted(task:any){handoffOpen=false;taskState.upsert(task);if(onOpenTask)onOpenTask(task);else if(task.provider==="codex")await openTaskSession(task);}
-  async function compactContext(){if(!selected?.taskId||!selected.threadId||selected.ownership!=="claudex-workhouse"||activeStatus(selected.status)||contextRequestBusy)return;contextRequestBusy=true;try{const current=selected;const data=await api(`/api/tasks/codex/${encodeURIComponent(current.taskId)}/compact`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({confirm:true})});flushLive();stopLive();discardLive();const task=data.task;taskState.upsert(task);selected={...current,taskId:task.id,status:task.status??"pending",updatedAt:task.updatedAt??new Date().toISOString(),canStop:true,metadata:{...current.metadata,...task.metadata,operation:"context_compaction"},contextUsage:task.metadata?.contextUsage??current.contextUsage};sessions=sessions.map(item=>item.threadId===current.threadId?selected!:item);publishRecent();lastLiveSequence=0;liveIds.clear();startLive();}catch(e){error=e instanceof Error?e.message:String(e)}finally{contextRequestBusy=false;}}
+  async function compactContext(){if(!selected?.taskId||!selected.threadId||selected.ownership!=="claudex-workhouse"||activeStatus(selected.status)||contextRequestBusy)return;contextRequestBusy=true;try{const current=selected;const data=await api(`/api/tasks/codex/${encodeURIComponent(current.taskId)}/compact`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirm:true})});flushLive();stopLive();discardLive();const task=data.task;taskState.upsert(task);selected={...current,taskId:task.id,status:task.status??"pending",updatedAt:task.updatedAt??new Date().toISOString(),canStop:true,metadata:{...current.metadata,...task.metadata,operation:"context_compaction"},contextUsage:task.metadata?.contextUsage??current.contextUsage};sessions=sessions.map(item=>item.threadId===current.threadId?selected!:item);publishRecent();lastLiveSequence=0;liveIds.clear();startLive();}catch(e){error=e instanceof Error?e.message:String(e)}finally{contextRequestBusy=false;}}
   async function applyNextSettings(current:Session,body:Record<string,unknown>){
     if(!current.threadId||sending)return false;
     const remote=current.taskId&&((current.executionHostId??"local")!=="local"||current.taskId.startsWith("codex:worker:"));
     const path=remote?`/api/tasks/codex/${encodeURIComponent(current.taskId)}/settings`:`/api/codex/threads/${encodeURIComponent(current.threadId)}/settings`;
     sending=true;
     try{
-      const result=await api(path,{method:"PATCH",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify(body)});
+      const result=await api(path,{method:"PATCH",headers:{"Idempotency-Key":uuid()},body:JSON.stringify(body)});
       if(result.task)taskState.upsert(result.task);
       if(!selected||selected.threadId!==current.threadId)return false;
       const updated=result.thread??result.task;
       if(!updated)return false;
-      selected={...selected,...updated,threadId:current.threadId,metadata:{...selected.metadata,...updated.metadata}};
+      selected=withCodexSettings({...selected,projectId:updated.projectId??selected.projectId,workspaceId:updated.workspaceId??selected.workspaceId,cwd:updated.cwd??selected.cwd,metadata:{...selected.metadata,...updated.metadata}},updated,true);
       sessions=sessions.map(item=>item.threadId===current.threadId?selected!:item);
       return true;
     }catch(e){error=e instanceof Error?e.message:String(e);return false;}
@@ -328,8 +420,8 @@
     });
     if(applied)settingsOpen=false;
   }
-  async function permanentlyDelete(){if(!selected?.threadId||!deleteAcknowledged)return;sending=true;try{await api(`/api/codex/threads/${selected.threadId}`,{method:"DELETE",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({confirmDelete:true,acknowledgeFilesRemain:true})});deleteOpen=false;deleteAcknowledged=false;selected=null;await load();}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
-  async function permanentlyDeleteBulk(){if(!bulkAcknowledged||!bulkSelected.size||bulkDeleting)return;const targets=selectedBulkSessions();if(!targets.length){exitBulkMode();return;}bulkDeleting=true;const failures:Array<{id:string;title:string;message:string}>=[];let deleted=0;try{for(const item of targets){bulkProgress=$t("bulk.deletingProgress",{current:deleted+failures.length+1,total:targets.length});try{await api(`/api/codex/threads/${encodeURIComponent(item.threadId)}`,{method:"DELETE",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({confirmDelete:true,acknowledgeFilesRemain:true})});deleted++;}catch(e){failures.push({id:item.threadId,title:item.title||$t("session.untitled"),message:e instanceof Error?e.message:String(e)});}}bulkSelected=new Set(failures.map(item=>item.id));bulkDeleteOpen=false;bulkAcknowledged=false;bulkProgress="";await load();if(failures.length){bulkMode=true;error=$t("bulk.deleteResult",{deleted,failed:failures.length,details:failures.map(item=>`${item.title} (${item.message})`).join(", ")});}else{bulkMode=false;bulkSelected=new Set();}}finally{bulkDeleting=false;}}
+  async function permanentlyDelete(){if(!selected?.threadId||!deleteAcknowledged)return;sending=true;try{await api(`/api/codex/threads/${selected.threadId}`,{method:"DELETE",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirmDelete:true,acknowledgeFilesRemain:true})});deleteOpen=false;deleteAcknowledged=false;selected=null;await load();}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
+  async function permanentlyDeleteBulk(){if(!bulkAcknowledged||!bulkSelected.size||bulkDeleting)return;const targets=selectedBulkSessions();if(!targets.length){exitBulkMode();return;}bulkDeleting=true;const failures:Array<{id:string;title:string;message:string}>=[];let deleted=0;try{for(const item of targets){bulkProgress=$t("bulk.deletingProgress",{current:deleted+failures.length+1,total:targets.length});try{await api(`/api/codex/threads/${encodeURIComponent(item.threadId)}`,{method:"DELETE",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirmDelete:true,acknowledgeFilesRemain:true})});deleted++;}catch(e){failures.push({id:item.threadId,title:item.title||$t("session.untitled"),message:e instanceof Error?e.message:String(e)});}}bulkSelected=new Set(failures.map(item=>item.id));bulkDeleteOpen=false;bulkAcknowledged=false;bulkProgress="";await load();if(failures.length){bulkMode=true;error=$t("bulk.deleteResult",{deleted,failed:failures.length,details:failures.map(item=>`${item.title} (${item.message})`).join(", ")});}else{bulkMode=false;bulkSelected=new Set();}}finally{bulkDeleting=false;}}
   function recordDangerAcknowledgement(){acknowledgeDangerFullAccess();dangerAcknowledged=true;dangerConfirmed=true;}
   async function sendInMode(mode:WorkMode){
     const thread=selected;
@@ -361,7 +453,7 @@
     if(title===current.title){cancelRename();return;}
     renameSaving=true;
     try{
-      const data=await api(`/api/sessions/codex/${encodeURIComponent(current.threadId)}/title`,{method:"PATCH",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({title})});
+      const data=await api(`/api/sessions/codex/${encodeURIComponent(current.threadId)}/title`,{method:"PATCH",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({title})});
       for(const task of data.tasks??[])taskState.upsert(task);
       if(selected?.threadId!==current.threadId)return;
       const updated={...current,title:data.title??title,metadata:{...current.metadata,...(data.thread?.metadata??{}),customTitle:data.title??title}};
@@ -370,7 +462,7 @@
   }
   let mounted=false,previousActive=active;
   $: if(mounted&&active!==previousActive){previousActive=active;if(active){void load(true,false);if(selected)startLive();}else stopLive();}
-  onMount(()=>{let alive=true;mounted=true;previousActive=active;loadedStatus=status;loadedFilters=filterSignature();statusReady=true;filtersReady=true;void load();void (async()=>{try{const d=await api("/api/providers/codex/models");if(alive&&d.catalog)catalog=d.catalog;}catch{}})();const recentTimer=setInterval(()=>{if(active&&document.visibilityState==="visible"){void pollRecent();void reconcileSelectedStatus();}},8000);const visibility=()=>{if(document.visibilityState==="hidden"||!active)stopLive();else{if(selected)startLive();void pollRecent();void reconcileSelectedStatus();}};document.addEventListener("visibilitychange",visibility);return()=>{alive=false;loadRequests.begin();mounted=false;statusReady=false;filtersReady=false;if(searchTimer)clearTimeout(searchTimer);finishFilterFeedback();clearInterval(recentTimer);document.removeEventListener("visibilitychange",visibility);stopLive();discardLive();onDetail?.(false);};});
+  onMount(()=>{let alive=true;mounted=true;previousActive=active;loadedStatus=status;loadedFilters=filterSignature();statusReady=true;filtersReady=true;void load();void (async()=>{try{const d=await api("/api/providers/codex/models");if(alive&&d.catalog)catalog=d.catalog;}catch{}})();const recentTimer=setInterval(()=>{if(active&&document.visibilityState==="visible"){void pollRecent();void reconcileSelectedStatus();}},8000);const visibility=()=>{if(document.visibilityState==="hidden"||!active)stopLive();else{if(selected)startLive();void pollRecent();void reconcileSelectedStatus();}};document.addEventListener("visibilitychange",visibility);return()=>{alive=false;loadRequests.begin();mounted=false;detailRequests.begin();turnRequests.begin();statusReady=false;filtersReady=false;if(searchTimer)clearTimeout(searchTimer);finishFilterFeedback();clearInterval(recentTimer);document.removeEventListener("visibilitychange",visibility);stopLive();discardLive();onDetail?.(false);};});
 </script>
 
 {#if error}<button class="session-error" onclick={()=>error=""}>{error}</button>{/if}
@@ -472,7 +564,7 @@
       {:else}<div class="session-empty">{$t("conversation.empty")}</div>{/if}
       {#if selectedAssistId}<CollaborationTimeline collaborationId={selectedAssistId} {api} {codexAvatar} quotaByProvider={{codex:providerQuota}} {enterToSend} embedded onopen={(task)=>onOpenTask?.(task)} onclose={()=>selectedAssistId=null}/>{/if}
       <div class="bottom-chrome-drawer" inert={bottomChromeHidden} use:chromeSlide>
-      {#if selected.taskId&&selected.threadId&&selected.ownership==="claudex-workhouse"}<MessageQueue bind:this={messageQueueRef} {api} provider="codex" taskId={selected.taskId} threadId={selected.threadId} active={activeStatus(selected.status)} onstarted={queuedTaskStarted}/>{/if}
+      {#if selected.taskId&&selected.threadId&&selected.ownership==="claudex-workhouse"}{#key selected.threadId}<MessageQueue bind:this={messageQueueRef} {api} provider="codex" taskId={selected.taskId} threadId={selected.threadId} active={activeStatus(selected.status)} onstarted={queuedTaskStarted}/>{/key}{/if}
       {#if selected.taskId}<UserInputPanel {api} task={{id:selected.taskId,provider:"codex",title:selected.title,status:selected.status}}/>{/if}
       {#if selected.canMutate&&selected.ownership==="claudex-workhouse"}
         <SharedComposer id="codex-thread-composer" inert={bottomChromeHidden}
@@ -497,7 +589,7 @@
   <ComposerSettings provider="codex" title={$t("session.settings")} anchor={settingsAnchor} onclose={()=>settingsOpen=false}>
     <SessionSettingsFields composer provider="codex" models={selectableModels()} permissions={catalog?.permissions??[]} bind:model={selectedModel} bind:effort={selectedEffort} bind:tier={selectedTier} bind:permission={selectedPermission} bind:danger={dangerConfirmed} showPermission={false}/>
     <div class="composer-field"><strong>{$t("workMode.label")}</strong><WorkModeChips inline provider="codex" value={selectedWorkMode} onchange={(mode)=>{selectedWorkMode=mode;if(mode==="plan"){selectedAutomation="read";selectedPermission=":read-only";}}}/></div>
-    <div class="composer-field"><strong>{$t("permission.level")}</strong><AutomationLevelChips inline provider="codex" value={selectedAutomation} onchange={(level)=>{selectedAutomation=level;selectedPermission=permissionForAutomation("codex",level);dangerConfirmed=level==="full"&&dangerAcknowledged;}}/></div>
+    <div class="composer-field"><strong>{$t("permission.level")}</strong><AutomationLevelChips inline provider="codex" value={selectedAutomation} onchange={(level)=>{if(level!=="read")selectedWorkMode="default";selectedAutomation=level;selectedPermission=permissionForAutomation("codex",level);dangerConfirmed=level==="full"&&dangerAcknowledged;}}/></div>
     {#if selectedAutomation==="full"}
       <div class="composer-danger"><strong>{$t("permission.fullAccess")}</strong>
         <small>{$t("permission.unrestrictedDescription")}</small>

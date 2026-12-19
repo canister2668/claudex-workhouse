@@ -14,8 +14,10 @@ function imageEventKey(event:AgentEvent){
 }
 
 export function mergeLiveEvents(current:AgentEvent[],incoming:AgentEvent[],limit=1500){
-  const next=[...current];
-  const eventIds=new Set(current.map(event=>event.eventId).filter((value):value is string=>Boolean(value)));
+  if(!incoming.length&&current.length<=limit)return current;
+  const next=current.slice();
+  const eventIds=new Set<string>();
+  for(const row of current)if(row.eventId)eventIds.add(row.eventId);
   // Anonymous rows by lifecycle signature, oldest first. Built on first use and
   // kept in step with the loop below, so one flush no longer re-serializes the
   // whole list once per incoming event.
@@ -202,21 +204,28 @@ function deduplicateUserMessages(events:AgentEvent[]){
 // reached the same terminal snapshot. The final answer is semantically the last
 // assistant message of its turn, regardless of which source arrived first.
 function placeFinalAnswersAfterCommentary(events:AgentEvent[]){
-  const ordered=[...events];
-  const turns=new Set(ordered.filter(event=>event.metadata?.phase==="final_answer").map(event=>eventIdentity(event,"turnId")).filter(Boolean));
-  for(const turnId of turns){
-    const finalIndex=ordered.findIndex(event=>eventIdentity(event,"turnId")===turnId&&event.metadata?.phase==="final_answer");
-    if(finalIndex<0)continue;
-    let lastCommentary=-1;
-    for(let index=finalIndex+1;index<ordered.length;index++){
-      const event=ordered[index]!;
-      if(eventIdentity(event,"turnId")===turnId&&isAssistantMessage(event)&&event.metadata?.phase==="commentary")lastCommentary=index;
-    }
-    if(lastCommentary<0)continue;
-    const [finalEvent]=ordered.splice(finalIndex,1);
-    const shiftedCommentary=lastCommentary-1;
-    ordered.splice(shiftedCommentary+1,0,finalEvent!);
+  // Only the first final moves, immediately after its last later commentary.
+  const first=new Map<string,number>(),last=new Map<string,number>();
+  events.forEach((event,index)=>{
+    const phase=event.metadata?.phase;
+    if(phase!=="final_answer"&&phase!=="commentary")return;
+    const id=eventIdentity(event,"turnId");
+    if(!id)return;
+    if(phase==="final_answer"){if(!first.has(id))first.set(id,index);}
+    else if(first.has(id)&&isAssistantMessage(event))last.set(id,index);
+  });
+  if(!last.size)return events;
+  const skip=new Set<number>(),insert=new Map<number,AgentEvent>();
+  for(const [id,index] of last){
+    const start=first.get(id)!;
+    skip.add(start);insert.set(index,events[start]!);
   }
+  const ordered:AgentEvent[]=[];
+  events.forEach((event,index)=>{
+    if(!skip.has(index))ordered.push(event);
+    const final=insert.get(index);
+    if(final)ordered.push(final);
+  });
   return ordered;
 }
 

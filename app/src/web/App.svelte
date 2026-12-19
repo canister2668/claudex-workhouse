@@ -1,6 +1,9 @@
 <script lang="ts">
+  import { uuid } from "./uuid";
+  import { showTaskNotification } from "./local-notification";
   import { Activity, ArrowRightLeft, Bot, EllipsisVertical, FileText, GitBranch, GitPullRequest, Check, ChevronDown, ChevronLeft, ChevronUp, CircleAlert, Clipboard, Clock3, CloudOff, Gauge, Globe, House, KanbanSquare, Link2, LoaderCircle, MessagesSquare, PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, Search, Send, Settings, SlidersHorizontal, Square, SquareTerminal, Trash2, X, Zap } from "@lucide/svelte";
-  import { Inbox } from "@lucide/svelte";
+  import { Inbox, KeyRound } from "@lucide/svelte";
+  import { CalendarClock } from "@lucide/svelte";
   import { onDestroy, onMount, tick } from "svelte";
   import { type AgentEvent } from "./events";
   import { eventsBeforeInput, type InputRewindAnchor, type InputRewindMode } from "./input-rewind";
@@ -35,23 +38,18 @@
   import { applyChromePhase, bottomChromeProgress, chromeCollapse, chromeSlide, chromeVisible, configureImmersiveChrome, immersiveChromeEnabled, revealImmersiveChrome, IMMERSIVE_END_HEADING_MIN_HEIGHT, setChromeBlocking, updateChromeDistance } from "./immersive-chrome";
   import { shouldAutoFoldSessionChrome } from "./scroll-navigation";
   import { normalizeAvatarCollapseDelay, readAvatarTrayShape, writeAvatarTrayShape, type AvatarTrayShape } from "./avatar-notice";
-  import InfrastructureSettings from "./InfrastructureSettings.svelte";
   import ClaudeCloudSessions from "./ClaudeCloudSessions.svelte";
-  import ProjectWorkspaceSettings from "./ProjectWorkspaceSettings.svelte";
   import WorkspaceViewer from "./WorkspaceViewer.svelte";
   import EmbeddedAppViewer from "./EmbeddedAppViewer.svelte";
   import EmbeddedAppIcon from "./EmbeddedAppIcon.svelte";
   import { normalizeEmbeddedApps, type EmbeddedAppInfo } from "./embedded-apps";
   import type { WorkspaceViewerLayoutState } from "./workspace-viewer-layout";
-  import GitSettings from "./GitSettings.svelte";
-  import McpServerSettings from "./McpServerSettings.svelte";
-  import AboutLicenses from "./AboutLicenses.svelte";
   import HandoffDialog from "./HandoffDialog.svelte";
   import ProviderExecutionPicker from "./ProviderExecutionPicker.svelte";
   import WorkChainTimeline from "./WorkChainTimeline.svelte";
   import ApprovalPanel from "./ApprovalPanel.svelte";
   import UserInputPanel from "./UserInputPanel.svelte";
-  import { createTaskState } from "./task-state";
+  import { createTaskState, terminalSnapshot } from "./task-state";
   import { beginBackdropPointer,moveBackdropPointer,shouldDismissBackdrop,type BackdropPointer } from "./backdrop-dismiss";
   import SetupWizard from "./SetupWizard.svelte";
   import OwnerClaim from "./OwnerClaim.svelte";
@@ -107,25 +105,24 @@
   import Menu from "./ui/Menu.svelte";
   import ChangedFilesChip from "./ChangedFilesChip.svelte";
   import { collectChangedFiles, readSessionPanelOpen, sessionPanelAvailable, SESSION_PANEL_ROW_LIMIT, writeSessionPanelOpen, type ChangedFileEntry } from "./session-panel";
-  import { ChevronRight, FolderGit2, Server, TriangleAlert } from "@lucide/svelte";
+  import { ALL_WORKSPACES, groupPanelItems, isUnread, markAllSeen, markSeen, previewRows, readPanelPrefs, savePanelPrefs, workspaceChips, type PanelMode } from "./panel-groups";
+  import { CheckCheck, Pin } from "@lucide/svelte";
+  import { ChevronRight, FolderGit2, Server, Star, TriangleAlert } from "@lucide/svelte";
   import Button from "./ui/Button.svelte";
   import ModelPicker from "./ModelPicker.svelte";
   import SettingsView from "./settings/SettingsView.svelte";
   import GeneralDisplayPage from "./settings/GeneralDisplayPage.svelte";
   import NotificationsPage from "./settings/NotificationsPage.svelte";
   import ExecutionPolicyPage from "./settings/ExecutionPolicyPage.svelte";
-  import ProviderPage from "./settings/ProviderPage.svelte";
-  import StoragePage from "./settings/StoragePage.svelte";
-  import AccessSecurityPage from "./settings/AccessSecurityPage.svelte";
-  import SystemUpdatePage from "./settings/SystemUpdatePage.svelte";
-  import ExternalParticipantSettings from "./ExternalParticipantSettings.svelte";
   import { isProviderPage, normalizeSettingsPage, providerOfPage, providerPage, type ProviderTab, type SettingsPageId } from "./settings/settings-nav";
   import { countSettingChanges } from "./settings/settings-changes";
   import { SETTINGS_GROUPS, settingsPageLabel } from "./settings/settings-nav";
   import CommandPalette from "./CommandPalette.svelte";
   import { isPaletteShortcut, type PaletteCommand } from "./command-palette";
   import { SESSION_VIEW_TABS, groupSessions, viewTabStatusFilter, type SessionViewTab } from "./session-groups";
-  import { BADGE_TONE, badgeLabelKey, taskBadgeState } from "./ui/status-badge";
+  import { BADGE_TONE, badgeLabelKey, taskBadgeState, type BadgeState } from "./ui/status-badge";
+  import { tokenDate, tokenDdayLabel, tokenNeedsAttention, type ClaudeTokenStatus } from "./claude-token";
+  import { ACTIVITY_POLL_MS, lastEventMs, latestActivityMs, stopNeedsActiveConfirmation, type ServerTaskActivity } from "./task-activity";
 
   type Status = "pending" | "queued" | "running" | "waiting" | "completed" | "failed" | "stopped" | "unknown";
   type ProviderId="codex"|"claude"|"deepseek"|"ollama"|"antigravity"|"grok";
@@ -137,7 +134,8 @@
   type Project = { id:string; name:string; enabled:boolean; error:string|null };
   type Host={id:string;type:"local"|"worker";displayName:string;platform:string;architecture:string;status:string;lastSeenAt:string|null;capabilities?:Record<string,any>};
   type Workspace={id:string;projectId:string;hostId:string;displayName:string;canonicalPath:string;state?:string;lastGitStatus?:any;lastVerifiedAt?:string|null};
-  type WorkspaceViewerContext={workspace:Workspace;initialFile?:{path:string;pathBase:"workspace"|"task-cwd";sourceTaskId?:string;line?:number};sourceTaskId?:string|null;initialEdit?:boolean};
+  type WorkspaceViewerContext={workspace:Workspace;initialFile?:{path:string;pathBase:"workspace"|"task-cwd";sourceTaskId?:string;line?:number};sourceTaskId?:string|null;initialEdit?:boolean;review?:boolean};
+  let viewerInstance:WorkspaceViewer|undefined;
   type Collaboration={id:string;projectId:string;title:string;mode:"parallel"|"review"|"assist"|"debate";status:string;outcome:string|null;currentStep:string;sourceTaskId:string|null;workChainId?:string|null;updatedAt:string;maxTurnsPerParticipant?:number|null;currentTurnCounts?:Partial<Record<ProviderId,number>>;metadata?:Record<string,any>};
   type ConversationDocument={collaborationId:string;title:string;status:string;updatedAt:string;workspaceId:string;relativePath:string;revision:string};
   type QuotaReservation={id:string;provider:"codex"|"claude";projectId:string;executionHostId:string;workspaceId:string;title:string|null;status:"waiting-quota"|"claiming"|"starting"|"started"|"cancelled"|"failed";createdAt:string;updatedAt:string;nextCheckAt:string;lastQuotaCheckAt:string|null;lastQuotaStatus:string|null;taskId:string|null;error:string|null};
@@ -163,6 +161,8 @@
     collaborationListVersion=data.version??"";
   }
   let collaborations:Collaboration[]=[];let conversationDocuments:ConversationDocument[]=[];let conversationDocumentsOpen=false;let conversationDocumentDeleting="";let selectedCollaboration:string|null=null;let selectedAssistId:string|null=null;
+  type ManagedSchedule={id:string;provider:string;model:string|null;title:string|null;promptPreview:string;automationLevel:string|null;startAt:string;status:"scheduled"|"starting"|"failed";error:string|null;attempts:number;taskId:string|null;executionHostId:string;workspaceId:string;sourceTaskId:string;sourceTitle:string|null;sourceProvider:string|null;createdAt:string;updatedAt:string};
+  let managedSchedules:ManagedSchedule[]=[];let managedScheduleBusy:string|null=null;
   let quotaReservations:QuotaReservation[]=[];let reservationBusy:string|null=null;let reservationFocusId:string|null=null;
   let contextRequestBusy=false;
   let renameEditing=false;let renameTitle="";let renameSaving=false;
@@ -173,7 +173,7 @@
   let outcomeDesktopOpen=false;
   let pullRequestOpen=false;
   let headingKey="";
-  $: {const nextHeadingKey=selected?.threadId??selected?.id??"";if(nextHeadingKey!==headingKey){headingKey=nextHeadingKey;headingCollapsed=false;renameEditing=false;}}
+  $: {const nextHeadingKey=selected?.threadId??selected?.id??"";if(nextHeadingKey!==headingKey){headingKey=nextHeadingKey;headingCollapsed=Boolean(selected?.status==="completed");renameEditing=false;}}
   $: {const nextOutcomeTaskKey=selected?.id??"";if(nextOutcomeTaskKey!==outcomeTaskKey){outcomeTaskKey=nextOutcomeTaskKey;outcomeMobileExpanded=false;outcomeMobileDismissed=false;outcomeDesktopOpen=false;}}
   let coarsePointer=typeof window!=="undefined"&&window.matchMedia("(pointer:coarse)").matches;
   let viewportWidth=typeof window==="undefined"?Number.POSITIVE_INFINITY:window.innerWidth;
@@ -279,7 +279,7 @@
   // Live with the conversation: every new file event updates the heading chip.
   $: detailFileEntries=collectChangedFiles(visibleConversationEvents);
   const detailFileCanOpen=(file:ChangedFileEntry)=>Boolean(selected?.workspaceId&&file.pathBase!=="unresolved"&&(file.pathBase==="workspace"||selected?.id));
-  const openDetailFile=(file:ChangedFileEntry)=>{if(selected&&detailFileCanOpen(file))openConversationFile({path:file.path,pathBase:file.pathBase as "workspace"|"task-cwd",sourceTaskId:selected.id});};
+  const openDetailFile=(file:ChangedFileEntry)=>{if(selected&&detailFileCanOpen(file))openConversationFile({path:file.path,pathBase:file.pathBase as "workspace"|"task-cwd",sourceTaskId:selected.id,review:true});};
   let codexSessionRecent:AgentRecentStatus|null=null;
   let codexRef:{closeDetail:()=>void;openTaskSession:(task:Task)=>Promise<void>;openSearchResult:(result:any)=>Promise<void>;refreshSessions:()=>Promise<void>}|null=null;
   let codexDetailOpen=false;
@@ -433,6 +433,15 @@
     catch{scheduleQuotaRetry();}
     finally{quotaLoading=false;}
   }
+  async function loadManagedSchedules(){const data=await api("/api/managed-schedules",{}, {caller:"App.managedSchedules"});managedSchedules=data.schedules??[];}
+  async function managedScheduleAction(item:ManagedSchedule,action:"cancel"|"start-now"){
+    if(managedScheduleBusy)return;
+    if(!confirm($t(action==="cancel"?"managedSchedule.cancelConfirm":"managedSchedule.startNowConfirm")))return;
+    managedScheduleBusy=item.id;
+    try{await api(`/api/managed-schedules/${item.id}/${action}`,{method:"POST",body:JSON.stringify({confirm:true})});await loadManagedSchedules();if(action==="start-now")await refreshTaskSnapshot("App.managedSchedules.started");}
+    catch(e){error=e instanceof Error?e.message:String(e);}finally{managedScheduleBusy=null;}
+  }
+  function openManagedScheduleSource(item:ManagedSchedule){const task=tasks.find(row=>row.id===item.sourceTaskId);if(task)void openTask(task as Task,true);}
   async function loadQuotaReservations(){const data=await api("/api/quota-reservations",{}, {caller:"App.quotaReservations"});quotaReservations=data.reservations??[];}
   const quotaPeak = () => Math.max(quota?.claude?.fiveHour?.pct ?? 0, quota?.claude?.sevenDay?.pct ?? 0, quota?.codex?.fiveHour?.pct ?? 0, quota?.codex?.sevenDay?.pct ?? 0, ...[...(quota?.codex?.modelPools??[]),...(quota?.claude?.modelPools??[]),...(quota?.antigravity?.modelPools??[])].flatMap((pool:any)=>[pool?.fiveHour?.pct??0,pool?.sevenDay?.pct??0]), quota?.grok?.fiveHour?.pct ?? 0, quota?.grok?.sevenDay?.pct ?? 0, quota?.antigravity?.fiveHour?.pct ?? 0, quota?.antigravity?.sevenDay?.pct ?? 0, quota?.ollama?.fiveHour?.pct ?? 0, quota?.ollama?.sevenDay?.pct ?? 0);
   const quotaPct=(value:unknown)=>typeof value==="number"&&Number.isFinite(value)?formatQuotaPercentage(value,$locale):"?";
@@ -492,7 +501,7 @@
   type ApplicationUpdateStatus={state:string;current:{version:string;installMethod:string};target:{version:string;publishedAt:string;manifestSha256:string;keyId:string}|null;updateAvailable:boolean;reason:string|null;blockers:Array<{kind:string;id:string;status:string}>;recentAttempts:Array<{id:string;state:string;sourceVersion:string;targetVersion:string;rollbackPerformed:boolean;error:string|null;updatedAt:string}>};
   type AvatarNoticeAction={type:"open-provider-models";provider:ProviderId};
   type RuntimeAvatarNotice={key:string;emotion:string;line:string;statusLine:string;action?:AvatarNoticeAction};
-  type ProviderAccount={provider:ProviderId;state:"unavailable"|"disconnected"|"unknown"|"connected";accountType:string|null;planType:string|null;emailMasked:string|null;errorCategory:string|null;checkedAt:string};
+  type ProviderAccount={provider:ProviderId;state:"unavailable"|"disconnected"|"unknown"|"connected";accountType:string|null;planType:string|null;emailMasked:string|null;errorCategory:string|null;checkedAt:string;longLivedToken?:boolean;apiKeyOverrideWarning?:boolean;reloginRequired?:boolean;lastAuthenticatedAt?:string|null;claudeToken?:ClaudeTokenStatus};
   type CompatibleProviderUiSettings={provider:"deepseek"|"ollama";baseUrl:string;secretConfigured:boolean;secretSource:"workhouse"|"environment"|null};
   type AuthAttempt={provider:ConnectionAuthProvider;attemptId:string;method:string;state:"starting"|"waiting"|"code_required"|"verifying"|"completed"|"failed"|"cancelled"|"timeout";createdAt:string;expiresAt:string;url:string|null;userCode:string|null;codeRequired:boolean;errorCategory:string|null;inputNonce?:string};
   type AuthFeedback={tone:"info"|"success"|"error";message:string};
@@ -553,11 +562,11 @@
   const accountIn=(accounts:typeof providerAccounts,provider:ConnectionAuthProvider)=>accounts.find(item=>item.provider===provider);
   const providerName=(provider:ConnectionAuthProvider)=>provider==="codex"?"Codex":provider==="claude"?"Claude Code":provider==="grok"?"Grok":"Gemini";
   const setAuthFeedback=(provider:ConnectionAuthProvider,tone:AuthFeedback["tone"],message:string)=>authFeedback={...authFeedback,[provider]:{tone,message}};
-  const accountStatusLabel=(provider:ConnectionAuthProvider,attempt:AuthAttempt|null=activeAuthAttempt(provider),account:ProviderAccount|undefined=accountFor(provider))=>{if(attempt)return $t(attempt.state==="code_required"?"auth.codeRequired":attempt.state==="verifying"?"status.checking":"auth.inProgress");if(providerAccountsLoading&&!providerAccountsLoaded)return $t("status.checking");const state=account?.state;return $t(state==="connected"?"status.connected":state==="disconnected"?"auth.connectionRequired":state==="unavailable"?"auth.runtimeUnavailable":"host.statusUnavailable");};
-  const planLabel=(account:ProviderAccount|undefined)=>{if(!account||account.state!=="connected")return"";if(account.planType)return account.planType.replaceAll("_"," ");if(account.accountType==="apiKey")return"API key";if(account.accountType==="vertex-service-account")return"Vertex service account";return $t(account.provider==="codex"?"auth.chatGptAccount":account.provider==="antigravity"?"auth.antigravityAccount":"auth.claudeAccount");};
-  const authErrorCategories=new Set(["device_code_unsupported","auth_url_invalid","auth_url_rejected","auth_timeout","provider_timeout","runtime_unavailable","provider_unavailable","provider_rejected","final_verification_failed","login_process_failed","unsupported_output","process_identity_mismatch"]);
+  const accountStatusLabel=(provider:ConnectionAuthProvider,attempt:AuthAttempt|null=activeAuthAttempt(provider),account:ProviderAccount|undefined=accountFor(provider))=>{if(attempt)return $t(attempt.state==="code_required"?"auth.codeRequired":attempt.state==="verifying"?"status.checking":"auth.inProgress");if(providerAccountsLoading&&!providerAccountsLoaded)return $t("status.checking");if(account?.reloginRequired)return $t("auth.reloginRequired");if(account?.longLivedToken&&account.claudeToken&&(account.claudeToken.invalid||account.claudeToken.level==="expired"))return $t("claudeToken.reissueRequired");const state=account?.state;if(state==="connected"&&account?.longLivedToken)return $t("auth.longLivedTokenActive");return $t(state==="connected"?"status.connected":state==="disconnected"?"auth.connectionRequired":state==="unavailable"?"auth.runtimeUnavailable":"host.statusUnavailable");};
+  const planLabel=(account:ProviderAccount|undefined)=>{if(!account||account.state!=="connected")return"";if(account.longLivedToken)return $t("auth.longLivedTokenPlan");if(account.planType)return account.planType.replaceAll("_"," ");if(account.accountType==="apiKey")return"API key";if(account.accountType==="vertex-service-account")return"Vertex service account";return $t(account.provider==="codex"?"auth.chatGptAccount":account.provider==="antigravity"?"auth.antigravityAccount":"auth.claudeAccount");};
+  const authErrorCategories=new Set(["device_code_unsupported","auth_url_invalid","auth_url_rejected","auth_timeout","provider_timeout","runtime_unavailable","provider_unavailable","provider_rejected","final_verification_failed","login_process_failed","unsupported_output","process_identity_mismatch","token_not_found","token_invalid_bearer","token_verification_failed","token_store_failed","long_lived_token_invalid"]);
   const authErrorLabel=(category:string|null|undefined)=>category?$t(`auth.error.${authErrorCategories.has(category)?category:"unknown"}`):"";
-  const taskNeedsProviderAuth=(task:Task)=>isConnectionAuthProvider(task.provider)&&task.status==="failed"&&(accountFor(task.provider)?.state==="disconnected"||/failed to authenticate|oauth session expired|authentication|인증/i.test(`${task.error??""}\n${task.log??""}`));
+  const taskNeedsProviderAuth=(task:Task)=>isConnectionAuthProvider(task.provider)&&task.status==="failed"&&(accountFor(task.provider)?.state==="disconnected"||Boolean(accountFor(task.provider)?.reloginRequired)||task.metadata?.authExpired===true||/failed to authenticate|oauth session expired|time limit.*cannot be renewed|authentication|인증/i.test(`${task.error??""}\n${task.log??""}`));
   // Legacy last-run values are migration fallbacks only. Saved global defaults
   // are the canonical source for every newly opened create dialog.
   const savedPrefs=(()=>{try{return JSON.parse(localStorage.getItem("deck-create-prefs")||"{}")}catch{return{}}})();
@@ -612,7 +621,7 @@
   let avatarTrayShape:AvatarTrayShape=readAvatarTrayShape();
   const changeAvatarTrayShape=(shape:AvatarTrayShape)=>{avatarTrayShape=writeAvatarTrayShape(shape);};
   let pushState:"unsupported"|"permission-needed"|"subscribed"|"disabled"|"failed"="disabled";let pushPreferences={approvals:true,userInput:true,completed:true,failed:true,hostOffline:false,handoff:true,vibration:false,quietStart:null as string|null,quietEnd:null as string|null};
-  const browserId=(()=>{let value=localStorage.getItem("deck-browser-id");if(!value){value=crypto.randomUUID();localStorage.setItem("deck-browser-id",value);}return value;})();
+  const browserId=(()=>{let value=localStorage.getItem("deck-browser-id");if(!value){value=uuid();localStorage.setItem("deck-browser-id",value);}return value;})();
   let codexAvatar:string=typeof globalPrefs.codexAvatar==="string"&&/^[a-zA-Z0-9_-]{1,40}$/.test(globalPrefs.codexAvatar)?globalPrefs.codexAvatar:"Gpt-Sol";
   const savedDefaultProvider=globalPrefs.defaultProvider??savedPrefs.provider;
   let globalDefaultProvider:ProviderId=(["codex","claude","grok","antigravity","deepseek","ollama"] as ProviderId[]).includes(savedDefaultProvider)?savedDefaultProvider:"codex";
@@ -729,7 +738,7 @@
   }
   function chooseGlobalAutomation(provider:ProviderId,level:AutomationLevel){
     if(provider!=="codex"&&level==="confirm")return;
-    if(provider==="codex")globalCodexAutomation=level;
+    if(provider==="codex"){globalCodexAutomation=level;if(level!=="read")globalCodexWorkMode="default";}
     else if(provider==="claude")globalClaudeAutomation=level;
     else globalCompatibleAutomation={...globalCompatibleAutomation,[provider]:level};
     dangerConfirmed=level==="full"&&dangerAcknowledged;
@@ -738,15 +747,13 @@
   function chooseCreateAutomation(provider:ProviderId,level:AutomationLevel){
     if(provider!=="codex"&&level==="confirm")return;
     const permission=permissionForAutomation(provider,level);
-    if(provider==="codex"){createCodexAutomation=level;createPermission=permission;}
+    if(provider==="codex"){createCodexAutomation=level;createPermission=permission;if(level!=="read")createCodexWorkMode="default";}
     else if(provider==="claude"){createClaudeAutomation=level;createClaudePermission=permission;}
     else createCompatibleAutomation={...createCompatibleAutomation,[provider]:level};
     dangerConfirmed=level==="full"&&dangerAcknowledged;
   }
-  // Outside Codex, plan mode is executed as :read-only and the saved permission
-  // outranks the logical level, so a writable level must leave plan mode or the
-  // save silently falls back to read-only.
-  function chooseEditAutomation(level:AutomationLevel){if(!selected||selected.provider!=="codex"&&level==="confirm")return;if(selected.provider!=="codex"&&level!=="read"&&editWorkMode==="plan")editWorkMode="default";editAutomation=level;editPermission=permissionForAutomation(selected.provider,level);editDanger=level==="full"&&dangerAcknowledged;}
+  // Selecting a writable permission also exits the plan-only workflow.
+  function chooseEditAutomation(level:AutomationLevel){if(!selected||selected.provider!=="codex"&&level==="confirm")return;if(level!=="read")editWorkMode="default";editAutomation=level;editPermission=permissionForAutomation(selected.provider,level);editDanger=level==="full"&&dangerAcknowledged;}
   async function sendWithWorkMode(mode:WorkMode){
     if(!selected||sending||active.has(selected.status)||(!followup.trim()&&!msgAttachments.length))return;
     const current=selected;
@@ -890,7 +897,7 @@
     if(!label)return;
     const prompt=codePointSlice(createPrompt.trim(),4001);
     if(Array.from(prompt).length>4000){promptPresetSyncNotice=$t("preset.promptTooLong",{count:4000});return;}
-    void persistPromptPresets([...customPromptPresets,{id:crypto.randomUUID(),label,prompt}]);
+    void persistPromptPresets([...customPromptPresets,{id:uuid(),label,prompt}]);
   }
   function deletePromptPreset(id:string){if(promptPresetSyncBusy||promptPresetConflict)return;void persistPromptPresets(customPromptPresets.filter(item=>item.id!==id));}
   function applyIntakeRecommendation(){createProvider=fallbackProvider(intakeRecommendation.provider,providerConnections);chooseCreateKind(intakeRecommendation.kind==="review"?"parallel":"single");}
@@ -988,6 +995,76 @@
   const pageBrowserItems=()=>{const pageCount=Math.max(1,Math.ceil(browserRows.length/PAGE_SIZE)),current=Math.min(page,pageCount);return browserRows.slice((current-1)*PAGE_SIZE,current*PAGE_SIZE);};
   let taskBulkMode=false;let taskBulkSelected=new Map<string,Task>();let taskBulkDeleteOpen=false;let taskBulkAcknowledged=false;let taskBulkDeleting=false;let taskBulkProgress="";
   const taskSessionKey=(task:Task)=>task.threadId?`${task.provider}:${task.threadId}`:task.id;
+  const panelModes:PanelMode[]=["project","status"];
+  let panelPrefs=readPanelPrefs();
+  const panelKey=(entry:BrowserListItem)=>entry.kind==="task"?taskSessionKey(entry.task):`collaboration:${entry.id}`;
+  function toggleFavorite(key:string){
+    const pins=panelPrefs.favorites;
+    panelPrefs={...panelPrefs,favorites:pins.includes(key)?pins.filter(id=>id!==key):[key,...pins]};
+  }
+  $: savePanelPrefs(panelPrefs);
+  function recordPanelVisit(key:string,rows:BrowserListItem[]){
+    if(!key)return;
+    const row=rows.find(entry=>panelKey(entry)===key);
+    if(!row||taskBadgeState(row.kind==="task"?row.task.status:row.collaboration.status)!=="completed")return;
+    const next=markSeen(panelPrefs,key,row.updatedAt);
+    if(next!==panelPrefs)panelPrefs=next;
+  }
+  $: recordPanelVisit(sessionPanelCurrent,sidebarRows);
+  function panelItems(rows:BrowserListItem[]){
+    return rows.map(entry=>{
+      const item=entry.kind==="task"?entry.task:entry.collaboration;
+      return {entry,key:panelKey(entry),updatedAt:entry.updatedAt,state:taskBadgeState(item.status),
+        projectId:item.projectId,project:entry.kind==="task"?projectLabel(entry.task):projectName(item.projectId)};
+    });
+  }
+  function panelGroups(rows:BrowserListItem[],prefs:typeof panelPrefs){
+    return groupPanelItems(panelItems(rows),prefs);
+  }
+  // Workspace chips: one tap switches the panel to a single workspace; "all" shows a short preview per group.
+  $: sidebarChips=workspaceChips(panelItems(sidebarRows),panelPrefs);
+  $: sidebarWorkspace=sidebarChips.some(chip=>chip.id===panelPrefs.workspace)?panelPrefs.workspace:ALL_WORKSPACES;
+  $: sidebarWorkspaceRows=sidebarWorkspace===ALL_WORKSPACES?sidebarRows:sidebarRows.filter(row=>(row.kind==="task"?row.task.projectId:row.collaboration.projectId)===sidebarWorkspace);
+  $: sidebarPreview=sidebarWorkspace===ALL_WORKSPACES&&panelPrefs.mode==="project";
+  let sessionPanelList:HTMLDivElement|undefined;
+  // "Mark all read" follows the chip in view: all workspaces, or just the selected one.
+  $: sidebarScopeItems=panelItems(sidebarWorkspaceRows);
+  $: sidebarScopeUnread=sidebarScopeItems.filter(item=>isUnread(panelPrefs,item)).length;
+  let readAllUndo:{count:number;seen:Record<string,number>;since:number}|null=null;
+  let readAllUndoTimer:ReturnType<typeof setTimeout>|undefined;
+  function markPanelScopeRead(){
+    const count=sidebarScopeUnread;
+    if(!count)return;
+    readAllUndo={count,seen:panelPrefs.seen,since:panelPrefs.since};
+    panelPrefs=markAllSeen(panelPrefs,sidebarScopeItems);
+    clearTimeout(readAllUndoTimer);
+    readAllUndoTimer=setTimeout(()=>readAllUndo=null,5000);
+  }
+  function undoPanelScopeRead(){
+    if(!readAllUndo)return;
+    panelPrefs={...panelPrefs,seen:readAllUndo.seen,since:readAllUndo.since};
+    readAllUndo=null;
+    clearTimeout(readAllUndoTimer);
+  }
+  function selectPanelWorkspace(id:string){
+    panelPrefs={...panelPrefs,workspace:id};
+    sessionPanelList?.scrollTo({top:0});
+  }
+  function togglePanelWorkspacePin(id:string){
+    const pins=panelPrefs.pinnedWorkspaces;
+    panelPrefs={...panelPrefs,pinnedWorkspaces:pins.includes(id)?pins.filter(item=>item!==id):[...pins,id]};
+  }
+  function setPanelGroupOpen(id:string,open:boolean){
+    const collapsed=panelPrefs.collapsed;
+    if(open===!collapsed.includes(id))return;
+    panelPrefs={...panelPrefs,collapsed:open?collapsed.filter(item=>item!==id):[...collapsed,id].slice(-100)};
+  }
+  const revealActiveChip=(node:HTMLElement,active:boolean)=>{
+    const reveal=(value:boolean)=>{if(value)node.scrollIntoView?.({block:"nearest",inline:"nearest"});};
+    reveal(active);
+    return {update:reveal};
+  };
+
   const canBulkDeleteTask=(task:Task)=>Boolean(task.threadId&&terminal.has(task.status)&&(!task.executionHostId||task.executionHostId==="local"));
   const taskPageSessions=()=>pageBrowserItems().filter((item):item is Extract<BrowserListItem,{kind:"task"}>=>item.kind==="task").map(item=>item.task);
   function startTaskBulkMode(){taskBulkMode=true;taskBulkSelected=new Map();error="";}
@@ -1277,7 +1354,6 @@
     }finally{deepLinkOpening=false;}
   }
   function retryTaskAfterAuth(task:Task){openCreate();createKind="single";createProvider=fallbackProvider(task.provider,providerConnections);createProject=task.projectId;if(task.workspaceId)createWorkspace=task.workspaceId;createPrompt=task.prompt??"";}
-  const uuid = () => crypto.randomUUID();
   const focusNode = (node:HTMLElement) => { node.focus(); };
   const defaultSettingsSignature=()=>JSON.stringify({globalDefaultProvider,globalCodexModel,globalCodexEffort,globalCodexTier,globalCodexWorkMode,globalCodexAutomation,globalClaudeModel,globalClaudeEffort,globalClaudeWorkMode,globalClaudeAutomation,globalCompatibleModels,globalCompatibleEfforts,globalCompatibleWorkModes,globalCompatibleAutomation,delegationSettings,globalModelSettings,allowPaidCredits,claudeSwitchModelsOnFlag,antigravityExecution});
   const displaySettingsSignature=()=>JSON.stringify({theme,palette,skin,sessionTextSize,conversationTextSize,codexAvatar,showAvatars,showSpeech,collapseCompleted,notifications,vibration,rememberLast,enterToSend,avatarAutoCollapse,avatarCollapseDelayMs,scrollAutoSwitch,immersiveScroll,hideLocalPaths,pushPreferences});
@@ -1512,9 +1588,10 @@
   function openProviderConnections(){createOpen=false;openProviderSettings(createProvider,"account");}
   function stopAuthStream(provider:ConnectionAuthProvider){authStreams[provider]?.close();delete authStreams[provider];}
   function openAuthWindow(provider:ConnectionAuthProvider){try{const popup=window.open("about:blank",`claudex-workhouse-auth-${provider}`);if(!popup)return;popup.opener=null;popup.document.title=providerName(provider);popup.document.body.textContent=$t("auth.preparingPage");authWindows[provider]=popup;}catch{/* The inline official link remains available when popups are blocked. */}}
+  function closeAuthWindow(provider:ConnectionAuthProvider){const popup=authWindows[provider];if(popup&&!popup.closed){try{popup.close();}catch{}}delete authWindows[provider];}
   function forwardAuthWindow(provider:ConnectionAuthProvider,url:string|null){const popup=authWindows[provider];if(!url||!popup||popup.closed)return;try{popup.location.replace(url);}catch{try{popup.location.href=url;}catch{}}delete authWindows[provider];}
   function syncAuthPolling(){const needed=(["codex","claude","grok","antigravity"] as const).some(provider=>Boolean(activeAuthAttempt(provider)));if(needed&&!authPollTimer)authPollTimer=setInterval(()=>void pollAuthAttempts(),1500);else if(!needed&&authPollTimer){clearInterval(authPollTimer);authPollTimer=null;}}
-  function applyAuthAttempt(provider:ConnectionAuthProvider,attempt:AuthAttempt){const previous=authAttempts[provider],newTerminal=AUTH_TERMINAL.has(attempt.state)&&(!previous||previous.attemptId!==attempt.attemptId||!AUTH_TERMINAL.has(previous.state)),stateChanged=!previous||previous.attemptId!==attempt.attemptId||previous.state!==attempt.state||previous.url!==attempt.url;authAttempts={...authAttempts,[provider]:attempt};forwardAuthWindow(provider,attempt.url);if(stateChanged&&attempt.state==="code_required")setAuthFeedback(provider,"info",$t("auth.codeRequired"));else if(attempt.state==="verifying")setAuthFeedback(provider,"info",$t("auth.verifyingBody"));if(AUTH_TERMINAL.has(attempt.state)){stopAuthStream(provider);authCodes={...authCodes,[provider]:""};if(newTerminal){if(attempt.state==="completed")setAuthFeedback(provider,"success",$t("auth.connectedSuccess",{name:providerName(provider)}));else if(attempt.state==="failed"||attempt.state==="timeout")setAuthFeedback(provider,"error",authErrorLabel(attempt.errorCategory)||$t("auth.error.unknown"));void loadProviderAccounts(true);}}syncAuthPolling();}
+  function applyAuthAttempt(provider:ConnectionAuthProvider,attempt:AuthAttempt){const previous=authAttempts[provider],newTerminal=AUTH_TERMINAL.has(attempt.state)&&(!previous||previous.attemptId!==attempt.attemptId||!AUTH_TERMINAL.has(previous.state)),stateChanged=!previous||previous.attemptId!==attempt.attemptId||previous.state!==attempt.state||previous.url!==attempt.url;authAttempts={...authAttempts,[provider]:attempt};forwardAuthWindow(provider,attempt.url);if(stateChanged&&attempt.state==="code_required")setAuthFeedback(provider,"info",$t("auth.codeRequired"));else if(attempt.state==="verifying")setAuthFeedback(provider,"info",$t("auth.verifyingBody"));if(AUTH_TERMINAL.has(attempt.state)){closeAuthWindow(provider);stopAuthStream(provider);authCodes={...authCodes,[provider]:""};if(newTerminal){if(attempt.state==="completed")setAuthFeedback(provider,"success",$t("auth.connectedSuccess",{name:providerName(provider)}));else if(attempt.state==="failed"||attempt.state==="timeout")setAuthFeedback(provider,"error",authErrorLabel(attempt.errorCategory)||$t("auth.error.unknown"));void loadProviderAccounts(true);}}syncAuthPolling();}
   async function pollAuthAttempts(){if(authPollBusy)return;authPollBusy=true;try{const data=await api("/api/provider-connections/attempts"),snapshots=(data.attempts??[]) as AuthAttempt[];for(const provider of ["codex","claude","grok","antigravity"] as const){const current=activeAuthAttempt(provider),snapshot=snapshots.find(item=>item.provider===provider);if(snapshot&&(current?.attemptId===snapshot.attemptId||!authAttempts[provider]||AUTH_TERMINAL.has(authAttempts[provider]!.state)))applyAuthAttempt(provider,snapshot);else if(current&&!snapshot){stopAuthStream(provider);const next={...authAttempts};delete next[provider];authAttempts=next;setAuthFeedback(provider,"error",$t("auth.statusDisconnected"));}}}catch{/* SSE remains the primary path; the next bounded poll retries. */}finally{authPollBusy=false;syncAuthPolling();}}
   function watchAuthAttempt(provider:ConnectionAuthProvider,attempt:AuthAttempt){
     stopAuthStream(provider);const source=new EventSource(`/api/provider-connections/${provider}/attempts/${attempt.attemptId}/events`);authStreams[provider]=source;
@@ -1522,10 +1599,10 @@
     for(const type of types)source.addEventListener(type,(message)=>{try{const event=JSON.parse((message as MessageEvent).data),previous=authAttempts[provider];if(!previous||event.attemptId!==previous.attemptId)return;applyAuthAttempt(provider,{...previous,state:event.state,url:event.url??previous.url,userCode:event.userCode??previous.userCode,codeRequired:event.type==="auth/code-required"?true:previous.codeRequired,errorCategory:event.errorCategory??previous.errorCategory});}catch{}});
     source.onerror=()=>{const current=authAttempts[provider];if(current&&!["completed","failed","cancelled","timeout"].includes(current.state))setAuthFeedback(provider,"error",$t("auth.statusDisconnected"));};
   }
-  async function startProviderLogin(provider:ConnectionAuthProvider,method:"device"|"browser"|"subscription"|"console"|"sso"|"google-oauth"|"google-cloud"){
+  async function startProviderLogin(provider:ConnectionAuthProvider,method:"device"|"browser"|"subscription"|"console"|"sso"|"setup-token"|"google-oauth"|"google-cloud"){
     if(activeAuthAttempt(provider))return;providerAuthNotice="";setAuthFeedback(provider,"info",$t("auth.startingBody"));openAuthWindow(provider);
-    try{const data=await api(`/api/provider-connections/${provider}/login`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({method})});applyAuthAttempt(provider,data.attempt);if(provider==="claude"&&data.attempt.state==="waiting"&&!data.attempt.url){const popup=authWindows[provider];if(popup&&!popup.closed)popup.close();delete authWindows[provider];}authCodes={...authCodes,[provider]:""};if(!AUTH_TERMINAL.has(data.attempt.state))watchAuthAttempt(provider,data.attempt);}
-    catch(e){const popup=authWindows[provider];if(popup&&!popup.closed)popup.close();delete authWindows[provider];const message=e instanceof Error?e.message:String(e);setAuthFeedback(provider,"error",message);void loadProviderAccounts(true);}
+    try{const data=await api(`/api/provider-connections/${provider}/login`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({method})});applyAuthAttempt(provider,data.attempt);if(!data.attempt.url&&(AUTH_TERMINAL.has(data.attempt.state)||provider==="claude"&&data.attempt.state==="waiting"))closeAuthWindow(provider);authCodes={...authCodes,[provider]:""};if(!AUTH_TERMINAL.has(data.attempt.state))watchAuthAttempt(provider,data.attempt);}
+    catch(e){closeAuthWindow(provider);const message=e instanceof Error?e.message:String(e);setAuthFeedback(provider,"error",message);void loadProviderAccounts(true);}
   }
   async function submitAuthCode(provider:"claude"|"antigravity"){
     const attempt=authAttempts[provider],code=authCodes[provider]?.trim()??"";if(!attempt?.inputNonce||!code)return;
@@ -1534,8 +1611,29 @@
   }
   async function cancelProviderLogin(provider:ConnectionAuthProvider){
     const attempt=activeAuthAttempt(provider);if(!attempt)return;
-    try{const data=await api(`/api/provider-connections/${provider}/attempts/${attempt.attemptId}/cancel`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirm:true})});authAttempts={...authAttempts,[provider]:data.attempt};stopAuthStream(provider);authCodes={...authCodes,[provider]:""};const next={...authFeedback};delete next[provider];authFeedback=next;void loadProviderAccounts(true);}
+    try{const data=await api(`/api/provider-connections/${provider}/attempts/${attempt.attemptId}/cancel`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirm:true})});closeAuthWindow(provider);authAttempts={...authAttempts,[provider]:data.attempt};stopAuthStream(provider);authCodes={...authCodes,[provider]:""};const next={...authFeedback};delete next[provider];authFeedback=next;void loadProviderAccounts(true);}
     catch(e){setAuthFeedback(provider,"error",e instanceof Error?e.message:String(e));}
+  }
+  // Long-lived Claude token actions on the account tab. Responses carry the
+  // refreshed account with a masked token only.
+  type ClaudeTokenAction={type:"verify"}|{type:"delete"}|{type:"preference";value:"token"|"login"}|{type:"issued-at";value:string|null};
+  let claudeTokenBusy=false;
+  $: claudeTokenNotice=providerAccounts.find(item=>item.provider==="claude")?.claudeToken;
+  async function claudeTokenAction(action:ClaudeTokenAction){
+    if(claudeTokenBusy)return;
+    if(action.type==="delete"&&!confirm($t("claudeToken.deleteConfirm")))return;
+    claudeTokenBusy=true;
+    try{
+      const base="/api/provider-connections/claude";
+      const data=action.type==="verify"?await api(`${base}/long-lived-token/verify`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({})})
+        :action.type==="delete"?await api(`${base}/long-lived-token/delete`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirm:true})})
+        :action.type==="preference"?await api(`${base}/credential-preference`,{method:"PUT",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({preference:action.value})})
+        :await api(`${base}/long-lived-token/issued-at`,{method:"PUT",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({issuedAt:action.value})});
+      if(data?.account)providerAccounts=providerAccounts.map(item=>item.provider==="claude"?data.account:item);
+      if(action.type==="verify")setAuthFeedback("claude",data?.outcome==="ok"?"success":"error",data?.outcome==="ok"?$t("claudeToken.verifyOk"):authErrorLabel(data?.outcome==="invalid"?"token_invalid_bearer":"token_verification_failed"));
+      else if(action.type==="delete")setAuthFeedback("claude","success",$t("claudeToken.deleted"));
+    }catch(e){setAuthFeedback("claude","error",e instanceof Error?e.message:String(e));}
+    finally{claudeTokenBusy=false;}
   }
   async function logoutProvider(provider:ConnectionAuthProvider){
     const name=providerName(provider);if(!confirm($t("auth.logoutConfirm",{name,warning:$t(provider==="codex"?"auth.logoutCodexWarning":provider==="antigravity"?"auth.logoutAntigravityWarning":"auth.logoutClaudeWarning")})))return;providerAuthNotice="";
@@ -1602,7 +1700,12 @@
   const taskRefresh=createProviderRefreshCoordinator();
   const taskSnapshotRevisions:Record<"all"|ProviderId,number|null>={all:null,codex:null,claude:null,grok:null,antigravity:null,deepseek:null,ollama:null};
   const avatarRefreshRunning:Record<ProviderId,boolean>={codex:false,claude:false,grok:false,antigravity:false,deepseek:false,ollama:false};
-  async function refreshTaskSnapshot(caller:string){
+  let snapshotRequest:Promise<void>|null=null;
+  function refreshTaskSnapshot(caller:string){
+    if(!snapshotRequest)snapshotRequest=loadTaskSnapshot(caller).finally(()=>{snapshotRequest=null;});
+    return snapshotRequest;
+  }
+  async function loadTaskSnapshot(caller:string){
     const refreshProviders:ProviderId[]=["codex","claude","grok","antigravity","deepseek","ollama"],taskGeneration=taskRefresh.reserve(refreshProviders);
     const params=new URLSearchParams({snapshot:"true"});
     if(taskSnapshotRevisions.all!==null)params.set("revision",String(taskSnapshotRevisions.all));
@@ -1630,6 +1733,7 @@
           region("collaborations",api(collaborationListVersion?`/api/collaborations?version=${collaborationListVersion}`:"/api/collaborations",{}, {caller:"App.refresh.collaborations"}),applyCollaborationList),
           region("conversation documents",api("/api/conversation-documents",{}, {caller:"App.refresh.conversationDocuments"}),documentData=>conversationDocuments=documentData.documents??conversationDocuments),
           region("quota reservations",loadQuotaReservations(),()=>{}),
+          region("managed schedules",loadManagedSchedules(),()=>{}),
           region("workspaces",loadWorkspaceCatalog(),workspaceData=>applyWorkspaceCatalog(workspaceData))
         ]);
       }else{
@@ -1642,7 +1746,8 @@
           region("workspaces",loadWorkspaceCatalog(),workspaceData=>applyWorkspaceCatalog(workspaceData)),
           region("collaborations",api(collaborationListVersion?`/api/collaborations?version=${collaborationListVersion}`:"/api/collaborations",{}, {caller:"App.initialLoad.collaborations"}),applyCollaborationList),
           region("conversation documents",api("/api/conversation-documents",{}, {caller:"App.initialLoad.conversationDocuments"}),documentData=>conversationDocuments=documentData.documents??conversationDocuments),
-          region("quota reservations",loadQuotaReservations(),()=>{})
+          region("quota reservations",loadQuotaReservations(),()=>{}),
+          region("managed schedules",loadManagedSchedules(),()=>{})
         ]);
         syncCreateWorkspace();
       }
@@ -1731,16 +1836,54 @@
     // second. Keep that stream alive briefly so live-only commentary and hooks
     // can drain before the terminal history snapshot replaces the view.
     if(terminalFromLive)stopLive();else scheduleTerminalDrainStop(next.id);
-    if(wasActive){if(vibration&&navigator.vibrate)navigator.vibrate(next.status==="completed"?[80]:[100,80,100]);if(notifications&&"Notification" in window&&Notification.permission==="granted"&&document.visibilityState!=="visible")new Notification(selected.title,{body:$t(next.status==="completed"?"notification.taskCompleted":"notification.checkTask")});}
+    if(wasActive){if(vibration&&navigator.vibrate)navigator.vibrate(next.status==="completed"?[80]:[100,80,100]);if(notifications&&document.visibilityState!=="visible")showTaskNotification({title:selected.title,body:$t(next.status==="completed"?"notification.taskCompleted":"notification.checkTask"),kind:next.status==="completed"?"completed":"failed",taskId:selected.id,provider:selected.provider});}
     if(reloadTerminalEvents)void loadThreadEvents(selected,true,true);
+  }
+  function syncSelectedCompletion(current:Task|null,rows:Task[]){
+    if(!current?.owned||!active.has(current.status))return;
+    const row=rows.find(item=>item.id===current.id&&item.provider===current.provider);
+    if(row&&terminalSnapshot(current,row))applySelectedSnapshot({...current,status:row.status,updatedAt:row.updatedAt});
+  }
+  $: syncSelectedCompletion(selected,tasks);
+  // Server-side liveness for the open running task: worker output, workspace
+  // file changes and whether the worker process still exists. A lost process
+  // is reconciled at once instead of waiting for the next list poll.
+  let selectedActivity:ServerTaskActivity|null=null,activityTimer:ReturnType<typeof setInterval>|null=null,activityKey="";
+  async function pollSelectedActivity(){
+    const current=selected;if(!current?.owned||!active.has(current.status)||document.visibilityState!=="visible")return;
+    try{
+      const data=await api(`/api/tasks/${current.provider}/${encodeURIComponent(current.id)}/activity`) as ServerTaskActivity;
+      if(selected?.id!==current.id)return;
+      selectedActivity=data;
+      if(data?.abnormalExit&&selected&&active.has(selected.status))void reconcileSelectedStatus();
+    }catch{}
+  }
+  $: {
+    const key=selected?.owned&&active.has(selected.status)?`${selected.provider}:${selected.id}`:"";
+    if(key!==activityKey){
+      activityKey=key;
+      if(activityTimer){clearInterval(activityTimer);activityTimer=null;}
+      if(selectedActivity&&selectedActivity.taskId!==selected?.id)selectedActivity=null;
+      if(key){void pollSelectedActivity();activityTimer=setInterval(()=>void pollSelectedActivity(),ACTIVITY_POLL_MS);}
+    }
+  }
+  onDestroy(()=>{if(activityTimer)clearInterval(activityTimer);});
+  $: selectedActivityAt=selected?latestActivityMs(selected.updatedAt,selectedActivity?.taskId===selected.id?selectedActivity.lastActivityAt:undefined):undefined;
+  $: selectedAbnormalExit=Boolean(selected&&(selected.metadata?.interruptionCause==="worker-process-lost"||(selectedActivity?.taskId===selected.id&&selectedActivity.abnormalExit)));
+  function confirmStopSelected(){
+    const recent=stopNeedsActiveConfirmation(latestActivityMs(selectedActivityAt,lastEventMs(events)));
+    return confirm($t(recent?"task.stopActiveConfirm":"task.stopOnlyConfirm"))&&action("stop");
   }
   async function reconcileSelectedStatus(){
     const current=selected;if(!current?.owned||!active.has(current.status))return;
-    try{const data=await api(`/api/tasks/${current.provider}/${encodeURIComponent(current.id)}`);if(selected?.id===current.id&&data?.task)applySelectedSnapshot(data.task);}catch{}
+    try{const data=await api(`/api/tasks/${current.provider}/${encodeURIComponent(current.id)}`);if(selected?.id===current.id&&data?.task&&canApplySnapshotStatus(selected.status,data.task.status))applySelectedSnapshot(data.task);}catch{}
   }
   function receiveLive(event:AgentEvent){if(event.eventId&&liveIds.has(event.eventId))return;if(event.eventId){liveIds.add(event.eventId);if(liveIds.size>2000)liveIds.delete(liveIds.values().next().value!);}lastLiveSequence=Math.max(lastLiveSequence,event.sequence??0);deltaQueue.push(event);if(!deltaTimer)deltaTimer=setTimeout(flushLive,100);if(event.terminal&&selected){const status=event.type==="task_completed"?"completed":event.type==="task_stopped"?"stopped":"failed";applySelectedSnapshot({...selected,status,updatedAt:new Date().toISOString()},true,true);}}
   function stopLive(){if(terminalDrainTimer){clearTimeout(terminalDrainTimer);terminalDrainTimer=null;}liveScope++;liveUnsubscribe?.();liveUnsubscribe=null;}
-  function startLive(){stopLive();if(!selected?.owned){liveStatus="History";return;}if(!active.has(selected.status)||document.visibilityState!=="visible"){liveStatus=active.has(selected.status)?"Delayed":"History";return;}liveStatus="Delayed";const taskId=selected.id,provider=selected.provider,scope=liveScope,current=()=>liveScope===scope&&selected?.id===taskId;liveUnsubscribe=subscribeTaskLiveness({provider,taskId,after:lastLiveSequence,onChange:()=>{},onStatus:(status)=>{if(current())liveStatus=status==="live"?"Live":"Delayed";},onEvent:(event)=>{if(current())receiveLive(event);},onResync:()=>{if(!current())return;liveStatus="Delayed";if(selected)void loadThreadEvents(selected,true,true);void reconcileSelectedStatus();}});}
+  function startLive(){stopLive();if(!selected?.owned){liveStatus="History";return;}if(!active.has(selected.status)||document.visibilityState!=="visible"){liveStatus=active.has(selected.status)?"Delayed":"History";return;}liveStatus="Delayed";const taskId=selected.id,provider=selected.provider,scope=liveScope,current=()=>liveScope===scope&&selected?.id===taskId;const unsubscribe=subscribeTaskLiveness({provider,taskId,after:lastLiveSequence,onChange:()=>{},onStatus:(status)=>{if(current())liveStatus=status==="live"?"Live":"Delayed";},onEvent:(event)=>{if(current())receiveLive(event);},onResync:()=>{if(!current())return;liveStatus="Delayed";if(selected)void loadThreadEvents(selected,true,true);void reconcileSelectedStatus();}});
+    // Buffered replay can finish this task synchronously during subscription.
+    if(current())liveUnsubscribe=unsubscribe;else unsubscribe();
+  }
   let taskOpenGeneration=0;
   async function openTask(task:Task,exact=false) {
     if(globalOpen&&!closeGlobalSettings())return;
@@ -1795,8 +1938,13 @@
   function relatedWorkspaceSessions(workspaceId:string){const byThread=new Map<string,Task>();for(const task of tasks.filter(item=>item.workspaceId===workspaceId)){const key=task.threadId?`${task.provider}:${task.threadId}`:task.id,current=byThread.get(key);if(!current||task.updatedAt>current.updatedAt)byThread.set(key,task);}return[...byThread.values()].sort((left,right)=>right.updatedAt.localeCompare(left.updatedAt)).slice(0,30);}
   async function loadEmbeddedApps(){try{embeddedApps=normalizeEmbeddedApps(await api("/api/embedded-apps",{},{caller:"App.embeddedApps"}));}catch{embeddedApps=[];}}
   function openEmbeddedApp(app:EmbeddedAppInfo){if(embeddedApp?.id===app.id)return;workspaceViewer=null;workspaceViewerLayout={layout:"window",reversed:false};embeddedApp=app;}
-  function openWorkspaceFiles(workspace:Workspace,initialFile?:WorkspaceViewerContext["initialFile"],sourceTaskId?:string|null,initialEdit=false){embeddedApp=null;workspaceViewerLayout={layout:"window",reversed:false};workspaceViewer={workspace,initialFile,sourceTaskId,initialEdit};}
-  async function openConversationFile(file:{path:string;pathBase:"workspace"|"task-cwd";sourceTaskId?:string;workspaceId?:string;line?:number;initialEdit?:boolean}){
+  function openWorkspaceFiles(workspace:Workspace,initialFile?:WorkspaceViewerContext["initialFile"],sourceTaskId?:string|null,initialEdit=false,review=false){
+    if(viewerInstance&&!viewerInstance.allowReplacement())return;
+    embeddedApp=null;
+    workspaceViewerLayout={layout:"window",reversed:false};
+    workspaceViewer={workspace,initialFile,sourceTaskId,initialEdit,review};
+  }
+  async function openConversationFile(file:{path:string;pathBase:"workspace"|"task-cwd";sourceTaskId?:string;workspaceId?:string;line?:number;initialEdit?:boolean;review?:boolean}){
     const workspaceId=file.workspaceId??selected?.workspaceId,sourceTaskId=file.sourceTaskId??selected?.id;
     if(!workspaceId)return;
     try{
@@ -1804,7 +1952,7 @@
       if(resolved.reloaded)applyWorkspaceCatalog(resolved.catalog);
       if(!resolved.workspace){error=$t("workspace.notFound");return;}
       error="";
-      openWorkspaceFiles(resolved.workspace,{path:file.path,pathBase:file.pathBase,...(sourceTaskId?{sourceTaskId}:{}),...(file.line?{line:file.line}:{})},sourceTaskId??null,file.initialEdit??true);
+      openWorkspaceFiles(resolved.workspace,{path:file.path,pathBase:file.pathBase,...(sourceTaskId?{sourceTaskId}:{}),...(file.line?{line:file.line}:{})},sourceTaskId??null,file.initialEdit??true,file.review);
     }catch(value){error=value instanceof Error?value.message:String(value);}
   }
   function openViewerSession(reference:{id:string}){const task=tasks.find(item=>item.id===reference.id);if(task)void openTask(task);else error=$t("session.notFoundInTasks",{provider:"Agent"});}
@@ -2025,20 +2173,26 @@
   function submitCreateKey(event:KeyboardEvent){const permission=createPermissionFor(createProvider),reviewDanger=(createKind==="parallel"||createKind==="review")&&reviewFullAutoSelected();const modifierEnter=event.key==="Enter"&&(event.metaKey||event.ctrlKey)&&!event.altKey&&!event.isComposing;if(!(modifierEnter||shouldSubmitOnEnter(event,enterToSend))||sending||!createPrompt.trim()||createConnectionBlocked||(createKind==="single"&&permission===":danger-full-access"&&!dangerConfirmed)||(reviewDanger&&!dangerConfirmed))return;event.preventDefault();void createTask();}
   async function action(kind:"message"|"fork"|"stop",retryPrompt?:string) {
     if(!selected||sending)return;
+    const taskId=selected.id,generation=taskOpenGeneration,draft=followup,files=msgAttachments;
+    const clearSentDraft=()=>{if(retryPrompt===undefined){if(followup===draft)followup="";if(msgAttachments===files)msgAttachments=[];}};
     sending=true;followupStarting=kind==="message";
     try {
       const suffix=kind==="message"?"messages":kind;
       const sent=retryPrompt??withAttachments(followup,msgAttachments);
       const body=kind==="message"?JSON.stringify({prompt:sent}):JSON.stringify({});
       const data=await api(`/api/tasks/${selected.provider}/${encodeURIComponent(selected.id)}/${suffix}`,{method:"POST",headers:{"Idempotency-Key":uuid()},body});
+      if(taskOpenGeneration!==generation||selected?.id!==taskId){
+        if(data.task)taskState.upsert(data.task);
+        return;
+      }
       if(kind==="message"&&data.queued){
         // A turn started between the polled snapshot and this request, so the
         // server queued the message instead of opening a second process on the
         // session. The queue panel owns it now; no optimistic request card.
-        if(retryPrompt===undefined){followup="";msgAttachments=[];}await queuedTaskStarted(data.task);
+        clearSentDraft();await queuedTaskStarted(data.task);
       }else if(kind==="message"){
         // Same session: keep the transcript, append the new user turn, stream the new worker.
-        flushLive();stopLive();discardLive();const next={...data.task,metadata:{...selected.metadata,...data.task.metadata}};taskState.upsert(next);selected=next;if(retryPrompt===undefined){followup="";msgAttachments=[];}
+        flushLive();stopLive();discardLive();const next={...data.task,metadata:{...selected.metadata,...data.task.metadata}};taskState.upsert(next);selected=next;clearSentDraft();
         lastLiveSequence=0;
         // Stamp the optimistic request with the turn it belongs to. An anonymous
         // copy cannot be paired with the same row in the server snapshot, so the
@@ -2046,7 +2200,7 @@
         events=[...events,{type:"message",content:sent,timestamp:next.createdAt,taskId:next.id,metadata:{role:"user",section:"request"}} as AgentEvent];
         startLive();
       }else if(kind==="fork"){taskState.upsert(data.task);selected=data.task;events=[];await loadThreadEvents(data.task,true);}
-      else{selected=data.task;taskState.upsert(data.task);await loadThreadEvents(data.task,true);}
+      else{applySelectedSnapshot(data.task);}
     } catch(e) { error=e instanceof Error?e.message:String(e); }
     finally { sending=false;followupStarting=false; }
   }
@@ -2076,7 +2230,8 @@
   }
   async function queueFollowup(){
     if(!selected?.threadId||sending||(!followup.trim()&&!msgAttachments.length))return;
-    sending=true;try{const sent=withAttachments(followup,msgAttachments);if(await messageQueueRef?.enqueue(sent)){followup="";msgAttachments=[];}}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}
+    const draft=followup,files=msgAttachments,threadId=selected.threadId;
+    sending=true;try{const sent=withAttachments(draft,files);if(await messageQueueRef?.enqueue(sent)&&selected?.threadId===threadId){if(followup===draft)followup="";if(msgAttachments===files)msgAttachments=[];}}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}
   }
   async function queuedTaskStarted(task:Task){
     if(!selected||task.threadId!==selected.threadId||task.provider!==selected.provider||task.id===selected.id)return;
@@ -2224,7 +2379,7 @@
         await loadClaudeModelCatalog();
       })();
       const timer=setInterval(()=>{if(document.visibilityState==="visible")refreshVisibleTaskLists();},30000);
-      const statusTimer=setInterval(()=>{if(document.visibilityState!=="visible")return;void refreshTaskSnapshot("App.statusDelta");if(selected)void reconcileSelectedStatus();},10000);
+      const statusTimer=setInterval(()=>{if(document.visibilityState!=="visible")return;if(!refreshRunning)void refreshTaskSnapshot("App.statusDelta").catch(()=>{});if(selected)void reconcileSelectedStatus();},10000);
       const presenceTimer=setInterval(()=>void sendPresence(),30000);
       const visibility=()=>{void sendPresence();if(document.visibilityState==="hidden")stopLive();else{refreshVisibleTaskLists();void loadPromptPresetSettings();if(quotaNeedsRetry(quota)||quotaIsStale(quota))void loadQuota();if(selected){startLive();void reconcileSelectedStatus();}}};
       document.addEventListener("visibilitychange",visibility);
@@ -2307,7 +2462,7 @@
         {/if}
         <button type="button" class="auth-cancel" onclick={()=>cancelProviderLogin(provider)}>{$t("auth.cancelLogin")}</button>
       </div>
-    {:else if account?.state==="disconnected"}
+    {:else if account?.state==="disconnected"||account?.reloginRequired}
       <p class="inline-auth-help">{$t("auth.inlineBody")}</p>
       <div class="provider-auth-actions">
         {#if provider==="codex"}<button type="button" onclick={()=>startProviderLogin("codex","device")}>{$t("auth.connectCodex")}</button><button type="button" onclick={()=>startProviderLogin("codex","browser")}>{$t("auth.browserLogin")}</button>
@@ -2317,6 +2472,37 @@
       </div>
     {:else}<p class="inline-auth-ready">{$t("auth.readyToCreate")}</p>{/if}
   </section>
+{/snippet}
+
+{#snippet managedScheduleList()}
+    {#if managedSchedules.length}
+      <details class="quota-reservation-list" aria-label={$t("managedSchedule.list")}>
+        <summary>
+          <CalendarClock size={16} aria-hidden="true"/>
+          {$t("managedSchedule.list")} ({managedSchedules.length})
+          {#if managedSchedules.some(item=>item.status==="failed")}
+            <span>{$t("managedSchedule.status.failed")}</span>
+          {/if}
+          <ChevronDown size={16} aria-hidden="true"/>
+        </summary>
+        <div class="managed-schedule-cards">
+        {#each managedSchedules as item (item.id)}
+          <article id={`managed-schedule-${item.id}`} class="quota-reservation-card" class:failed={item.status==="failed"}>
+            <header><CalendarClock size={14} aria-hidden="true"/><span class="engine {item.provider}">{providerDisplayName(item.provider)}</span><strong title={item.promptPreview}>{item.title||item.promptPreview||$t("task.untitled")}</strong><span class="reservation-status">{$t(`managedSchedule.status.${item.status}`)}</span></header>
+            <div class="reservation-meta">
+              <span>{$t("managedSchedule.startAt")}: {formatDateTime(item.startAt,$locale)}</span>
+              {#if item.model}<span>{item.model}</span>{/if}
+              <span>{workspaces.find(workspace=>workspace.id===item.workspaceId)?.displayName??item.workspaceId}</span>
+              {#if tasks.some(row=>row.id===item.sourceTaskId)}<button type="button" class="managed-schedule-source" onclick={()=>openManagedScheduleSource(item)}>{$t("managedSchedule.requestedBy")}: {item.sourceTitle||$t("task.untitled")}</button>{:else if item.sourceTitle}<span>{$t("managedSchedule.requestedBy")}: {item.sourceTitle}</span>{/if}
+            </div>
+            {#if item.error}<p>{item.error}</p>{/if}
+            {#if item.status==="scheduled"}<footer><button type="button" disabled={managedScheduleBusy===item.id} onclick={()=>managedScheduleAction(item,"start-now")}>{$t("managedSchedule.startNow")}</button><button type="button" disabled={managedScheduleBusy===item.id} onclick={()=>managedScheduleAction(item,"cancel")}>{$t("managedSchedule.cancel")}</button></footer>{/if}
+            {#if item.status==="failed"}<footer><button type="button" disabled={managedScheduleBusy===item.id} onclick={()=>managedScheduleAction(item,"start-now")}>{$t("managedSchedule.retry")}</button><button type="button" disabled={managedScheduleBusy===item.id} onclick={()=>managedScheduleAction(item,"cancel")}>{$t("managedSchedule.dismiss")}</button></footer>{/if}
+          </article>
+        {/each}
+        </div>
+      </details>
+    {/if}
 {/snippet}
 
 {#snippet browserShell()}
@@ -2342,6 +2528,7 @@
           </article>
         {/each}
       </div>
+    {@render managedScheduleList()}
     {#if collaborationBoardOpen}
       <CollaborationBoardPage {api} {workspaces} executionConfig={collaborationBoardExecutionConfig()} sessionCandidates={collaborationBoardSessionCandidates()} initialCardId={collaborationBoardInitialCardId} onclose={openOverview} oncardschange={(ids)=>collaborationBoardCardIds=new Set(ids)} onaction={()=>refreshTaskSnapshot("App.collaborationBoardAction")} onopensession={(kind,id)=>kind==="task"?tasks.find(task=>task.id===id)&&openTask(tasks.find(task=>task.id===id)!):openCollaboration(id)}/>
     {:else if overviewOpen}
@@ -2353,6 +2540,13 @@
       {@const overviewDirty=workspaces.reduce((count,item)=>count+(item.lastGitStatus?.changedFiles?.length??0),0)}
       {@const overviewOnline=hosts.filter(item=>item.status==="online"||item.status==="connected").length}
       <main class="overview-page home-page" aria-label={$t("nav.home")}>
+        {#if claudeTokenNotice&&tokenNeedsAttention(claudeTokenNotice)}
+          <div class="token-expiry-banner" class:urgent={claudeTokenNotice.invalid||claudeTokenNotice.level==="expired"||claudeTokenNotice.level==="warn"} role="status">
+            <KeyRound size={15}/>
+            <span>{claudeTokenNotice.invalid?$t("claudeToken.bannerInvalid"):claudeTokenNotice.level==="expired"?$t("claudeToken.bannerExpired"):$t("claudeToken.bannerSoon",{date:tokenDate(claudeTokenNotice.expiresAt),dday:tokenDdayLabel(claudeTokenNotice.daysLeft)})}</span>
+            <Button size="sm" onclick={()=>openProviderSettings("claude","account")}>{$t("claudeToken.bannerAction")}</Button>
+          </div>
+        {/if}
         <div class="home-kpis">
           <button type="button" class="home-kpi" onclick={()=>{openSessions();selectViewTab("active");}}><strong>{overviewRunning.length}</strong><span>{$t("home.kpi.running")}</span></button>
           <button type="button" class="home-kpi" class:warn={overviewWaiting.length>0} onclick={()=>{openSessions();selectViewTab("waiting");}}><strong>{overviewWaiting.length}</strong><span>{$t("home.needsAttention")}</span></button>
@@ -2628,6 +2822,22 @@
   </Menu>
 {/snippet}
 
+{#snippet sessionPanelRow(row:{entry:BrowserListItem;key:string;state:BadgeState;favorite:boolean;unread:boolean})}
+          {@const {entry,key,state,favorite,unread}=row}
+          {@const pinLabel=$t(favorite?"panel.unpin":"panel.pin")}
+          <div class="panel-entry">
+          <button type="button" class="session-panel-row" class:current={key===sessionPanelCurrent} aria-current={key===sessionPanelCurrent?"page":undefined} onclick={()=>void openFromSessionPanel(entry)}>
+            <i class="session-panel-dot tone-{BADGE_TONE[state]}" class:running={state==="running"} class:unread class:seen={state==="completed"&&!unread} role="img" aria-label={unread?$t("panel.unread"):$t(badgeLabelKey(state))} title={unread?$t("panel.unread"):$t(badgeLabelKey(state))}></i>
+            <span class="session-panel-copy">
+              <span class="session-panel-title"><strong>{entry.kind==="task"?entry.task.title||$t("task.untitled"):entry.collaboration.title}</strong><small>{ago(entry.updatedAt)}</small></span>
+              <small class="session-panel-meta">{#if entry.kind==="task"}<span class="engine {entry.task.provider}">{providerDisplayName(entry.task.provider)}</span><span class="session-panel-model">{sessionPanelModel(entry.task)}</span>{:else}{collaborationModeLabel(entry.collaboration)}{/if}</small>
+              {#if unread||state!=="completed"}<small class="panel-status" class:unread class:failure={state==="failed"}>{unread?$t("panel.unread"):$t(badgeLabelKey(state))}</small>{/if}
+            </span>
+          </button>
+          <button type="button" class="panel-star" aria-pressed={favorite} aria-label={pinLabel} title={pinLabel} onclick={()=>toggleFavorite(key)}><Star size={15} fill={favorite?"currentColor":"none"}/></button>
+          </div>
+{/snippet}
+
 {#snippet sessionPanel()}
   <aside class="session-panel" aria-label={$t("session.panelLabel")}>
     <div class="session-panel-head">
@@ -2645,21 +2855,56 @@
         <div class="session-panel-applied"><span>{$t("sessions.appliedCount",{count:sidebarFilterCount})}</span><button type="button" onclick={resetSessionList}>{$t("sessions.resetApplied")}</button></div>
       {/if}
     </div>
-    <div class="session-panel-list">
+    <div class="panel-switch-row">
+      <div class="panel-switch">
+        {#each panelModes as mode}
+          <button type="button" aria-pressed={panelPrefs.mode===mode} onclick={()=>panelPrefs={...panelPrefs,mode}}>{$t(mode==="project"?"panel.project":"panel.status")}</button>
+        {/each}
+      </div>
+      {#if sidebarScopeUnread}
+        {@const readAllLabel=$t("panel.markAllRead",{count:sidebarScopeUnread})}
+        <button type="button" class="panel-read-all" aria-label={readAllLabel} title={readAllLabel} onclick={markPanelScopeRead}><CheckCheck size={15}/><b>{sidebarScopeUnread}</b></button>
+      {/if}
+    </div>
+    {#if readAllUndo}
+      <div class="panel-read-undo" role="status"><span>{$t("panel.markedRead",{count:readAllUndo.count})}</span><button type="button" onclick={undoPanelScopeRead}>{$t("panel.undo")}</button></div>
+    {/if}
+    {#if sidebarChips.length>1}
+      <div class="workspace-chips" role="toolbar" aria-label={$t("panel.workspaces")}>
+        <button type="button" class="workspace-chip" class:active={sidebarWorkspace===ALL_WORKSPACES} aria-pressed={sidebarWorkspace===ALL_WORKSPACES} use:revealActiveChip={sidebarWorkspace===ALL_WORKSPACES} onclick={()=>selectPanelWorkspace(ALL_WORKSPACES)}>{$t("panel.allWorkspaces")}</button>
+        {#each sidebarChips as chip (chip.id)}
+          {@const active=sidebarWorkspace===chip.id}
+          {@const pinLabel=$t(chip.pinned?"panel.unpinWorkspace":"panel.pinWorkspace")}
+          <span class="workspace-chip" class:active use:revealActiveChip={active}>
+            <button type="button" class="workspace-chip-main" aria-pressed={active} title={chip.project} onclick={()=>selectPanelWorkspace(chip.id)}>
+              {#if chip.running}<i class="workspace-chip-run" role="img" aria-label={$t(badgeLabelKey("running"))}></i>{/if}
+              {#if chip.pinned&&!active}<Pin size={11}/>{/if}
+              <span class="workspace-chip-name">{chip.project}</span>
+              {#if chip.unread}<b class="panel-group-unread" aria-label={`${$t("panel.unread")} ${chip.unread}`}>{chip.unread}</b>{/if}
+            </button>
+            {#if active}<button type="button" class="workspace-chip-pin" aria-pressed={chip.pinned} aria-label={pinLabel} title={pinLabel} onclick={()=>togglePanelWorkspacePin(chip.id)}><Pin size={12} fill={chip.pinned?"currentColor":"none"}/></button>{/if}
+          </span>
+        {/each}
+      </div>
+    {/if}
+    <div class="session-panel-list" bind:this={sessionPanelList}>
       {#if !sidebarRows.length}<SessionListState {loading} onreset={resetSessionList}/>
       {:else}
-        {#each sidebarRows.slice(0,SESSION_PANEL_ROW_LIMIT) as entry (`${entry.kind}:${entry.id}`)}
-          {@const state=taskBadgeState(entry.kind==="task"?entry.task.status:entry.collaboration.status)}
-          {@const key=entry.kind==="task"?taskSessionKey(entry.task):`collaboration:${entry.id}`}
-          <button type="button" class="session-panel-row" class:current={key===sessionPanelCurrent} aria-current={key===sessionPanelCurrent?"page":undefined} onclick={()=>void openFromSessionPanel(entry)}>
-            <i class="session-panel-dot tone-{BADGE_TONE[state]}" class:running={state==="running"} role="img" aria-label={$t(badgeLabelKey(state))} title={$t(badgeLabelKey(state))}></i>
-            <span class="session-panel-copy">
-              <span class="session-panel-title"><strong>{entry.kind==="task"?entry.task.title||$t("task.untitled"):entry.collaboration.title}</strong><small>{ago(entry.updatedAt)}</small></span>
-              <small class="session-panel-meta">{#if entry.kind==="task"}<span class="engine {entry.task.provider}">{providerDisplayName(entry.task.provider)}</span><span class="session-panel-model">{sessionPanelModel(entry.task)}</span>{:else}{collaborationModeLabel(entry.collaboration)}{/if}</small>
-            </span>
-          </button>
+        {@const pinFirst=(rows:BrowserListItem[])=>panelPrefs.favorites.length?[...rows.filter(row=>panelPrefs.favorites.includes(panelKey(row))),...rows.filter(row=>!panelPrefs.favorites.includes(panelKey(row)))]:rows}
+        {@const visibleRows=sidebarPreview?pinFirst(sidebarRows):pinFirst(sidebarWorkspaceRows).slice(0,SESSION_PANEL_ROW_LIMIT)}
+        {#each panelGroups(visibleRows,panelPrefs) as group (group.id)}
+          {@const shown=sidebarPreview&&group.id!=="favorites"?previewRows(group.rows):group.rows}
+          {#if !sidebarPreview&&panelPrefs.mode==="project"&&group.id!=="favorites"}
+            {#each shown as row (`${row.entry.kind}:${row.entry.id}`)}{@render sessionPanelRow(row)}{/each}
+          {:else}
+          <details class="panel-group" open={!panelPrefs.collapsed.includes(group.id)} ontoggle={(event)=>setPanelGroupOpen(group.id,event.currentTarget.open)}>
+            <summary><ChevronRight size={14}/><span>{group.id==="favorites"?$t("panel.favorites"):group.status?$t(badgeLabelKey(group.status)):group.project}</span>{#if group.rows.some(row=>row.unread)}{@const unreadCount=group.rows.filter(row=>row.unread).length}<b class="panel-group-unread" title={$t("panel.unread")} aria-label={`${$t("panel.unread")} ${unreadCount}`}>{unreadCount}</b>{/if}<small>{group.rows.length}</small></summary>
+            {#each shown as row (`${row.entry.kind}:${row.entry.id}`)}{@render sessionPanelRow(row)}{/each}
+            {#if shown.length<group.rows.length}<button type="button" class="panel-group-more" onclick={()=>selectPanelWorkspace(group.id.slice("project:".length))}>{$t("panel.showMore",{count:group.rows.length-shown.length})}</button>{/if}
+          </details>
+          {/if}
         {/each}
-        {#if sidebarRows.length>SESSION_PANEL_ROW_LIMIT}<button type="button" class="ui-btn ui-btn-ghost ui-btn-sm session-panel-more" onclick={openSessions}>{$t("session.panelShowAll",{count:sidebarRows.length})}</button>{/if}
+        {#if !sidebarPreview&&sidebarWorkspaceRows.length>SESSION_PANEL_ROW_LIMIT}<button type="button" class="ui-btn ui-btn-ghost ui-btn-sm session-panel-more" onclick={openSessions}>{$t("session.panelShowAll",{count:sidebarRows.length})}</button>{/if}
       {/if}
     </div>
   </aside>
@@ -2705,11 +2950,11 @@
       {/if}
       {#if !followupStarting}<TaskOutcomeSummary {api} task={selected} events={visibleConversationEvents} mobileCollapsible={canContinue()&&selected.owned} mobileExpanded={outcomeMobileExpanded} mobileDismissed={outcomeMobileDismissed} hideOnWide onclose={()=>{outcomeMobileExpanded=false;outcomeMobileDismissed=true;}}/>{/if}
       {#if outcomeDesktopOpen&&selectedOutcomeAvailable}<div class="outcome-in-place"><TaskOutcomeSummary {api} task={selected} events={visibleConversationEvents} onclose={()=>outcomeDesktopOpen=false}/></div>{/if}
-      {#key selected.threadId??selected.id}<Conversation taskFailed={selected?.status==="failed"} provider={selected.provider} providerModel={selected.effectiveModel??selected.requestedModel??selected.metadata?.model??null} events={visibleConversationEvents} request={selected.prompt} requestTimestamp={selected.createdAt} responseTimestamp={selected.updatedAt} busy={followupStarting||active.has(selected.status) && liveStatus!=="History"} liveMode={followupStarting?"Delayed":liveStatus} rootThreadId={selected.provider==="codex"?selected.threadId??null:null} providerQuota={quota?.[selected.provider]??null} persistedOutputUsage={selected.metadata?.outputUsage} {scrollAutoSwitch} onScrollDirection={handleConversationScroll} onRevealChrome={revealChrome} onScrollActivity={handleScrollActivity} runningHistoryVisible={Boolean(selected.provider==="claude"&&active.has(selected.status)&&selected.threadId)} runningHistoryExpanded={showRunningHistory} ontogglerunninghistory={()=>setShowRunningHistory(!showRunningHistory)} {transcriptTruncated} {transcriptHistoryLoading} transcriptCanLoadMore={transcriptTurns<24} onloadoutput={loadTranscriptOutput} onloadtranscripthistory={loadEarlierTranscript} workspaceId={selected.workspaceId??null} workspacePath={conversationWorkspacePath(selected)} executionHostId={selected.executionHostId??"local"} workspaceTargets={workspaces} sourceTaskId={selected.id} onopenfile={openConversationFile} onviewoutcome={selectedOutcomeAvailable?showTaskOutcome:null} oneditinput={inputEditAvailable?rewindInput:null}/>{/key}
+      {#key selected.threadId??selected.id}<Conversation taskFailed={selected?.status==="failed"} lastActivityAt={selectedActivityAt} abnormalExit={selectedAbnormalExit} onstop={selected.owned&&active.has(selected.status)?confirmStopSelected:null} provider={selected.provider} providerModel={selected.effectiveModel??selected.requestedModel??selected.metadata?.model??null} events={visibleConversationEvents} request={selected.prompt} requestTimestamp={selected.createdAt} responseTimestamp={selected.updatedAt} busy={followupStarting||active.has(selected.status) && liveStatus!=="History"} liveMode={followupStarting?"Delayed":liveStatus} rootThreadId={selected.provider==="codex"?selected.threadId??null:null} providerQuota={quota?.[selected.provider]??null} persistedOutputUsage={selected.metadata?.outputUsage} {scrollAutoSwitch} onScrollDirection={handleConversationScroll} onRevealChrome={revealChrome} onScrollActivity={handleScrollActivity} runningHistoryVisible={Boolean(selected.provider==="claude"&&active.has(selected.status)&&selected.threadId)} runningHistoryExpanded={showRunningHistory} ontogglerunninghistory={()=>setShowRunningHistory(!showRunningHistory)} {transcriptTruncated} {transcriptHistoryLoading} transcriptCanLoadMore={transcriptTurns<24} onloadoutput={loadTranscriptOutput} onloadtranscripthistory={loadEarlierTranscript} workspaceId={selected.workspaceId??null} workspacePath={conversationWorkspacePath(selected)} executionHostId={selected.executionHostId??"local"} workspaceTargets={workspaces} sourceTaskId={selected.id} onopenfile={openConversationFile} onviewoutcome={selectedOutcomeAvailable?showTaskOutcome:null} oneditinput={inputEditAvailable?rewindInput:null}/>{/key}
       {#if selectedAssistId}<CollaborationTimeline collaborationId={selectedAssistId} {api} {codexAvatar} quotaByProvider={quota} {enterToSend} embedded onopen={(task)=>openTask(task)} onclose={()=>selectedAssistId=null}/>{/if}
       <div class="bottom-chrome-drawer" inert={bottomChromeHidden} use:chromeSlide>
       {#if chainOpen&&selected.workChainId}<WorkChainTimeline {api} chainId={selected.workChainId} onopen={openChainSession}/>{/if}
-      {#if selected.owned&&selected.threadId}<MessageQueue bind:this={messageQueueRef} {api} provider={selected.provider} taskId={selected.id} threadId={selected.threadId} active={active.has(selected.status)} onstarted={queuedTaskStarted}/>{/if}
+      {#if selected.owned&&selected.threadId}{#key selected.threadId}<MessageQueue bind:this={messageQueueRef} {api} provider={selected.provider} taskId={selected.id} threadId={selected.threadId} active={active.has(selected.status)} onstarted={queuedTaskStarted}/>{/key}{/if}
       <UserInputPanel {api} task={selected}/>
       {#if canContinue()&&selected.owned}
         {@const detailTask=selected}
@@ -2721,7 +2966,7 @@
           canPlan={!active.has(selected.status)} settingsDisabled={!canEditSettings()} shortcut={enterToSend?"Enter":""}
           shortcutAction={active.has(selected.status)?"queue":workModeOf(selected.provider,selected.permissionProfile,selected.metadata)}
           onsettings={openTaskSettings} onsend={sendFollowup} onmode={sendWithWorkMode} onqueue={queueFollowup}
-          onstop={()=>confirm($t("task.stopOnlyConfirm"))&&action("stop")}>
+          onstop={confirmStopSelected}>
           {#snippet input()}
             <div class="composer-input" class:with-outcome={!outcomeMobileDismissed&&selectedOutcomeAvailable}>
               <textarea bind:value={followup} placeholder={$t(active.has(detailTask.status)?"conversation.followupQueuedPlaceholder":"conversation.followupPlaceholder")} rows="1" maxlength="20000" onkeydown={submitFollowupKey} onpaste={(event)=>void msgAttachRef?.handlePaste(event)}></textarea>
@@ -2932,36 +3177,106 @@
         <ExecutionPolicyPage providers={conversationProviders} bind:globalDefaultProvider bind:allowPaidCredits {creditUsageLoading} bind:globalCodexEffort bind:globalClaudeEffort bind:globalCompatibleEfforts {globalCodexAutomation} {globalClaudeAutomation} {globalCompatibleAutomation} codexEfforts={globalCodexModelInfo()?.supportedReasoningEfforts??[]} {claudeEfforts} {compatibleEffortOptions} {chooseGlobalAutomation} {dangerAcknowledged} bind:dangerConfirmed {recordDangerAcknowledgement} bind:delegationSettings {delegationLoading} {delegationLoaded} {globalCodexModel} {globalClaudeModel} {globalCodexTier}/>
       {:else if isProviderPage(globalTab)}
         {@const settingsProvider=providerOfPage(globalTab) as ProviderId}
-        <ProviderPage provider={settingsProvider} bind:tab={providerSettingsTab} onrefreshaccounts={()=>loadProviderAccounts()} account={accountIn(providerAccounts,settingsProvider as ConnectionAuthProvider)} {providerAccountsLoading} runtime={runtimeCards.find(item=>item.provider===settingsProvider)} extraRuntimes={settingsProvider==="antigravity"?runtimes.filter(item=>item.provider==="gemini-cli"):[]} {planLabel} {accountStatusLabel} runningAttempt={isConnectionAuthProvider(settingsProvider)?attemptIn(authAttempts,settingsProvider):null} onreconnect={reconnectProvider}
-          {globalModelSettings} {globalModelCandidates} {toggleGlobalModel} {dangerAcknowledged} bind:dangerConfirmed {recordDangerAcknowledgement} {chooseGlobalWorkMode} {chooseGlobalAutomation}
-          bind:globalCodexWorkMode bind:globalCodexModel bind:globalCodexEffort bind:globalCodexTier {globalCodexAutomation} codexModels={availableCodexModels()} codexModelInfo={globalCodexModelInfo()} {globalCodexModelChanged} {refreshCodexModelCatalog} {codexCatalogRefreshing}
-          bind:globalClaudeWorkMode bind:globalClaudeModel bind:globalClaudeEffort {globalClaudeAutomation} claudeModels={availableClaudeModels()} {claudeEfforts} bind:claudeSwitchModelsOnFlag {claudeExecutionLoading} {refreshClaudeModelCatalog} {claudeCatalogRefreshing} {claudeCatalogMeta}
-          bind:globalCompatibleModels bind:globalCompatibleEfforts {globalCompatibleWorkModes} {globalCompatibleAutomation} compatibleModels={compatibleCreateProvider(settingsProvider)?availableCompatibleModels(settingsProvider):[]} compatibleEfforts={compatibleCreateProvider(settingsProvider)?compatibleEffortOptions(settingsProvider):[]} {refreshCompatibleModelCatalog} {providerCatalogRefreshing}
-          bind:customModelDraft {modelValidation} {addCustomModel} {validateCustomModel}
-          bind:antigravityExecution {antigravityUsesVertex} {antigravityExecutionLoading} {antigravityExecutionTesting} {antigravityCredentialUploading} {antigravityExecutionNotice} {antigravityCredentialNotice} {geminiCliReadiness} {testAntigravityExecution} {uploadAntigravityCredentials}
-          {authAttempts} {authCodes} {authFeedback} {providerName} {authErrorLabel} {startProviderLogin} {submitAuthCode} {cancelProviderLogin} {logoutProvider} {copy} onauthcode={(authProvider,value)=>authCodes={...authCodes,[authProvider]:value}} {compatibleProviderSettings} {compatibleProviderSecrets} {compatibleProviderSaving} {updateCompatibleBaseUrl} {updateCompatibleSecret} {saveCompatibleProvider} loadProviderAccounts={()=>loadProviderAccounts()} {providerAuthNotice}
-          {characterSettings} {updateCharacter} {providerOutfits} {charactersLoading} {charactersLoaded}
-          {runtimeAutoUpdate} {runtimeBusy} {runtimeSettingsBusy} {runtimeNotice} {checkUpdates} {updateRuntime} {toggleRuntimeAutoUpdate}
-          bind:delegationSettings {delegationLoading}/>
+        {#await import("./settings/ProviderPage.svelte")}
+          <span role="status">{$t("common.loading")}</span>
+        {:then module}
+          {@const ProviderPage=module.default}
+          <ProviderPage provider={settingsProvider} bind:tab={providerSettingsTab} onrefreshaccounts={()=>loadProviderAccounts()} account={accountIn(providerAccounts,settingsProvider as ConnectionAuthProvider)} {providerAccountsLoading} runtime={runtimeCards.find(item=>item.provider===settingsProvider)} extraRuntimes={settingsProvider==="antigravity"?runtimes.filter(item=>item.provider==="gemini-cli"):[]} {planLabel} {accountStatusLabel} runningAttempt={isConnectionAuthProvider(settingsProvider)?attemptIn(authAttempts,settingsProvider):null} onreconnect={reconnectProvider}
+            {globalModelSettings} {globalModelCandidates} {toggleGlobalModel} {dangerAcknowledged} bind:dangerConfirmed {recordDangerAcknowledgement} {chooseGlobalWorkMode} {chooseGlobalAutomation}
+            bind:globalCodexWorkMode bind:globalCodexModel bind:globalCodexEffort bind:globalCodexTier {globalCodexAutomation} codexModels={availableCodexModels()} codexModelInfo={globalCodexModelInfo()} {globalCodexModelChanged} {refreshCodexModelCatalog} {codexCatalogRefreshing}
+            bind:globalClaudeWorkMode bind:globalClaudeModel bind:globalClaudeEffort {globalClaudeAutomation} claudeModels={availableClaudeModels()} {claudeEfforts} bind:claudeSwitchModelsOnFlag {claudeExecutionLoading} {refreshClaudeModelCatalog} {claudeCatalogRefreshing} {claudeCatalogMeta}
+            bind:globalCompatibleModels bind:globalCompatibleEfforts {globalCompatibleWorkModes} {globalCompatibleAutomation} compatibleModels={compatibleCreateProvider(settingsProvider)?availableCompatibleModels(settingsProvider):[]} compatibleEfforts={compatibleCreateProvider(settingsProvider)?compatibleEffortOptions(settingsProvider):[]} {refreshCompatibleModelCatalog} {providerCatalogRefreshing}
+            bind:customModelDraft {modelValidation} {addCustomModel} {validateCustomModel}
+            bind:antigravityExecution {antigravityUsesVertex} {antigravityExecutionLoading} {antigravityExecutionTesting} {antigravityCredentialUploading} {antigravityExecutionNotice} {antigravityCredentialNotice} {geminiCliReadiness} {testAntigravityExecution} {uploadAntigravityCredentials}
+            {authAttempts} {authCodes} {authFeedback} {providerName} {authErrorLabel} {startProviderLogin} {submitAuthCode} {cancelProviderLogin} {logoutProvider} {claudeTokenAction} {claudeTokenBusy} {copy} onauthcode={(authProvider,value)=>authCodes={...authCodes,[authProvider]:value}} {compatibleProviderSettings} {compatibleProviderSecrets} {compatibleProviderSaving} {updateCompatibleBaseUrl} {updateCompatibleSecret} {saveCompatibleProvider} loadProviderAccounts={()=>loadProviderAccounts()} {providerAuthNotice}
+            {characterSettings} {updateCharacter} {providerOutfits} {charactersLoading} {charactersLoaded}
+            {runtimeAutoUpdate} {runtimeBusy} {runtimeSettingsBusy} {runtimeNotice} {checkUpdates} {updateRuntime} {toggleRuntimeAutoUpdate}
+            bind:delegationSettings {delegationLoading}/>
+        {:catch}
+          <span role="alert">{$t("common.error")}</span>
+        {/await}
       {:else if globalTab==="workspace"}
-        <ProjectWorkspaceSettings {api} {projects} onviewworkspace={(workspace)=>openWorkspaceFiles(workspace)}/>
+        {#await import("./ProjectWorkspaceSettings.svelte")}
+          <span role="status">{$t("common.loading")}</span>
+        {:then module}
+          {@const ProjectWorkspaceSettings=module.default}
+          <ProjectWorkspaceSettings {api} {projects} onviewworkspace={(workspace)=>openWorkspaceFiles(workspace)}/>
+        {:catch}
+          <span role="alert">{$t("common.error")}</span>
+        {/await}
         <ClaudeCloudSessions {api}/>
       {:else if globalTab==="hosts"}
-        <InfrastructureSettings {api} showAccessActivity={false} showParticipants={false} showExternalAccess={false} onopenworkspace={()=>selectGlobalTab("workspace")} onopensettings={(section)=>{if(section==="provider-connections")openProviderSettings(createProvider,"account");else selectGlobalTab(normalizeSettingsPage(section,"hosts"));}}/>
+        {#await import("./InfrastructureSettings.svelte")}
+          <span role="status">{$t("common.loading")}</span>
+        {:then module}
+          {@const InfrastructureSettings=module.default}
+          <InfrastructureSettings {api} showAccessActivity={false} showParticipants={false} showExternalAccess={false} onopenworkspace={()=>selectGlobalTab("workspace")} onopensettings={(section)=>{if(section==="provider-connections")openProviderSettings(createProvider,"account");else selectGlobalTab(normalizeSettingsPage(section,"hosts"));}}/>
+        {:catch}
+          <span role="alert">{$t("common.error")}</span>
+        {/await}
       {:else if globalTab==="git"}
-        <GitSettings {api}/>
+        {#await import("./GitSettings.svelte")}
+          <span role="status">{$t("common.loading")}</span>
+        {:then module}
+          {@const GitSettings=module.default}
+          <GitSettings {api}/>
+        {:catch}
+          <span role="alert">{$t("common.error")}</span>
+        {/await}
       {:else if globalTab==="mcp"}
-        <McpServerSettings {api}/>
+        {#await import("./McpServerSettings.svelte")}
+          <span role="status">{$t("common.loading")}</span>
+        {:then module}
+          {@const McpServerSettings=module.default}
+          <McpServerSettings {api}/>
+        {:catch}
+          <span role="alert">{$t("common.error")}</span>
+        {/await}
       {:else if globalTab==="participants"}
-        <ExternalParticipantSettings {api}/>
+        {#await import("./ExternalParticipantSettings.svelte")}
+          <span role="status">{$t("common.loading")}</span>
+        {:then module}
+          {@const ExternalParticipantSettings=module.default}
+          <ExternalParticipantSettings {api}/>
+        {:catch}
+          <span role="alert">{$t("common.error")}</span>
+        {/await}
       {:else if globalTab==="storage"}
-        <StoragePage {api} bind:tab={storageTab}/>
+        {#await import("./settings/StoragePage.svelte")}
+          <span role="status">{$t("common.loading")}</span>
+        {:then module}
+          {@const StoragePage=module.default}
+          <StoragePage {api} bind:tab={storageTab}/>
+        {:catch}
+          <span role="alert">{$t("common.error")}</span>
+        {/await}
       {:else if globalTab==="access"}
-        <AccessSecurityPage {api}/>
+        {#await import("./settings/AccessSecurityPage.svelte")}
+          <span role="status">{$t("common.loading")}</span>
+        {:then module}
+          {@const AccessSecurityPage=module.default}
+          <AccessSecurityPage {api}/>
+        {:catch}
+          <span role="alert">{$t("common.error")}</span>
+        {/await}
       {:else if globalTab==="system"}
-        <SystemUpdatePage {setupShowOnStartup} {setupPreferenceBusy} {setupPreferenceNotice} {setSetupStartupVisibility} {reopenSetup} {systemDiagnostic} {diagnosticBusy} {loadSystemDiagnostic} {copySystemDiagnostic} {applicationUpdate} {applicationUpdateBusy} {applicationUpdateNotice} {checkApplicationUpdate} {applyApplicationUpdate} {runtimeCards} {runtimeBusy} {runtimeNotice} {checkUpdates} {updateRuntime} onopenprovider={(provider)=>openProviderSettings(provider,"runtime")}/>
+        {#await import("./settings/SystemUpdatePage.svelte")}
+          <span role="status">{$t("common.loading")}</span>
+        {:then module}
+          {@const SystemUpdatePage=module.default}
+          <SystemUpdatePage {setupShowOnStartup} {setupPreferenceBusy} {setupPreferenceNotice} {setSetupStartupVisibility} {reopenSetup} {systemDiagnostic} {diagnosticBusy} {loadSystemDiagnostic} {copySystemDiagnostic} {applicationUpdate} {applicationUpdateBusy} {applicationUpdateNotice} {checkApplicationUpdate} {applyApplicationUpdate} {runtimeCards} {runtimeBusy} {runtimeNotice} {checkUpdates} {updateRuntime} onopenprovider={(provider)=>openProviderSettings(provider,"runtime")}/>
+        {:catch}
+          <span role="alert">{$t("common.error")}</span>
+        {/await}
       {:else if globalTab==="about"}
-        <AboutLicenses {api}/>
+        {#await import("./AboutLicenses.svelte")}
+          <span role="status">{$t("common.loading")}</span>
+        {:then module}
+          {@const AboutLicenses=module.default}
+          <AboutLicenses {api}/>
+        {:catch}
+          <span role="alert">{$t("common.error")}</span>
+        {/await}
       {/if}
     </SettingsView>
   {:else if !selected&&!selectedCollaboration}
@@ -2969,6 +3284,7 @@
   {:else if selectedCollaboration}
     <main class="detail collaboration-detail"><CollaborationTimeline collaborationId={selectedCollaboration} {api} {codexAvatar} quotaByProvider={quota} {enterToSend} onproviderstatus={(statuses)=>collaborationRecent=statuses} onopen={(task)=>openTask(task)} onopenfile={openConversationFile}/></main>
   {:else if selected}
+    {@render managedScheduleList()}
     {@render sessionDetail()}
   {/if}
 </div>
@@ -2999,7 +3315,7 @@
   </div>
 {/if}
 
-{#if workspaceViewer}<WorkspaceViewer {api} workspace={workspaceViewer.workspace} initialFile={workspaceViewer.initialFile??null} initialEdit={workspaceViewer.initialEdit??false} sourceTaskId={workspaceViewer.sourceTaskId??null} relatedSessions={relatedWorkspaceSessions(workspaceViewer.workspace.id)} onopensession={openViewerSession} onlayoutchange={(state)=>workspaceViewerLayout=state} onclose={()=>{workspaceViewer=null;workspaceViewerLayout={layout:"window",reversed:false};}}/>{/if}
+{#if workspaceViewer}{#key workspaceViewer}<WorkspaceViewer bind:this={viewerInstance} initialReview={workspaceViewer.review??false} {api} workspace={workspaceViewer.workspace} initialFile={workspaceViewer.initialFile??null} initialEdit={workspaceViewer.initialEdit??false} sourceTaskId={workspaceViewer.sourceTaskId??null} relatedSessions={relatedWorkspaceSessions(workspaceViewer.workspace.id)} onopensession={openViewerSession} onlayoutchange={(state)=>workspaceViewerLayout=state} onclose={()=>{workspaceViewer=null;workspaceViewerLayout={layout:"window",reversed:false};}}/>{/key}{/if}
 {#if embeddedApp}<EmbeddedAppViewer app={embeddedApp} onlayoutchange={(state)=>workspaceViewerLayout=state} onclose={()=>{embeddedApp=null;workspaceViewerLayout={layout:"window",reversed:false};}}/>{/if}
 
 {#snippet createDangerBand()}

@@ -17,6 +17,20 @@ export class AppServerError extends Error {
   constructor(message: string, readonly rpcCode?: number, readonly data?: unknown) { super(message); }
 }
 
+// A previous process can briefly retain the native writer even after it
+// publishes a final answer. Retry only a definitive rejection, before user
+// input is submitted. A timeout or a failed turn must never be replayed.
+export async function resumeCodexThread(client:Pick<CodexAppServerClient,"request">,threadId:string,options:Record<string,unknown>){
+  const delays=[150,350,750,1000];
+  for(let attempt=0;;attempt++){
+    try{return await client.request("thread/resume",{...options,threadId,excludeTurns:true},30000);}
+    catch(error){
+      if(!(error instanceof AppServerError)||error.message!==`thread ${threadId} already has an active writer`||attempt>=delays.length)throw error;
+      await new Promise(resolve=>setTimeout(resolve,delays[attempt]));
+    }
+  }
+}
+
 export function codexRuntimeSelection(root:string|undefined=undefined,env:NodeJS.ProcessEnv=process.env,platform:NodeJS.Platform=process.platform):CodexRuntimeSelection{
   root??=env.CLAUDEX_WORKHOUSE_APP_ROOT?.trim()||env.CLAUDEX_WORKHOUSE_ROOT?.trim()||(platform==="win32"?(env.LOCALAPPDATA?.trim()||"C:\\Claudex Workhouse"):"/opt/claudex-workhouse");
   const configured=env.CLAUDEX_WORKHOUSE_CODEX_BIN?.trim();
@@ -79,6 +93,7 @@ export class CodexAppServerClient {
   onNotification: ((message: AppServerNotification) => void) | null = null;
   onServerRequest: ((message: AppServerRequest) => Promise<unknown> | unknown) | null = null;
   onClose: ((error:Error) => void) | null = null;
+  turnThreadId:string|null=null;
 
   private constructor(cwd: string, private timeoutMs: number) {
     const {binary}=codexRuntimeSelection();
@@ -116,8 +131,9 @@ export class CodexAppServerClient {
     if(selection.source==="corrupt")throw Object.assign(new Error(`${selection.reason??"The managed Codex runtime is damaged."} Repair it with the runtime updater; Workhouse will not run a different Codex in its place.`),{code:"CODEX_MANAGED_RUNTIME_CORRUPT"});
     if(!selection.binary)throw Object.assign(new Error("Managed Codex runtime is not installed."),{code:"ENOENT"});
     const locked = await acquireStartLock(START_LOCK_STALE_MS + 60000);
-    const client = new CodexAppServerClient(cwd, timeoutMs);
+    let client:CodexAppServerClient|undefined;
     try {
+      client = new CodexAppServerClient(cwd, timeoutMs);
       await client.request("initialize", {
         clientInfo,
         capabilities: {
@@ -130,7 +146,7 @@ export class CodexAppServerClient {
     } catch (error) {
       // A timed-out initialize still owns a live child unless it is explicitly
       // closed. Clean it up before callers retry so cold starts cannot pile up.
-      await client.close().catch(() => {});
+      await client?.close().catch(() => {});
       throw error;
     } finally {
       if (locked) releaseStartLock();
@@ -214,7 +230,17 @@ export class CodexAppServerClient {
     const id = leadingJsonRpcId(line.head), pending = id === null ? undefined : this.pending.get(id);
     const megabytes = Math.ceil(line.bytes / (1024 * 1024));
     this.stderr = `${this.stderr}\n[claudex-workhouse] dropped an oversized app-server message (${megabytes} MiB)${id === null ? "" : ` for request ${id}`}.`.slice(-16000);
-    if (id === null || !pending) return;
+    if(id===null){
+      // A dropped terminal notification leaves the worker waiting forever.
+      // Only fail on a top-level terminal method, never text inside payloads.
+      const terminal=/^\s*\{\s*(?:"jsonrpc"\s*:\s*"[^"]*"\s*,\s*)?"method"\s*:\s*"(?:turn\/completed|thread\/closed|error)"/.test(line.head);
+      const eventThread=/"params"\s*:\s*\{\s*"threadId"\s*:\s*"([^"]+)"/.exec(line.head)?.[1];
+      if(terminal&&(!eventThread||!this.turnThreadId||this.turnThreadId===eventThread)){
+        this.failAll(Object.assign(new Error(`Codex app-server terminal notification was too large to read (${megabytes} MiB).`),{code:"APP_SERVER_NOTIFICATION_TOO_LARGE"}));
+      }
+      return;
+    }
+    if(!pending)return;
     this.pending.delete(id); clearTimeout(pending.timer);
     pending.reject(Object.assign(new Error(`Codex app-server response was too large to read (${megabytes} MiB).`), { code: "APP_SERVER_RESPONSE_TOO_LARGE" }));
   }
@@ -228,17 +254,22 @@ export class CodexAppServerClient {
   async close() {
     if (this.closed) return;
     this.closed = true;
+    if(this.child.exitCode!==null||this.child.signalCode!==null||!this.child.pid)return;
     this.child.stdin.end();
-    const exited = new Promise<void>((resolve) => this.child.once("exit", () => resolve()));
+    let timeout:NodeJS.Timeout|undefined;
+    const exited = new Promise<void>((resolve) => {
+      this.child.once("exit", () => resolve());
+      timeout=setTimeout(resolve,1500);
+    });
     const termTimer = setTimeout(() => this.child.kill("SIGTERM"), 500); termTimer.unref?.();
     const killTimer = setTimeout(() => this.child.kill("SIGKILL"), 1250); killTimer.unref?.();
-    await Promise.race([exited, new Promise<void>((resolve) => setTimeout(resolve, 1500))]);
-    clearTimeout(termTimer);clearTimeout(killTimer);
+    await exited;
+    clearTimeout(timeout);clearTimeout(termTimer);clearTimeout(killTimer);
   }
 
   diagnostic() { return redactSensitiveText(this.stderr).slice(-2000); }
 
-  get alive() { return !this.closed && this.child.exitCode === null && !this.child.killed; }
+  get alive() { return !this.closed && this.child.exitCode === null && this.child.signalCode===null && !this.child.killed; }
 }
 
 export function codexAppServerArgs(env:NodeJS.ProcessEnv=process.env){

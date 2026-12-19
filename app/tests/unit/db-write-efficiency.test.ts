@@ -108,3 +108,21 @@ describe("session-level metadata is stored once",()=>{
     check.close();
   },60_000);
 });
+
+it("loads the recent owned turn window in creation order and limits dispatch by thread",async()=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),"db-turn-window-"));roots.push(root);
+  const db=open(path.join(root,"test.sqlite"));
+  try{
+    const now="2026-09-01T00:00:00Z";
+    for(let i=0;i<16;i++){
+      const id=String(i).padStart(2,"0");
+      await db.upsertTask(task(id,now,{threadId:i===15?"other":"session",owned:i!==14}));
+      await db.enqueueSessionMessage({id,provider:"codex",threadId:i===15?"other":"session",sourceTaskId:id,prompt:"body",createdAt:now,updatedAt:now,error:i===0?"paid-credit-consent-required:codex:unknown":null});
+    }
+    expect((await db.recentOwnedTurns("codex","session",12)).map(t=>t.id)).toEqual(["02","03","04","05","06","07","08","09","10","11","12","13"]);
+    expect(await db.listQueuedSessionMessages(2,true)).toEqual([{id:"01",provider:"codex",threadId:"session"},{id:"15",provider:"codex",threadId:"other"}]);
+    expect((await db.listQueuedSessionMessages(2)).map(x=>x.id)).toEqual(["01","02"]);
+    expect(await db.taskStreamStatus("01")).toBe("completed");
+    expect(await db.taskStreamStatus("missing")).toBeUndefined();
+  }finally{await db.close();}
+},60_000);

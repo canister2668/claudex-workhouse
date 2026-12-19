@@ -85,6 +85,8 @@ const configSchema = z.object({
   commandOutputLimit: z.number().int().min(65536).max(16777216),
   claudeBinary: z.string().min(1),
   grokBinary:z.string().min(1).optional(),
+  /** Absolute path of the 0600 file holding the long-lived Claude token (`claude setup-token`). Defaults to data/provider-auth/claude-oauth-token. */
+  claudeOauthTokenFile:z.string().refine(value=>isAbsoluteHostPath(value),"Absolute host path required.").optional(),
   workspaceRoots:z.array(z.object({path:z.string().refine(value=>isAbsoluteHostPath(value),"Absolute host path required."),displayName:z.string().min(1).max(100),allowCreate:z.boolean().default(true),allowRegister:z.boolean().default(true),allowClone:z.boolean().default(true),allowDelete:z.boolean().default(false)})).max(20).optional()
 });
 

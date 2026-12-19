@@ -23,6 +23,12 @@ describe("task list projection",()=>{
     expect(projected).toMatchObject({id:"task-1",listProjection:true});
   });
 
+  it("keeps the mode and approval level visible across snapshot and delta refreshes",()=>{
+    const source={...task(),metadata:{automationLevel:"confirm",workMode:"default",privateData:"hidden"}};
+    expect(projectTaskListItem(source).metadata).toEqual({automationLevel:"confirm",workMode:"default"});
+    expect(projectTaskList([source])[0].metadata).toEqual({automationLevel:"confirm",workMode:"default"});
+  });
+
   it("preserves the provenance the session classifier needs",()=>{
     const source=task();
     const projected=projectTaskListItem({...source,workChainId:"chain-1",metadata:{...source.metadata,collaborationParticipantId:"participant",collaborationMode:"assist",managedProviderSourceTaskId:"codex:source"}}) as Record<string,unknown>;

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Activity, Bot, Check, ChevronDown, ChevronUp, ChevronsDown, ChevronsUp, CircleAlert, Clock3, Copy, ExternalLink, Eye, EyeOff, FileDiff, FileText, GitBranch, Image as ImageIcon, LoaderCircle, Pencil, Send, Sparkles, SquareTerminal, Wrench, X } from "@lucide/svelte";
+  import { Activity, Bot, Check, ChevronDown, ChevronUp, ChevronsDown, ChevronsUp, CircleAlert, Clock3, Copy, ExternalLink, Eye, EyeOff, FileDiff, FileText, FlaskConical, GitBranch, Image as ImageIcon, LoaderCircle, Pencil, Send, Sparkles, SquareTerminal, Wrench, X } from "@lucide/svelte";
   import { afterUpdate, beforeUpdate, onDestroy, onMount, tick } from "svelte";
   import CardMarkdown from "./CardMarkdown.svelte";
   import {latestUpdate} from "./latest-update";
@@ -10,7 +10,7 @@
   import { activeBuilds, BUILD_HISTORY_VISIBLE, buildDurationLabel, buildEventSet, buildHistory, buildProgressRows } from "./build-progress";
   import HeartbeatBar from "./HeartbeatBar.svelte";
   import { presentEvent, type AgentEvent } from "./events";
-  import { finalAssistantOutputResolver, groupProcessEvents, isParallelAgentEvent, isRootThreadEvent, organizeConversation, processEventSummary, restoreLatestTurnOutputUsage, type DisplayEvent, type ProcessEventGroup } from "./conversation";
+  import { fileEventPath, finalAssistantOutputResolver, groupProcessEvents, isParallelAgentEvent, isRootThreadEvent, createTurnCache, organizeConversation, processEventSummary, restoreLatestTurnOutputUsage, type DisplayEvent, type ProcessEventGroup } from "./conversation";
   import { parallelAgentCards, parallelAgentTally, parallelAgentsActive, sortAgentsByAttention, type ParallelAgentCard } from "./parallel-agents";
   import { isMarkdownEvent, workspaceViewTarget } from "./markdown";
   import { followLatestAfterScroll, intentionalTopReach, readingRestoreNeedsMoreHeight, readingScrollRestoreTarget, scrollButtonMode, scrollPosition, shouldAutoFoldSessionChrome, shouldRestoreAutoFoldedPanel, topClampNeedsRestore } from "./scroll-navigation";
@@ -22,6 +22,8 @@
   import { fileEventCanOpen, fileEventEditTarget, taskImageOutputHref, workspaceFilePreviewHref } from "./workspace-viewer-state";
   import { deriveTaskLiveness } from "./liveness";
   import { activeTurnStartedAt } from "./task-progress";
+  import { activityAgeLabel, lastEventMs, latestActivityMs, loadStallMinutes, saveStallMinutes, stallNoticeVisible, STALL_THRESHOLD_CHOICES } from "./task-activity";
+  import { clock, stoppedClock } from "./progress-clock";
   import { IMMERSIVE_TOP_REVEAL, shouldRevealOnTap } from "./immersive-chrome";
   import { providerDisplayName } from "./provider-display";
   import { relativeTime } from "./session-ui";
@@ -60,8 +62,13 @@
   // Set by the session view once the finished task has a result to show; the
   // work-status card then offers the full result next to its summary.
   export let onviewoutcome:(()=>void)|null=null;
+  // Activity the event list cannot see: worker output and workspace changes
+  // reported by the server, or the task's own updatedAt (ms).
+  export let lastActivityAt:number|undefined=undefined;
+  export let abnormalExit=false;
+  export let onstop:(()=>void)|null=null;
   export let onloadoutput:((outputRef:string)=>Promise<string|null>)|null=null;
-  export let onopenfile:((file:{path:string;pathBase:"workspace"|"task-cwd";sourceTaskId?:string;workspaceId?:string;line?:number;initialEdit?:boolean})=>void)|null=null;
+  export let onopenfile:((file:{path:string;pathBase:"workspace"|"task-cwd";sourceTaskId?:string;workspaceId?:string;line?:number;initialEdit?:boolean;review?:boolean})=>void)|null=null;
   // Editing an earlier input: "replace" rewinds this session to before it,
   // "branch" sends the edited text in a new session forked at that point.
   export let oneditinput:((anchor:InputRewindAnchor,prompt:string,mode:InputRewindMode)=>Promise<boolean>)|null=null;
@@ -86,7 +93,7 @@
   const busyLabel = (rows: AgentEvent[]) => {
     for (let i = rows.length - 1; i >= 0; i--) {
       const e = rows[i];
-      if (e.type === "file_change_started" || e.type === "file_change_completed") return $t("conversation.editingFile",{file:(e.metadata as any)?.path ?? $t("conversation.file")});
+      if (e.type === "file_change_started" || e.type === "file_change_completed") return $t("conversation.editingFile",{file:fileEventPath(e) || $t("conversation.file")});
       if (e.type === "command_started" || e.type === "command_completed") return $t("conversation.runningCommand");
       if (e.type === "tool_started") return $t("conversation.runningTool",{tool:e.content || "tool"});
       if (e.type === "message_completed" || e.type === "message_delta") return $t("conversation.writingResponse");
@@ -146,6 +153,8 @@
   let scrollDirection: "down"|"up"|null = null;
   let scrollDistance = 0;
   let statusPanelOpen=false;
+  let statusDrawer:HTMLElement|undefined;
+  let foldingHeight=0;
   // Scrolling may temporarily fold an open work panel, but it must not erase
   // the reader's explicit choice. Only an automatically folded panel is
   // restored when the conversation reaches its absolute end.
@@ -325,6 +334,16 @@
   });
   afterUpdate(() => {
     if (!logElement) return;
+    // Folding below the log grows its viewport at the bottom. Keep the
+    // bottom reading edge stable so a layout clamp cannot resume following.
+    if(foldingHeight){
+      const released=Math.max(0,foldingHeight-(statusDrawer?.offsetHeight??0));
+      foldingHeight=0;
+      if(!followLatest&&!readingAtTop){
+        if(readingAnchor?.isConnected)readingAnchorTop+=released;
+        else readingScrollTop=Math.max(0,readingScrollTop-released);
+      }
+    }
     const changed=eventToken!==renderedEventToken;
     if (!initialScrolled) { logElement.scrollTop = logElement.scrollHeight; lastScrollTop = logElement.scrollTop; initialScrolled = true; renderedEventToken=eventToken;hasNewEvents=false;updateScrollPosition();return; }
     if(changed){
@@ -344,7 +363,8 @@
   const lineClass = (l: string) => (l[0] === "+" ? "l-add" : l[0] === "-" ? "l-del" : "l-ctx");
   $: markdownLinks={workspaceId,workspacePath,executionHostId,workspaces:workspaceTargets};
   $: agentMarkdownLinks={...markdownLinks,inlineImages:true};
-  $: turns = restoreLatestTurnOutputUsage(organizeConversation(events, request, busy, rootThreadId, requestTimestamp),persistedOutputUsage);
+  const turnCache=createTurnCache();
+  $: turns = restoreLatestTurnOutputUsage(organizeConversation(events, request, busy, rootThreadId, requestTimestamp,turnCache),persistedOutputUsage);
   $: rows = turns.flatMap((turn) => [...turn.request,...turn.timeline.flatMap((block)=>block.kind==="process"?block.events:[block.event])]);
   $: processRows = turns.flatMap((turn)=>turn.process).filter((event)=>!isParallelAgentEvent(event)&&isRootThreadEvent(event,rootThreadId));
   $: builds=buildProgressRows(processRows);
@@ -380,12 +400,24 @@
   $: busyText = busy ? busyLabel(rows) : "";
   $: progressStartedAt=activeTurnStartedAt(events,requestTimestamp);
   let quiet=false;
+  // Long silences get an explicit notice instead of a vague delay badge. The
+  // reader decides: keep waiting (snoozes one threshold) or stop. Nothing is
+  // stopped automatically.
+  let stallMinutes=loadStallMinutes(),stallSnoozedUntil=0;
+  $: activityClock=busy?clock:stoppedClock;
+  $: activityNow=busy?$activityClock:0;
+  $: combinedActivityAt=latestActivityMs(lastEventMs(events),lastActivityAt);
+  $: stalled=stallNoticeVisible({busy,now:activityNow,lastActivityMs:combinedActivityAt,thresholdMs:stallMinutes*60_000,snoozedUntil:stallSnoozedUntil});
+  $: stallAge=stalled&&combinedActivityAt?activityAgeLabel(activityNow-combinedActivityAt):null;
+  function keepWaiting(){stallSnoozedUntil=Date.now()+stallMinutes*60_000;}
+  function changeStallMinutes(event:Event){stallMinutes=saveStallMinutes(Number((event.currentTarget as HTMLSelectElement).value));stallSnoozedUntil=0;}
   $: completionEvidence=[
     panelOutcome?.files.length?$t("conversation.completedFileCount",{count:panelOutcome.files.length}):"",
     completedValidationCount?$t("conversation.validationPassedCount",{count:completedValidationCount}):"",
     failedValidationCount?$t("conversation.validationFailedCount",{count:failedValidationCount}):""
   ].filter(Boolean).join(" · ");
   $: changedFileEntries=collectChangedFiles(events);
+  $: changedTotals=changedFileEntries.reduce((sum,file)=>({add:sum.add+file.add,del:sum.del+file.del}),{add:0,del:0});
 
   function onScroll() {
     if (!logElement) return;
@@ -430,7 +462,11 @@
     // the controls on conversations nobody had scrolled.
     if(direction==="up"&&distanceToBottom<=0){onScrollActivity?.(top,distanceToBottom,userScrollIntent);return;}
     if(scrollDistance>=24||(direction==="down"&&nearBottom)){
-      if(shouldAutoFoldSessionChrome(direction,top,nearBottom)&&statusPanelOpen){statusPanelOpen=false;restoreStatusPanelAtBottom=true;}
+      if(shouldAutoFoldSessionChrome(direction,top,nearBottom)&&statusPanelOpen){
+        foldingHeight=statusDrawer?.offsetHeight??0;
+        statusPanelOpen=false;
+        restoreStatusPanelAtBottom=true;
+      }
       onScrollDirection?.(direction,top,nearBottom);scrollDistance=0;
     }
     // Report every scroll so the bottom drawer keeps tracking the distance
@@ -724,78 +760,6 @@
   </details>
 {/snippet}
 
-{#if processRows.length||busy}
-  <section class="work-status-drawer" class:open={statusPanelOpen} class:delayed={busy&&(liveMode==="Delayed"||quiet)}>
-    <div class="work-status-head">
-    <button type="button" class="work-status-badge" aria-expanded={statusPanelOpen} onclick={()=>{restoreStatusPanelAtBottom=false;statusPanelOpen=!statusPanelOpen}}>
-      <span class="process-state" class:running={busy}>{#if busy}<i class="process-pulse"></i>{:else if taskFailed}<CircleAlert size={14}/>{:else}<Check size={14}/>{/if}</span>
-      <span class="work-status-copy"><strong>{busy?busyText:taskFailed?$t("task.status.failed"):$t("conversation.workFinished")}</strong>{#if !busy&&completionEvidence}<small>{completionEvidence}</small>{/if}</span>
-      <ProgressClock {busy} {statusVisibility} {progressStartedAt} {liveMode} {quotaTone} {quotaBadge} bind:quiet/>
-      {#if busy&&quotaPercent!==null}<span class="live-quota {quotaTone}" title={quotaBadge}>{$t("polishDetail.quota",{value:Math.round(quotaPercent)})}</span>{/if}
-      <span class="live-details">{$t("polishDetail.details")}</span><ChevronDown size={14}/>
-    </button>
-    {#if !busy&&onviewoutcome}<button type="button" class="ui-btn ui-btn-sm work-status-outcome" onclick={()=>onviewoutcome?.()}><FileText size={14}/>{$t("outcome.viewDetails")}</button>{/if}
-    </div>
-    {#if statusPanelOpen}
-      <div class="work-status-panel">
-        <code>{busy?(statusVisibility.summary||busyText):taskFailed?$t("task.status.failed"):$t("conversation.workComplete")}</code>
-        {#each runningBuilds as build (build.id)}<BuildProgressCard {build}/>{/each}
-        {#if finishedBuilds.length}
-          <ul class="build-history">
-            {#each finishedBuilds.slice(0,BUILD_HISTORY_VISIBLE) as entry (entry.id)}
-              {@const duration=buildDurationLabel(entry.durationMs)}
-              <li class="build-history-row {entry.status}">
-                <span class="build-history-mark">{#if entry.status==="completed"}<Check size={13}/>{:else}<CircleAlert size={13}/>{/if}</span>
-                <code title={entry.detail}>{entry.command}</code>
-                {#if entry.count>1}<b>×{entry.count}</b>{/if}
-                {#if entry.status==="failed"&&entry.exitCode!==null}<em>{$t("build.exitCode",{code:entry.exitCode})}</em>{/if}
-                {#if duration}<small>{$t(duration.key,duration.params)}</small>{/if}
-              </li>
-            {/each}
-            {#if finishedBuilds.length>BUILD_HISTORY_VISIBLE}
-              <li class="build-history-more">{$t("build.historyMore",{count:finishedBuilds.length-BUILD_HISTORY_VISIBLE})}</li>
-            {/if}
-          </ul>
-        {/if}
-        {#if quotaWindow}
-          <div class="provider-quota {quotaTone}">
-            <span class="provider-quota-head"><strong>{quotaTitle}</strong>{#if quotaPercent!==null}<b>{Math.round(quotaPercent)}%</b>{/if}</span>
-            <div class="provider-quota-bar" aria-label={quotaBadge||quotaTitle}><i style={`width:${quotaPercent??0}%`}></i></div>
-            {#if quotaWindow.resetsAt}<small>{$t("quota.reset",{label:formatCardDateTime(quotaWindow.resetsAt,$locale)})}</small>
-            {:else if quotaWindow.resetLabel}<small>{$t("quota.reset",{label:quotaWindow.resetLabel})}</small>{/if}
-          </div>
-        {/if}
-        <!-- One activity block, not three. The sparkline carries the shape of the
-             work, the event count is its caption, and the transport pill is the
-             only remaining copy of the connection state. -->
-        <div class="work-activity">
-          <span class="work-activity-head"><strong>{$t("conversation.activitySignal")}</strong>{#if liveMode!=="History"}<HeartbeatBar lastEventAt={Date.parse(statusVisibility.lastAt??"")||Date.now()} transport={statusVisibility.transport} phase={statusVisibility.phase==="idle"?"reasoning":statusVisibility.phase} compact/>{/if}</span>
-          <div class="work-spark" aria-hidden="true">{#each statusVisibility.bars as height}<i style={`height:${height}px`}></i>{/each}</div>
-          <span class="work-activity-caption"><b>{$t("conversation.eventCount",{count:processRows.length})}</b>{#if statusVisibility.lastAt}<small>{$t("conversation.lastEvent",{time:relativeTime(statusVisibility.lastAt)})}</small>{/if}</span>
-        </div>
-        <div class="work-event-summary">
-          {#each workCountChips as chip (chip.key)}<span class:zero={!chip.count}>{$t(chip.key,{count:chip.count})}</span>{/each}
-        </div>
-        {#if detailedProcessRows.length}
-          <details class="work-event-details">
-            <summary>{$t("conversation.viewWorkDetails")}<span>{detailedProcessRows.length}</span><ChevronDown size={15}/></summary>
-            <div class="process-events">
-              {#each detailedProcessRows as row,index (row.id)}
-                {#if row.kind==="group"}{@render eventGroup(row,`work-${row.id}`)}{:else}{@render eventCard(row.event,`work-event-${index}`)}{/if}
-              {/each}
-            </div>
-          </details>
-        {/if}
-      </div>
-    {/if}
-  </section>
-{/if}
-{#if changedFileEntries.length}
-  <section class="changed-files" class:collapsed={changedFilesCollapsed} aria-label={$t("conversation.changedFiles")}>
-    <button class="changed-files-toggle" aria-expanded={!changedFilesCollapsed} onclick={()=>changedFilesCollapsed=!changedFilesCollapsed}><FileDiff size={15}/><strong>{$t("conversation.changedFiles")}</strong><em>{changedFileEntries.length}</em><span class="changed-files-chevron" class:open={!changedFilesCollapsed}><ChevronDown size={15}/></span></button>
-    {#if !changedFilesCollapsed}<div class="changed-file-chips">{#each changedFileEntries as stat}{@const file=stat.path}{@const canOpen=Boolean(workspaceId&&onopenfile&&fileEventCanOpen({path:file,pathBase:stat.pathBase})&&(stat.pathBase==="workspace"||sourceTaskId))}<button class="cf-chip" class:disabled={!canOpen} disabled={!canOpen} title={canOpen?$t("workspace.openFile"):$t("workspace.filePathUnresolved")} onclick={()=>canOpen&&onopenfile?.({path:file,pathBase:stat.pathBase as "workspace"|"task-cwd",...(sourceTaskId?{sourceTaskId}:{})})}><code class="path-tail-ellipsis" title={file} dir="rtl"><bdi dir="ltr">{file}</bdi></code><em class="add">+{stat.add}</em><em class="del">-{stat.del}</em></button>{/each}</div>{/if}
-  </section>
-{/if}
 <div class="conv-wrap">
 <section class="conversation" class:follow-latest={followLatest} class:has-work-panel={processRows.length>0||busy} bind:this={logElement} onscroll={onScroll} use:cancelFollowOnUserInput use:revealOnTap>
   <span class="conversation-top-sentinel" bind:this={topSentinel} aria-hidden="true"></span>
@@ -887,6 +851,27 @@
       {#if turn.outputUsage}<div class="output-token-chip" class:exact={turn.outputUsage.exact} aria-live={turn.active?"polite":"off"}><TurnUsageDetails usage={turn.outputUsage} live={turn.active}/></div>{/if}
     </div>
   {/each}
+  {#if panelOutcome?.checks.length}
+    <details class="review-checks">
+      <summary>
+        <FlaskConical size={15}/>{$t("outcome.tests")} · {panelOutcome.checks.length}
+        {#if panelOutcome.checks.length===1}<code class="check-preview">{panelOutcome.checks[0].command}</code>{/if}
+        {#if completedValidationCount}<span class="passed">{$t("conversation.validationPassedCount",{count:completedValidationCount})}</span>{/if}
+        {#if failedValidationCount}<span class="failed">{$t("conversation.validationFailedCount",{count:failedValidationCount})}</span>{/if}
+        <ChevronDown size={15}/>
+      </summary>
+      {#each panelOutcome.checks as check}
+        <div><code>{check.command}</code><span class={check.status}>{$t(`outcome.check.${check.status}`)}</span></div>
+      {/each}
+    </details>
+  {/if}
+  {#if changedFileEntries.length}
+    <section class="changed-files" class:collapsed={changedFilesCollapsed} aria-label={$t("conversation.changedFiles")}>
+      <button class="changed-files-toggle" aria-expanded={!changedFilesCollapsed} onclick={()=>changedFilesCollapsed=!changedFilesCollapsed}><FileDiff size={15}/><strong>{$t("conversation.changedFiles")}</strong><em>{changedFileEntries.length}</em>
+      {#if changedTotals.add||changedTotals.del}<span class="panel-delta"><span>+{changedTotals.add}</span><span>−{changedTotals.del}</span></span>{/if}<span class="changed-files-chevron" class:open={!changedFilesCollapsed}><ChevronDown size={15}/></span></button>
+      {#if !changedFilesCollapsed}<div class="changed-file-chips">{#each changedFileEntries as stat}{@const file=stat.path}{@const canOpen=Boolean(workspaceId&&onopenfile&&fileEventCanOpen({path:file,pathBase:stat.pathBase})&&(stat.pathBase==="workspace"||sourceTaskId))}<button class="cf-chip" class:disabled={!canOpen} disabled={!canOpen} title={canOpen?$t("workspace.openFile"):$t("workspace.filePathUnresolved")} onclick={()=>canOpen&&onopenfile?.({review:true,path:file,pathBase:stat.pathBase as "workspace"|"task-cwd",...(sourceTaskId?{sourceTaskId}:{})})}><code class="path-tail-ellipsis" title={file} dir="rtl"><bdi dir="ltr">{file}</bdi></code><em class="add">+{stat.add}</em><em class="del">-{stat.del}</em></button>{/each}</div>{/if}
+    </section>
+  {/if}
   </div>
 </section>
 <div class="scroll-jumps">
@@ -902,3 +887,78 @@
   </div>
 {/if}
 </div>
+{#if processRows.length||busy||abnormalExit}
+  <section class="work-status-drawer" bind:this={statusDrawer} class:open={statusPanelOpen} class:delayed={busy&&(liveMode==="Delayed"||stalled)} class:abnormal={abnormalExit&&!busy}>
+    <div class="work-status-head">
+    <button type="button" class="work-status-badge" aria-expanded={statusPanelOpen} onclick={()=>{restoreStatusPanelAtBottom=false;statusPanelOpen=!statusPanelOpen}}>
+      <span class="process-state" class:running={busy}>{#if busy}<i class="process-pulse"></i>{:else if taskFailed||abnormalExit}<CircleAlert size={14}/>{:else}<Check size={14}/>{/if}</span>
+      <span class="work-status-copy"><strong>{busy?busyText:abnormalExit?$t("activity.abnormalExit"):taskFailed?$t("task.status.failed"):$t("conversation.workFinished")}</strong>{#if !busy&&abnormalExit}<small>{$t("activity.abnormalExitDetail")}</small>{:else if !busy&&completionEvidence}<small>{completionEvidence}</small>{/if}</span>
+      <ProgressClock {busy} {statusVisibility} {progressStartedAt} {liveMode} {quotaTone} {quotaBadge} lastActivityAt={combinedActivityAt} bind:quiet/>
+      {#if busy&&quotaPercent!==null}<span class="live-quota {quotaTone}" title={quotaBadge}>{$t("polishDetail.quota",{value:Math.round(quotaPercent)})}</span>{/if}
+      <span class="live-details">{$t("polishDetail.details")}</span><ChevronDown size={14}/>
+    </button>
+    {#if !busy&&onviewoutcome}<button type="button" class="ui-btn ui-btn-sm work-status-outcome" onclick={()=>onviewoutcome?.()}><FileText size={14}/>{$t("outcome.viewDetails")}</button>{/if}
+    </div>
+    {#if stalled&&stallAge}
+      <div class="work-stall-notice" role="status">
+        <CircleAlert size={14}/>
+        <span class="work-stall-copy"><strong>{$t("activity.stalled")}</strong><small>{$t(stallAge.key,stallAge.params)}</small></span>
+        <button type="button" class="ui-btn ui-btn-sm" onclick={keepWaiting}>{$t("activity.keepWaiting")}</button>
+        {#if onstop}<button type="button" class="ui-btn ui-btn-sm work-stall-stop" onclick={()=>onstop?.()}>{$t("common.stop")}</button>{/if}
+      </div>
+    {/if}
+    {#if statusPanelOpen}
+      <div class="work-status-panel">
+        <code>{busy?(statusVisibility.summary||busyText):taskFailed?$t("task.status.failed"):$t("conversation.workComplete")}</code>
+        {#each runningBuilds as build (build.id)}<BuildProgressCard {build}/>{/each}
+        {#if finishedBuilds.length}
+          <ul class="build-history">
+            {#each finishedBuilds.slice(0,BUILD_HISTORY_VISIBLE) as entry (entry.id)}
+              {@const duration=buildDurationLabel(entry.durationMs)}
+              <li class="build-history-row {entry.status}">
+                <span class="build-history-mark">{#if entry.status==="completed"}<Check size={13}/>{:else}<CircleAlert size={13}/>{/if}</span>
+                <code title={entry.detail}>{entry.command}</code>
+                {#if entry.count>1}<b>×{entry.count}</b>{/if}
+                {#if entry.status==="failed"&&entry.exitCode!==null}<em>{$t("build.exitCode",{code:entry.exitCode})}</em>{/if}
+                {#if duration}<small>{$t(duration.key,duration.params)}</small>{/if}
+              </li>
+            {/each}
+            {#if finishedBuilds.length>BUILD_HISTORY_VISIBLE}
+              <li class="build-history-more">{$t("build.historyMore",{count:finishedBuilds.length-BUILD_HISTORY_VISIBLE})}</li>
+            {/if}
+          </ul>
+        {/if}
+        {#if quotaWindow}
+          <div class="provider-quota {quotaTone}">
+            <span class="provider-quota-head"><strong>{quotaTitle}</strong>{#if quotaPercent!==null}<b>{Math.round(quotaPercent)}%</b>{/if}</span>
+            <div class="provider-quota-bar" aria-label={quotaBadge||quotaTitle}><i style={`width:${quotaPercent??0}%`}></i></div>
+            {#if quotaWindow.resetsAt}<small>{$t("quota.reset",{label:formatCardDateTime(quotaWindow.resetsAt,$locale)})}</small>
+            {:else if quotaWindow.resetLabel}<small>{$t("quota.reset",{label:quotaWindow.resetLabel})}</small>{/if}
+          </div>
+        {/if}
+        <!-- One activity block, not three. The sparkline carries the shape of the
+             work, the event count is its caption, and the transport pill is the
+             only remaining copy of the connection state. -->
+        <div class="work-activity">
+          <span class="work-activity-head"><strong>{$t("conversation.activitySignal")}</strong>{#if liveMode!=="History"}<HeartbeatBar lastEventAt={Date.parse(statusVisibility.lastAt??"")||Date.now()} transport={statusVisibility.transport} phase={statusVisibility.phase==="idle"?"reasoning":statusVisibility.phase} compact/>{/if}</span>
+          <div class="work-spark" aria-hidden="true">{#each statusVisibility.bars as height}<i style={`height:${height}px`}></i>{/each}</div>
+          <span class="work-activity-caption"><b>{$t("conversation.eventCount",{count:processRows.length})}</b>{#if statusVisibility.lastAt}<small>{$t("conversation.lastEvent",{time:relativeTime(statusVisibility.lastAt)})}</small>{/if}</span>
+          {#if busy}<label class="work-stall-threshold"><span>{$t("activity.stallThreshold")}</span><select value={String(stallMinutes)} onchange={changeStallMinutes}>{#each STALL_THRESHOLD_CHOICES as minutes}<option value={String(minutes)}>{$t("activity.thresholdMinutes",{minutes})}</option>{/each}</select></label>{/if}
+        </div>
+        <div class="work-event-summary">
+          {#each workCountChips as chip (chip.key)}<span class:zero={!chip.count}>{$t(chip.key,{count:chip.count})}</span>{/each}
+        </div>
+        {#if detailedProcessRows.length}
+          <details class="work-event-details">
+            <summary>{$t("conversation.viewWorkDetails")}<span>{detailedProcessRows.length}</span><ChevronDown size={15}/></summary>
+            <div class="process-events">
+              {#each detailedProcessRows as row,index (row.id)}
+                {#if row.kind==="group"}{@render eventGroup(row,`work-${row.id}`)}{:else}{@render eventCard(row.event,`work-event-${index}`)}{/if}
+              {/each}
+            </div>
+          </details>
+        {/if}
+      </div>
+    {/if}
+  </section>
+{/if}

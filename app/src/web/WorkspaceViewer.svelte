@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "./uuid";
   import { providerDisplayName } from "./provider-display";
   import { AlertTriangle, ArrowLeft, ArrowLeftRight, ArrowUpDown, Check, Clipboard, ClipboardCopy, TextSelect, Columns2, Download, ExternalLink, File, Folder, GitCompare, Maximize2, Minimize2, MoreHorizontal, PanelLeft, Rows2, Save, Search, WrapText, X } from "@lucide/svelte";
   import { onMount, tick } from "svelte";
@@ -15,6 +16,12 @@
   export let workspace:{id:string;displayName:string;hostId?:string;lastGitStatus?:any};
   export let initialFile:{path:string;pathBase:"workspace"|"task-cwd";sourceTaskId?:string;line?:number}|null=null;
   export let initialEdit=false;
+  export let initialReview=false;
+  export function allowReplacement(){
+    if(saving||!discardPrompt())return false;
+    resetEditor();
+    return true;
+  }
   export let sourceTaskId:string|null=null;
   export let relatedSessions:Array<{id:string;provider:"codex"|"claude"|"deepseek"|"ollama"|"antigravity"|"grok";title:string;status:string;updatedAt:string}>=[];
   export let onopensession:(task:{id:string})=>void=()=>{};
@@ -41,7 +48,6 @@
   $: activeSessionCount=relatedSessions.filter(item=>["pending","queued","running","waiting","unknown"].includes(item.status)).length;
   $: canEditActive=Boolean(active&&!active.sensitive&&!file?.binary&&(active.size??0)<=262144);
 
-  const uuid=()=>crypto.randomUUID();
   const message=(value:unknown)=>value instanceof Error?value.message:String(value);
   const code=(value:unknown)=>(value as any)?.code;
 
@@ -124,7 +130,7 @@
     if(base&&dirty){diff=workspaceLineDiff(base.content,draft);diffHasChanges=Boolean(diff);if(!diff)diff=$t("workspace.noChanges");mode="compare";return;}
     const request=++diffRequest;loading=true;mode="compare";diff=$t("common.loading");diffHasChanges=false;
     try{const data=await api(`/api/workspaces/${workspace.id}/git-diff`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({fileId:item.id})});if(request!==diffRequest)return;diff=String(data.diff??"");diffHasChanges=Boolean(diff);if(!diff)diff=$t("workspace.noChanges");}
-    catch(value){if(request===diffRequest)error=message(value)}finally{if(request===diffRequest)loading=false;}
+    catch(value){if(request===diffRequest){error=message(value);mode=compareReturnMode;diff="";}}finally{if(request===diffRequest)loading=false;}
   }
   let codeCopyState:"idle"|"copied"|"failed"="idle",codeCopyTimer:ReturnType<typeof setTimeout>|undefined;
   $: canCopyCode=(mode==="edit"&&Boolean(base))||(mode==="view"&&typeof file?.content==="string"&&!file?.binary&&!file?.requiresConfirmation);
@@ -183,14 +189,32 @@
   onMount(()=>{
     const syncViewport=()=>dialog.style.setProperty("--viewer-vh",`${Math.round(window.visualViewport?.height??window.innerHeight)}px`);
     dialog.show();syncViewport();
+    if(initialReview)chooseLayout(window.innerWidth>760?"columns":"fullscreen");
     window.visualViewport?.addEventListener("resize",syncViewport);
     window.visualViewport?.addEventListener("scroll",syncViewport);
     document.addEventListener("pointerdown",handleDocumentPointer);
-    void (async()=>{await browse(undefined,false);if(initialFile){await openPath(initialFile.path,initialFile.pathBase,initialFile.sourceTaskId);if(initialFile.line&&!file?.binary){referencedLine=initialFile.line;await tick();dialog.querySelector(`[data-code-line="${initialFile.line}"]`)?.scrollIntoView({block:"center"});}if(initialEdit&&active&&!active.sensitive&&!file?.binary&&(active.size??0)<=262144)await startEdit();}})();
+    void (async()=>{
+      await browse(undefined,false);
+      if(!initialFile||!dialog.open)return;
+      await openPath(initialFile.path,initialFile.pathBase,initialFile.sourceTaskId);
+      if(!dialog.open||!active||!file||file.requiresConfirmation)return;
+      if(initialFile.line&&!file.binary){
+        referencedLine=initialFile.line;
+        await tick();
+        dialog.querySelector(`[data-code-line="${initialFile.line}"]`)?.scrollIntoView({block:"center"});
+      }
+      if(initialReview)fileListCollapsed=true;
+      if(active.sensitive||file.sensitive||file.binary||(active.size??0)>262144)return;
+      if(initialReview){
+        contentTab="source";
+        await showDiff(active);
+      }else if(initialEdit)await startEdit();
+    })();
     return()=>{
       window.visualViewport?.removeEventListener("resize",syncViewport);
       window.visualViewport?.removeEventListener("scroll",syncViewport);
       document.removeEventListener("pointerdown",handleDocumentPointer);
+      diffRequest+=1;
       if(dialog.open)dialog.close();
     };
   });
@@ -667,7 +691,6 @@
     .editor-actions .editor-cancel,.editor-actions button.primary{width:100%;height:40px;min-height:40px;margin:0;border-radius:var(--radius-pill)}
     .editor-actions .editor-cancel{border-color:var(--line);background:var(--surface-2);color:var(--text)}
 
-    /* Hide top header while keyboard is focused inside the editor, keeping filename + mode pills */
-    .viewer:has(.editor-shell:focus-within)>header{display:none}
+    /* Keep the mode controls stationary when tapping out of the editor. */
   }
 </style>

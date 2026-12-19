@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "../uuid";
   // Codex billing source: the signed-in ChatGPT plan or an OpenAI Platform API
   // key (which spends the organization's monthly API credits). Saves on its
   // own, like the Claude billing card, because it changes who pays for the
@@ -63,7 +64,7 @@
   async function save(body: Record<string, unknown>) {
     saving = true;
     try {
-      const data = await requestJson("/api/system-settings/codex-billing", { method: "PUT", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify(body) });
+      const data = await requestJson("/api/system-settings/codex-billing", { method: "PUT", headers: { "Idempotency-Key": uuid() }, body: JSON.stringify(body) });
       if (data?.settings) apply(data.settings);
       apiKey = "";
       adminKey = "";

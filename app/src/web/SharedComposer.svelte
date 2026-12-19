@@ -54,7 +54,7 @@
           {#if permission}
             {@const Icon=icons[permission]}
             <span id={id+"-permission"} class="composer-permission" class:full={permission==="full"} role="img" aria-label={$t(permissionKeys[permission])} title={$t(permissionKeys[permission])}>
-              <Icon size={15}/>{#if permission==="full"}<b>{$t("rev4Composer.full")}</b>{/if}
+              <Icon size={15}/>{#if permission==="full"}<b>{$t("rev4Composer.full")}</b>{:else if !modal}<b class="permission-label">{$t(permissionKeys[permission])}</b>{/if}
             </span>
           {/if}
           <span class="composer-config-model" bind:this={name}>{model}</span>
@@ -91,7 +91,8 @@
   .shared-composer{--touch:calc(var(--space-6) + var(--space-1));min-width:0;border:1px solid var(--line-strong);border-radius:var(--radius-lg);background:var(--bg)}
   .shared-composer :global(textarea){width:100%;display:block;resize:none;font:inherit;color:var(--text);background:transparent;border:0;border-radius:var(--radius-lg);padding:var(--space-3);min-height:calc(var(--space-6) * 2 + var(--space-1));font-size:var(--text-sm)}
   .shared-toolbar,.preset-strip{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-1);padding:var(--space-1) var(--space-2) var(--space-2);background:transparent;min-width:0}
-  .config-space{min-width:0;flex:1}
+  .config-space{min-width:0;flex:1;container-type:inline-size}
+  @container (max-width:135px){.permission-label{display:none}}
   .composer-config-chip,.shared-composer :global(.composer-attach-trigger){display:inline-flex;position:relative;align-items:center;justify-content:center;gap:var(--space-1);min-width:var(--touch);max-width:100%;min-height:var(--touch);padding:0 var(--space-2);border:0;border-radius:var(--radius-sm);background:transparent;color:var(--muted);font-size:var(--text-xs);font-weight:600;white-space:nowrap}
   .shared-composer :global(.composer-attach-trigger){width:var(--touch);flex:none}
   .shared-composer :global(.desktop-attachment){display:none}

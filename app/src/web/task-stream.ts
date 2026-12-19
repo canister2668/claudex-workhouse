@@ -55,6 +55,30 @@ function destroy(entry:Entry){
   entries.delete(entry.key);
 }
 
+// Runtime, model catalog and emotion already hold three persistent connections.
+// On HTTP/1 leave room for interactive requests even with many active cards.
+// The task list keeps updating parked subscribers via the normal snapshot poll.
+function rebalance(){
+  const navigation=globalThis.performance?.getEntriesByType?.("navigation")[0] as PerformanceNavigationTiming|undefined;
+  const budget=navigation?.nextHopProtocol?.startsWith("http/1")?1:8;
+  const priority=(entry:Entry)=>{
+    let value=0;
+    for(const sub of entry.subscribers){
+      if(sub.replay!==false)return 2;
+      if(sub.onResync)value=1;
+    }
+    return value;
+  };
+  const pending=[...entries.values()].filter(entry=>!entry.terminal&&entry.subscribers.size&&!entry.retryTimer)
+    .sort((a,b)=>priority(b)-priority(a));
+  for(const entry of pending.slice(budget)){
+    entry.source?.close();
+    entry.source=null;
+    if(entry.status!=="delayed")setStatus(entry,"delayed");
+  }
+  for(const entry of pending.slice(0,budget))connect(entry);
+}
+
 function restartForReplay(entry:Entry,after:number){
   clearRetry(entry);
   entry.source?.close();
@@ -63,14 +87,14 @@ function restartForReplay(entry:Entry,after:number){
   entry.tail=false;
   entry.buffer=[];
   entry.retry=0;
-  connect(entry);
 }
 
 function scheduleReconnect(entry:Entry){
   if(!entry.subscribers.size||entry.retryTimer)return;
   setStatus(entry,"delayed");
   const delay=taskStreamRetryDelay(entry.retry++);
-  entry.retryTimer=setTimeout(()=>{entry.retryTimer=null;connect(entry);},delay);
+  entry.retryTimer=setTimeout(()=>{entry.retryTimer=null;rebalance();},delay);
+  rebalance();
 }
 
 function connect(entry:Entry){
@@ -117,6 +141,12 @@ function connect(entry:Entry){
     source.close();
     entry.source=null;
     setStatus(entry,"ended");
+    // A tail subscription can start after the terminal event. The server
+    // closes only after its status check, but the outcome may also be failure.
+    for(const subscriber of [...entry.subscribers]){
+      subscriber.onResync?.({reason:"stream-end",latestSequence:entry.cursor});
+    }
+    rebalance();
   });
   source.onerror=()=>{
     if(entry.source!==source)return;
@@ -144,15 +174,17 @@ export function subscribeTaskStream(options:TaskStreamSubscription){
   // attached to a healthy-looking stream that can never deliver its gap.
   if(replay&&(entry.tail||(entry.cursor>after&&(!buffered.length||first>after+1))))restartForReplay(entry,after);
   else for(const event of buffered){const sequence=sequenceOf(event);if(sequence)subscriber.cursor=sequence;subscriber.onEvent(event);}
-  entry.cursor=Math.max(entry.cursor,after);
+  // A joining subscriber can know a newer position than the shared source.
+  // Only its own cursor should skip those events.
   subscriber.onStatus?.(entry.status);
-  connect(entry);
+  rebalance();
   let active=true;
   return()=>{
     if(!active)return;
     active=false;
     entry!.subscribers.delete(subscriber);
     if(!entry!.subscribers.size)destroy(entry!);
+    rebalance();
   };
 }
 

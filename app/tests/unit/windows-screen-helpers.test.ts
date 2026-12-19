@@ -144,4 +144,18 @@ const code=await next();say(code==="CODE-123"?"Login successful":"bad");process.
     expect(events.at(-1).exitCode).toBe(0);
     expect(JSON.stringify(events)).not.toContain("CODE-123");
   },30_000);
+
+  it("runs setup-token and reports the issued token once, joined across a wrap",async()=>{
+    const token="sk-ant-oat01-WINDOWSWINDOWSWINDOWSWINDOWSWINDOWS_abc-xyz9";
+    const directory=temporary(),binary=fakeClaude(directory,`
+if(process.argv[2]!=="setup-token")process.exit(5);
+say("Open https://claude.ai/oauth/authorize?code=true&state=xyz to sign in.");say("Paste code here if prompted >");
+const code=await next();if(code!=="CODE-123")process.exit(1);
+say("Long-lived authentication token created successfully!");say("Your OAuth token (valid for 1 year):");say("${token.slice(0,30)}");say("${token.slice(30)}");say("Store this token securely.");process.exit(0);`);
+    const events:any[]=[];let deliver:(message:any)=>void=()=>{};
+    await runClaudeAuth({binary,cwd:directory,mode:"setup-token",attemptId:"a1",marker:"m1",emit:(event,values={})=>{events.push({event,...values});if(event==="helper/code-required")deliver({type:"code",value:"CODE-123"});},messages:{onMessage:listener=>{deliver=listener;},onClose:()=>{}},timeoutMs:20_000});
+    expect(events.map(item=>item.event)).toEqual(["helper/start","helper/url","helper/code-required","helper/verifying","helper/token","helper/exit"]);
+    expect(events.find(item=>item.event==="helper/token")).toMatchObject({token,validFor:"valid for 1 year"});
+    expect(events.filter(item=>JSON.stringify(item).includes(token))).toHaveLength(1);
+  },30_000);
 });

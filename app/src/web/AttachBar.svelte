@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import { uuid } from "./uuid";
   import { ChevronLeft, CloudDownload, CloudUpload, Folder, LoaderCircle, Paperclip, Plus, X } from "@lucide/svelte";
   import { formatFileSize, locale, t } from "./i18n";
 
@@ -71,7 +72,7 @@
     try {
       const response = await fetch("/api/proton-drive/imports", {
         method: "POST",
-        headers: { "X-Claudex-Workhouse-Request": "1", Accept: "application/json", "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() },
+        headers: { "X-Claudex-Workhouse-Request": "1", Accept: "application/json", "Content-Type": "application/json", "Idempotency-Key": uuid() },
         body: JSON.stringify({ remotePath })
       });
       const body = await response.json().catch(() => ({}));

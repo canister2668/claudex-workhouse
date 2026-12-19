@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "./uuid";
   import { CircleAlert, Square, Check, UserMinus, UserPlus, FileText, Send, Eye, Download, Trash2 } from "@lucide/svelte";
   import { onMount, tick } from "svelte";
   import { aggregateTurnOutputUsage, collaborationUsageThreadId, firstConversationOutput, latestOutputRunId, observedQuotaRange, summarizeDisplayedOutputUsage, type CollaborationTurnPresentation, type TurnOutputUsage } from "./conversation";
@@ -230,10 +231,10 @@
     }
   }
   function scheduleRefresh(delay=0){if(refreshTimer){if(delay>0)return;clearTimeout(refreshTimer);}refreshTimer=setTimeout(()=>{refreshTimer=null;void load();},delay);}
-  async function cancel(){if(!confirm($t(detail?.session?.mode==="debate"?"collaboration.cancelConversationConfirm":"collaboration.cancelConfirm")))return;await api(`/api/collaborations/${collaborationId}/cancel`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({confirm:true})});await load();}
-  async function acceptPartial(){await api(`/api/collaborations/${collaborationId}/accept-partial`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({confirm:true})});await load();}
-  async function resume(){await api(`/api/collaborations/${collaborationId}/resume`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({confirmExternalState:true})});await load();}
-  async function relayPrimary(){await api(`/api/collaborations/${collaborationId}/relay-to-primary`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({confirm:true})});await load();}
+  async function cancel(){if(!confirm($t(detail?.session?.mode==="debate"?"collaboration.cancelConversationConfirm":"collaboration.cancelConfirm")))return;await api(`/api/collaborations/${collaborationId}/cancel`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirm:true})});await load();}
+  async function acceptPartial(){await api(`/api/collaborations/${collaborationId}/accept-partial`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirm:true})});await load();}
+  async function resume(){await api(`/api/collaborations/${collaborationId}/resume`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirmExternalState:true})});await load();}
+  async function relayPrimary(){await api(`/api/collaborations/${collaborationId}/relay-to-primary`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirm:true})});await load();}
   function defaultConclusionPath(){return`docs/conversation-${collaborationId.slice(0,8)}-conclusion.md`;}
   async function createConclusion(){
     if(conclusionCreating||enabledProviders().length!==2)return;
@@ -242,15 +243,15 @@
     const workspaceId=detail?.participants?.find((item:any)=>enabledProviders().includes(item.provider))?.workspaceId;
     if(!workspaceId)return;
     conclusionCreating=true;
-    try{const next=await api(`/api/collaborations/${collaborationId}/conclusion-markdown`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({workspaceId,relativePath,confirmWrite:true,confirmNoOverwrite:true})});detail={...detail,session:next.session};conclusionPath=next.file.relativePath;error="";await load();}catch(e){error=e instanceof Error?e.message:String(e);}finally{conclusionCreating=false;}
+    try{const next=await api(`/api/collaborations/${collaborationId}/conclusion-markdown`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({workspaceId,relativePath,confirmWrite:true,confirmNoOverwrite:true})});detail={...detail,session:next.session};conclusionPath=next.file.relativePath;error="";await load();}catch(e){error=e instanceof Error?e.message:String(e);}finally{conclusionCreating=false;}
   }
   function openConclusion(file:any){if(onopenfile&&file?.workspaceId&&file?.relativePath)onopenfile({path:file.relativePath,pathBase:"workspace",workspaceId:file.workspaceId,initialEdit:false});}
   async function deleteConclusion(file:any){
     if(conclusionDeleting||!file?.workspaceId||!file?.relativePath||!file?.revision||!confirm($t("conclusion.deleteConfirm",{path:file?.relativePath??""})))return;
     conclusionDeleting=true;
-    try{const next=await api(`/api/collaborations/${collaborationId}/conclusion-markdown`,{method:"DELETE",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({workspaceId:file.workspaceId,relativePath:file.relativePath,revision:file.revision,confirmDelete:true})});detail={...detail,session:next.session};conclusionPath=typeof next.session?.metadata?.conclusionRelativePath==="string"?next.session.metadata.conclusionRelativePath:file.relativePath;error="";await load();}catch(e){error=e instanceof Error?e.message:String(e);}finally{conclusionDeleting=false;}
+    try{const next=await api(`/api/collaborations/${collaborationId}/conclusion-markdown`,{method:"DELETE",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({workspaceId:file.workspaceId,relativePath:file.relativePath,revision:file.revision,confirmDelete:true})});detail={...detail,session:next.session};conclusionPath=typeof next.session?.metadata?.conclusionRelativePath==="string"?next.session.metadata.conclusionRelativePath:file.relativePath;error="";await load();}catch(e){error=e instanceof Error?e.message:String(e);}finally{conclusionDeleting=false;}
   }
-  const mutationKey=(name:string)=>{const existing=mutationKeys.get(name);if(existing)return existing;const key=crypto.randomUUID();mutationKeys.set(name,key);return key;};
+  const mutationKey=(name:string)=>{const existing=mutationKeys.get(name);if(existing)return existing;const key=uuid();mutationKeys.set(name,key);return key;};
   async function sendConversationMessage(){if(!nextMessage.trim()||submitting||!conversationInputVisible)return;submitting=true;const action=`message:${detail.session.controllerGeneration}:${nextMessage.trim()}`;try{const armed=currentRoleplayActive()?[...reminderTargets]:[];const next=await api(`/api/collaborations/${collaborationId}/messages`,{method:"POST",headers:{"Idempotency-Key":mutationKey(action)},body:JSON.stringify({prompt:nextMessage.trim(),generation:detail.session.controllerGeneration,...(armed.length?{reminderTargets:armed}:{})})});mutationKeys.delete(action);nextMessage="";reminderTargets=[];continuationMode="closed";liveStore.snapshot(next);}catch(e){error=e instanceof Error?e.message:String(e);}finally{submitting=false;}}
   async function addRounds(){if(submitting)return;submitting=true;continuationMode="adding-rounds";const action=`add-rounds:${detail.session.revision}`;try{const next=await api(`/api/collaborations/${collaborationId}/add-rounds`,{method:"POST",headers:{"Idempotency-Key":mutationKey(action)},body:JSON.stringify({count:5})});mutationKeys.delete(action);continuationMode="closed";liveStore.snapshot(next);}catch(e){continuationMode="closed";error=e instanceof Error?e.message:String(e);}finally{submitting=false;}}
   async function autoContinue(){if(submitting)return;submitting=true;continuationMode="auto-continuing";const action=`auto-continue:${detail.session.controllerGeneration}:${detail.session.metadata?.currentRound??0}`;try{const next=await api(`/api/collaborations/${collaborationId}/auto-continue`,{method:"POST",headers:{"Idempotency-Key":mutationKey(action)},body:JSON.stringify({count:5})});mutationKeys.delete(action);continuationMode="closed";liveStore.snapshot(next);}catch(e){continuationMode="closed";error=e instanceof Error?e.message:String(e);}finally{submitting=false;}}

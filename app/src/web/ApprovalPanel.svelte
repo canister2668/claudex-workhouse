@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "./uuid";
   import { AlertTriangle, Check, Clock3, ShieldAlert, X } from "@lucide/svelte";
   import { onMount } from "svelte";
   import { shouldPollAttention } from "./client-polling";
@@ -33,7 +34,7 @@
     const current=generation;
     busy=item.id;error="";
     try{
-      const request=approvalDecisionRequest(task,item.id,decision,crypto.randomUUID());
+      const request=approvalDecisionRequest(task,item.id,decision,uuid());
       await api(request.path,request.options);
       if(current===generation)approvals=approvals.filter(value=>value.id!==item.id);
     }catch(e){

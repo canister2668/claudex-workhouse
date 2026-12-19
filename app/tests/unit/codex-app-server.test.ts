@@ -2,11 +2,22 @@ import fs from"node:fs";
 import os from"node:os";
 import path from"node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CodexAppServerClient, codexAppServerArgs, codexRuntimeSelection, connectCodexAppServerWithRetry } from "../../src/server/codex/app-server";
+import { AppServerError, CodexAppServerClient, codexAppServerArgs, codexRuntimeSelection, connectCodexAppServerWithRetry, resumeCodexThread } from "../../src/server/codex/app-server";
 
 afterEach(()=>vi.restoreAllMocks());
 
 describe("Codex app-server initialization retry",()=>{
+  it("retries only a confirmed same-thread writer conflict before sending the turn",async()=>{
+    const request=vi.fn().mockRejectedValueOnce(new AppServerError("thread root already has an active writer")).mockResolvedValueOnce({thread:{id:"root"}});
+    expect(await resumeCodexThread({request},"root",{sandbox:"read-only"})).toEqual({thread:{id:"root"}});
+    expect(request).toHaveBeenCalledTimes(2);
+    for(const call of request.mock.calls)expect(call).toEqual(["thread/resume",{threadId:"root",excludeTurns:true,sandbox:"read-only"},30000]);
+  });
+  it.each([new Error("thread root already has an active writer"),new AppServerError("thread other already has an active writer"),new AppServerError("thread/resume timed out")])("does not replay ambiguous resume failures",async error=>{
+    const request=vi.fn().mockRejectedValue(error);
+    await expect(resumeCodexThread({request},"root",{})).rejects.toBe(error);
+    expect(request).toHaveBeenCalledTimes(1);
+  });
   it("does not bypass provider hook trust or inject user-home configuration",()=>{expect(codexAppServerArgs({})).toEqual(["app-server","--stdio"]);const joined=codexAppServerArgs({CLAUDEX_WORKHOUSE_ROOT:"/srv/claudex-workhouse"}).join(" ");expect(joined).not.toContain("hook");expect(joined).not.toContain("CODEX_HOME");expect(joined).not.toContain("/volume1/");});
   it("coexists with managed-provider tools in default tasks",()=>{expect(codexAppServerArgs({CLAUDEX_WORKHOUSE_ROOT:"/srv/claudex-workhouse"}).join(" ")).not.toContain("mcp_servers.claudex_workhouse");const args=codexAppServerArgs({CLAUDEX_WORKHOUSE_ROOT:"/srv/claudex-workhouse",CLAUDEX_WORKHOUSE_RUNTIME_PROFILE:"default",CLAUDEX_WORKHOUSE_CURRENT_TASK_ID:"codex:deck:test",CLAUDEX_WORKHOUSE_EMOTION_MCP_URL:"http://127.0.0.1:3999/mcp/codex",CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_TOKEN:"secret",CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_MCP_URL:"http://127.0.0.1:3999/mcp/claudex-workhouse"}),joined=args.join(" ");expect(joined).toContain("mcp_servers.claudex_workhouse.url");expect(joined).toContain("mcp_servers.claudex_workhouse_emotion.url");expect(joined).toContain("127.0.0.1:3999/mcp/codex");expect(joined).toContain("bearer_token_env_var");expect(joined).toContain("env_http_headers");expect(joined).toContain("tool_timeout_sec=130");expect(joined).not.toContain("secret");});
   it("keeps conversation workers emotion-only and free of project instructions",()=>{const joined=codexAppServerArgs({CLAUDEX_WORKHOUSE_RUNTIME_PROFILE:"conversation",CLAUDEX_WORKHOUSE_CURRENT_TASK_ID:"codex:deck:test",CLAUDEX_WORKHOUSE_EMOTION_MCP_URL:"http://127.0.0.1:3410/mcp/codex",CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_TOKEN:"secret"}).join(" ");expect(joined).toContain("project_doc_max_bytes=0");expect(joined).toContain("mcp_servers={}");expect(joined).toContain("mcp_servers.claudex_workhouse_emotion.url");expect(joined).not.toContain("mcp_servers.claudex_workhouse.url");});

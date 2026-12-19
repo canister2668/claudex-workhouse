@@ -20,6 +20,18 @@ function waiter(mode = "resume") {
 }
 
 describe("Codex worker reconnect completion", () => {
+  it("settles on a closed root thread without waiting for a missing turn/completed", async () => {
+    const { client, completion } = waiter();
+    client.onNotification({method:"thread/closed",params:{threadId:"child"}});
+    client.onNotification({method:"thread/closed",params:{threadId:"root"}});
+    await expect(completion).rejects.toThrow("thread closed before the turn completed");
+  });
+  it("turns callback exceptions into worker failures instead of crashing the process",async()=>{
+    const {client,completion,events}=waiter();
+    Object.freeze(events);
+    client.onNotification({method:"turn/completed",params:{threadId:"root"}});
+    await expect(completion).rejects.toThrow();
+  });
   it("waits through retry notifications and accepts the completed turn", async () => {
     const { client, completion, events } = waiter();
     client.onNotification({ method: "error", params: { threadId: "root", willRetry: true, error: { message: "Reconnecting... 2/5" } } });

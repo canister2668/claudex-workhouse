@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "./uuid";
   // Session-header switch for a provider's billing source (Claude or Codex).
   // It flips the same installation-wide setting as Settings › <provider> ›
   // Account; the next message in any session of that provider runs on it.
@@ -28,7 +29,7 @@
   async function change(checked: boolean) {
     saving = true;
     try {
-      const data = await requestJson(endpoint, { method: "PUT", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ mode: checked ? "api" : "subscription" }) });
+      const data = await requestJson(endpoint, { method: "PUT", headers: { "Idempotency-Key": uuid() }, body: JSON.stringify({ mode: checked ? "api" : "subscription" }) });
       if (data?.settings) { billing = data.settings; useApi = data.settings.mode === "api"; }
       error = "";
     } catch (cause) {

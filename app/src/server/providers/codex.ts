@@ -11,10 +11,11 @@ import { DeckDatabase } from "../db/client.js";
 import { runCommand, stripAnsi } from "../process.js";
 import { redactSensitiveText } from "../events.js";
 import type { AgentProvider, CreateTaskInput, DeckTask, ProjectConfig, UnifiedStatus } from "../types.js";
+import { localSessionProject } from "./session-project.js";
 import { listPendingApprovals, submitApprovalDecision, type ApprovalDecision } from "../approval-bridge.js";
 import { listPendingUserInputs, submitUserInput, type UserInputAnswers } from "../user-input-bridge.js";
 import { listAsyncUserInputs } from "../async-user-input.js";
-import { automationLevel, newestExecutionSettings, permissionForAutomation } from "../automation-level.js";
+import { automationLevel, codexSettingsPatch, newestExecutionSettings, permissionForAutomation } from "../automation-level.js";
 import { normalizeDelegationSettings } from "../delegation-settings.js";
 import {executionPolicyErrorCode,osExecutionIdentity,probeNativeSandbox,resolveExecutionPolicy,sandboxEnvironmentIdentity,trustedHostOptInValid,trustedHostSettingKey,type ExecutionPolicy,type SandboxCapability} from "../execution-policy.js";
 import {localizedTaskSuffix,normalizeStoredLocale} from "../ui-locale.js";
@@ -110,7 +111,7 @@ export class CodexProvider implements AgentProvider {
   private threadCacheFlush:Promise<void>|null=null;
   private taskListRefresh:Promise<void>|null=null;
   private taskListRefreshStartedAt=0;
-  private workerStateSignatures=new Map<string,{dev:number;ino:number;size:number;mtimeMs:number}>();
+  private workerStateSignatures=new Map<string,{dev:number;ino:number;size:number;mtimeMs:number;updatedAt:string;status:UnifiedStatus}>();
   private nativeCapability:SandboxCapability|null=null;
   constructor(private config: AppConfig, private db: DeckDatabase) {
     this.catalog = new CodexCatalog(config, db);
@@ -234,13 +235,29 @@ export class CodexProvider implements AgentProvider {
     }
   }
 
+  private async refreshMissingWorker(task:DeckTask){
+    const stateFile=this.stateFile(task.id);
+    // A worker that failed during module loading never wrote its first
+    // snapshot. Do not keep the queue gated on a dead launch indefinitely.
+    if(task.status!=="pending"||!task.commandMarker?.startsWith("claudex-workhouse-codex:"))return task;
+    if(task.pid){
+      try{process.kill(task.pid,0);return task;}
+      catch(error){if((error as NodeJS.ErrnoException).code!=="ESRCH")return task;}
+    }
+    if(fs.existsSync(stateFile))return task;
+    const updatedAt=now();
+    const failed=await this.db.upsertTask({...task,status:"failed",updatedAt,error:workerLostMessage(this.stderrFile(task.id)),metadata:{...task.metadata,activity:"failed",interruptionCause:"worker-process-lost",interruptionDetectedAt:updatedAt}});
+    this.taskSnapshot.applyAll([failed]);
+    return failed;
+  }
   private async refreshWorker(task: DeckTask) {
     try {
-      const stateFile=this.stateFile(task.id),stat=fs.statSync(stateFile),signature={dev:stat.dev,ino:stat.ino,size:stat.size,mtimeMs:stat.mtimeMs},previous=this.workerStateSignatures.get(task.id);
+      const stateFile=this.stateFile(task.id),stat=fs.statSync(stateFile,{throwIfNoEntry:false});
+      if(!stat)return await this.refreshMissingWorker(task);
+      const signature={dev:stat.dev,ino:stat.ino,size:stat.size,mtimeMs:stat.mtimeMs},previous=this.workerStateSignatures.get(task.id);
       const same=Boolean(previous&&previous.dev===signature.dev&&previous.ino===signature.ino&&previous.size===signature.size&&previous.mtimeMs===signature.mtimeMs),taskActive=["pending","queued","running","waiting","unknown"].includes(task.status);
-      if(same&&(!taskActive||this.processMatchesWorker(task)))return task;
+      if(same&&previous?.status===task.status&&previous.updatedAt===task.updatedAt&&(!taskActive||this.processMatchesWorker(task)))return task;
       const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-      this.workerStateSignatures.set(task.id,signature);
       const identity={...task,pid:state.pid??task.pid,pgid:state.pgid??task.pgid,processStart:state.processStart??task.processStart,commandMarker:state.marker??task.commandMarker},active=["pending","queued","running","waiting","unknown"].includes(state.status??task.status);
       if(active&&!this.processMatchesWorker(identity)){
         state.status="stopped";state.updatedAt=new Date().toISOString();state.error=state.error??workerLostMessage(this.stderrFile(task.id));state.interruptionCause="worker-process-lost";state.interruptionDetectedAt=state.updatedAt;
@@ -249,8 +266,11 @@ export class CodexProvider implements AgentProvider {
       const imageOutputs=mergePersistedImageOutputs(task.metadata?.imageOutputs,state.imageOutputs);
       const metadata={...withoutLegacyWorkspaceApprovalMetadata(task.metadata),activity:state.activity ?? task.metadata?.activity,errorCategory:state.errorCategory??task.metadata?.errorCategory,providerError:state.providerError===null?null:state.providerError??task.metadata?.providerError,modelTurnStarted:state.modelTurnStarted??task.metadata?.modelTurnStarted,contextUsage:state.contextUsage??task.metadata?.contextUsage,outputUsage:state.outputUsage??task.metadata?.outputUsage,finalMessageId:state.finalMessageId??task.metadata?.finalMessageId,parallelAgents:state.parallelAgents??task.metadata?.parallelAgents,...(imageOutputs.length?{imageOutputs}:{}),requestedAutomation:state.requestedAutomation??task.metadata?.requestedAutomation,effectiveSandbox:state.effectiveSandbox??task.metadata?.effectiveSandbox,effectiveApprovalPolicy:state.effectiveApprovalPolicy??task.metadata?.effectiveApprovalPolicy,executionBackend:state.executionBackend??task.metadata?.executionBackend,approvalLoop:state.approvalLoop??task.metadata?.approvalLoop,interruptionCause:state.interruptionCause??task.metadata?.interruptionCause,interruptionDetectedAt:state.interruptionDetectedAt??task.metadata?.interruptionDetectedAt,nativeTurn:typeof state.turnId==="string"&&state.turnId?{taskId:task.id,turnId:state.turnId}:(task.metadata?.nativeTurn as {taskId?:unknown}|undefined)?.taskId===task.id?task.metadata?.nativeTurn:undefined,rewindAppliedTaskId:state.rewindApplied===true||task.metadata?.rewindAppliedTaskId===task.id?task.id:undefined},heartbeatDue=active&&state.status!=="stopped"&&Date.now()-Date.parse(task.lastSeenAt??task.updatedAt)>60_000;
       const changed=task.threadId!==(state.threadId??task.threadId)||task.status!==(state.status??task.status)||task.updatedAt!==(state.updatedAt??task.updatedAt)||task.result!==(state.result??task.result)||task.error!==(state.error??null)||task.log!==(state.log??task.log)||task.pid!==(state.pid??task.pid)||task.pgid!==(state.pgid??task.pgid)||task.processStart!==(state.processStart??task.processStart)||JSON.stringify(task.metadata??{})!==JSON.stringify(metadata)||heartbeatDue;
+      const refreshed=changed?await this.db.upsertTask({ ...task, threadId: state.threadId ?? task.threadId, status: state.status ?? task.status, updatedAt: state.updatedAt ?? task.updatedAt, result: state.result ?? task.result, error: state.error ?? null, log: state.log ?? task.log, pid: state.pid ?? task.pid, pgid: state.pgid ?? task.pgid, processStart: state.processStart ?? task.processStart, lastSeenAt: now(), metadata }):task;
+      // A failed DB write must not make the next poll skip the same file.
+      this.workerStateSignatures.set(task.id,{...signature,status:refreshed.status,updatedAt:refreshed.updatedAt});
+      if(this.workerStateSignatures.size>4096)this.workerStateSignatures.delete(this.workerStateSignatures.keys().next().value!);
       if(!changed)return task;
-      const refreshed=await this.db.upsertTask({ ...task, threadId: state.threadId ?? task.threadId, status: state.status ?? task.status, updatedAt: state.updatedAt ?? task.updatedAt, result: state.result ?? task.result, error: state.error ?? null, log: state.log ?? task.log, pid: state.pid ?? task.pid, pgid: state.pgid ?? task.pgid, processStart: state.processStart ?? task.processStart, lastSeenAt: now(), metadata });
       // State-file timestamps can sit behind the snapshot watermark, so a
       // delta pass would never re-read this row -- keep the cache in step.
       this.taskSnapshot.applyAll([refreshed]);
@@ -489,16 +509,26 @@ export class CodexProvider implements AgentProvider {
 
   // Persisted Codex threads are the first-class initial view. Native metadata
   // refreshes this snapshot in the background instead of gating first paint.
-  private async cachedThreads(options:{cursor?:string|null;archived?:boolean;projectId?:string;source?:string;ownership?:string;status?:string;model?:string;search?:string},limit:number,error:string|null,after:CacheCursorState|null=null) {
+  async recentThreads(){
+    const {sessions}=await this.cachedThreads({archived:false},20,null,null,true);
+    return {sessions};
+  }
+
+  private async cachedThreads(options:{cursor?:string|null;archived?:boolean;projectId?:string;source?:string;ownership?:string;status?:string;model?:string;search?:string},limit:number,error:string|null,after:CacheCursorState|null=null,recentOnly=false) {
     const archived=Boolean(options.archived),snapshot=await this.threadSnapshotOrEmpty(archived),tasks=this.threadTaskSnapshot;this.scheduleThreadTaskRefresh();
     const activeByThread=new Map<string,DeckTask>();
     for(const task of tasks){
       if(!task.threadId)continue;
-      const current=activeByThread.get(task.threadId),newest=newestActiveCodexTask(current?[current,task]:[task]);
-      if(newest)activeByThread.set(task.threadId,newest);
+      if(!["pending","queued","running","waiting"].includes(task.status))continue;
+      const current=activeByThread.get(task.threadId);
+      if(!current||current.createdAt<task.createdAt)activeByThread.set(task.threadId,task);
     }
     const search=options.search?.trim().toLowerCase();
-    const rows=[...snapshot.threads.values()].map((item:any)=>{
+    // The unfiltered recent poll needs at most 20 rows. Resolve workspace
+    // paths and generate previews only for those visible threads.
+    let candidates=[...snapshot.threads.values()];
+    if(recentOnly)candidates=candidates.sort((a,b)=>String(b.updatedAt??"").localeCompare(String(a.updatedAt??""))).slice(0,limit);
+    const rows=candidates.map((item:any)=>{
       const location=resolveCodexThreadLocation(null,item,null),activeTask=activeByThread.get(item.threadId),status=activeTask?.status??item.status;
       return{...item,...location,preview:codexThreadPreview(activeTask,item,null),status,taskId:activeTask?.id??item.metadata?.workerTaskId??null,stale:true,canStop:Boolean(activeTask&&(activeTask.commandMarker?.startsWith("claudex-workhouse-codex:")||activeTask.jobId)),canMutate:Boolean(this.projectForCwd(location.cwd)||location.canMutate)};
     }).filter((item:any)=>(!options.projectId||item.projectId===options.projectId)
@@ -510,7 +540,7 @@ export class CodexProvider implements AgentProvider {
       .sort((left:any,right:any)=>String(right.updatedAt??"").localeCompare(String(left.updatedAt??"")));
     const eligible=after?rows.filter((item:any)=>{const updatedAt=String(item.updatedAt??""),id=String(item.threadId??item.taskId??"");return updatedAt<after.afterUpdatedAt||(updatedAt===after.afterUpdatedAt&&id<after.afterId);}):rows;
     const sessions=eligible.slice(0,limit),last=sessions.at(-1);
-    return { sessions, nextCursor:last&&eligible.length>sessions.length?this.cacheCursor(JSON.stringify({...options,cursor:undefined,limit}),last):null, stale:true, syncedAt:snapshot.syncedAt, ...(error?{error}:{}), capabilities:{search:true,turns:true,settings:true,delete:this.deleteVerified} };
+    return { sessions, nextCursor:!recentOnly&&last&&eligible.length>sessions.length?this.cacheCursor(JSON.stringify({...options,cursor:undefined,limit}),last):null, stale:true, syncedAt:snapshot.syncedAt, ...(error?{error}:{}), capabilities:{search:true,turns:true,settings:true,delete:this.deleteVerified} };
   }
 
   private nativeSearches = new Map<string,Promise<any>>();
@@ -569,11 +599,11 @@ export class CodexProvider implements AgentProvider {
   getModels(force = false) { return this.catalog.get(force); }
   validateSettings(settings:any){const level=automationLevel(settings.automationLevel,settings.permissionProfile);return this.catalog.validate({...settings,permissionProfile:settings.automationLevel?permissionForAutomation("codex",level):settings.permissionProfile});}
 
-  async updateThreadSettings(threadId: string, settings: any, persist=true) {
+  async updateThreadSettings(threadId: string, settings: any, persist:boolean|((row:any)=>Promise<any>)=true) {
     const stored = await this.db.getCodexThread(threadId);
     if (!stored) throw Object.assign(new Error("Codex thread not found."), { statusCode:404 });
-    const requestedPermission=settings.permissionProfile??stored.permissionProfile;
-    const level=automationLevel(settings.automationLevel,requestedPermission),valid=await this.catalog.validate({...settings,permissionProfile:settings.automationLevel?permissionForAutomation("codex",level):requestedPermission});
+    settings={model:stored.requestedModel,reasoningEffort:stored.requestedReasoningEffort,serviceTier:stored.requestedServiceTier,...settings,...codexSettingsPatch(stored,settings)};
+    const level=settings.automationLevel,valid=await this.catalog.validate(settings);
     const deferredLocation=Boolean(settings.deferWorkspaceChange&&settings.workspaceId),locationChanged=Boolean(settings.workspaceId&&!deferredLocation),metadata=withoutLegacyWorkspaceApprovalMetadata(stored.metadata);
     const updated = { ...stored, projectId:locationChanged?(settings.projectId??stored.projectId):stored.projectId,cwd:locationChanged?(settings.cwd??stored.cwd):stored.cwd,executionHostId:locationChanged?(settings.executionHostId??stored.executionHostId??"local"):stored.executionHostId,workspaceId:locationChanged?(settings.workspaceId??stored.workspaceId):stored.workspaceId,requestedModel:valid.model, requestedReasoningEffort:valid.reasoningEffort, requestedServiceTier:valid.serviceTier, permissionProfile:valid.permissionProfile, metadata:{...metadata,...(settings.workMode?{workMode:settings.workMode}:{}),automationLevel:level,...(locationChanged?{workspaceId:settings.workspaceId,executionHostId:settings.executionHostId??"local",workspaceChangedAt:settings.workspaceChangedAt??now()}:{}),...(deferredLocation?{nextProjectId:settings.projectId,nextWorkspaceId:settings.workspaceId,nextCanonicalWorkspacePath:settings.cwd,nextWorkspaceChangedAt:settings.workspaceChangedAt??now()}:{})}, settingsUpdatedAt:now(), updatedAt:stored.updatedAt ?? now() };
     // A thread-list poll can run while the settings write is awaiting SQLite.
@@ -586,8 +616,9 @@ export class CodexProvider implements AgentProvider {
     this.optimisticThreadRows.set(threadId,updated);snapshot.threads.set(threadId,updated);
     this.pendingThreadCacheRows.delete(threadId);
     if(persist)try{
-      const saved=await this.db.upsertCodexThread(updated);
+      const saved=typeof persist==="function"?await persist(updated):await this.db.upsertCodexThread(updated);
       if(this.optimisticThreadRows.get(threadId)===updated){const row=saved??updated;this.optimisticThreadRows.delete(threadId);this.recentThreadCacheRows.set(threadId,{row,expires:Date.now()+60_000});snapshot.threads.set(threadId,row);}
+      return saved??updated;
     }catch(error){
       if(this.optimisticThreadRows.get(threadId)===updated){
         this.optimisticThreadRows.delete(threadId);
@@ -672,11 +703,18 @@ export class CodexProvider implements AgentProvider {
     seedTaskEmotion(this.config.dataRoot,"codex",id,resumeThreadId);
     let stderrFd:number|null=null;
     try{stderrFd=fs.openSync(this.stderrFile(id),"a",0o600);}catch{/* diagnostics only; never block the launch */}
-    const child = spawn(process.execPath, [workerPath, this.stateFile(id), id, mode, input.project.realPath, marker, resumeThreadId ?? "", providerPrompt, JSON.stringify(settings)], {
+    let child;
+    try {
+    child = spawn(process.execPath, [workerPath, this.stateFile(id), id, mode, input.project.realPath, marker, resumeThreadId ?? "", providerPrompt, JSON.stringify(settings)], {
       cwd:input.project.realPath, detached:true, shell:false, windowsHide:true, stdio:["ignore","ignore",stderrFd??"ignore"],env:{...process.env,
-        CLAUDEX_WORKHOUSE_ROOT:this.config.appRoot,CLAUDEX_WORKHOUSE_APP_ROOT:this.config.appRoot,CLAUDEX_WORKHOUSE_DATA_ROOT:this.config.dataRoot,TMPDIR:taskTempDir,TMP:taskTempDir,TEMP:taskTempDir,CLAUDEX_WORKHOUSE_RUNTIME_PROFILE:runtimeProfile,CLAUDEX_WORKHOUSE_CONVERSATION_ATTACHMENTS:JSON.stringify(runtimeProfile==="conversation"?conversationAttachmentPaths(input.prompt,path.join(this.config.dataDir,"uploads")):[]),CLAUDEX_WORKHOUSE_DELEGATION_SETTINGS:serializedDelegation,...emotionMcpEnvironment("codex",this.config.port,id,undefined,runtimeProfile),CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_MCP_URL:`http://127.0.0.1:${this.config.port}/mcp/claudex-workhouse`,CLAUDEX_WORKHOUSE_CURRENT_TASK_ID:id,CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_TOKEN:managedProviderToken,...externalMcp.environment,...billingEnvironment}
+        CLAUDEX_WORKHOUSE_ROOT:this.config.appRoot,CLAUDEX_WORKHOUSE_APP_ROOT:this.config.appRoot,CLAUDEX_WORKHOUSE_DATA_ROOT:this.config.dataRoot,TMPDIR:taskTempDir,TMP:taskTempDir,TEMP:taskTempDir,CLAUDEX_WORKHOUSE_RUNTIME_PROFILE:runtimeProfile,CLAUDEX_WORKHOUSE_CONVERSATION_ATTACHMENTS:JSON.stringify(runtimeProfile==="conversation"||runtimeProfile==="browser"?conversationAttachmentPaths(input.prompt,path.join(this.config.dataDir,"uploads")):[]),CLAUDEX_WORKHOUSE_DELEGATION_SETTINGS:serializedDelegation,...emotionMcpEnvironment("codex",this.config.port,id,undefined,runtimeProfile),CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_MCP_URL:`http://127.0.0.1:${this.config.port}/mcp/claudex-workhouse`,CLAUDEX_WORKHOUSE_CURRENT_TASK_ID:id,CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_TOKEN:managedProviderToken,...externalMcp.environment,...billingEnvironment}
     });
-    if(stderrFd!==null)fs.closeSync(stderrFd);
+    } finally {if(stderrFd!==null)fs.closeSync(stderrFd);}
+    const launched=child;
+    await new Promise<void>((resolve,reject)=>{
+      launched.once("error",reject);
+      launched.once("spawn",resolve);
+    });
     child.unref();
     const createdAt = now();
     return this.db.upsertTask({
@@ -706,7 +744,7 @@ export class CodexProvider implements AgentProvider {
   async sendMessage(task: DeckTask, prompt: string) {
     if (!task.threadId) throw new Error("A confirmed thread ID is required for follow-up requests.");
     const thread = await this.db.getCodexThread(task.threadId).catch(() => null);
-    const project = this.config.projects.find((item) => item.id === task.projectId && item.enabled) ?? this.projectForThread(task.cwd ?? thread?.cwd);
+    const project = localSessionProject(this.config, task, { requireEnabled: true }) ?? this.projectForThread(task.cwd ?? thread?.cwd);
     const identity=await this.restoreLocalIdentity(task,thread,project);
     const settings=newestExecutionSettings(thread,task);
     const customTitle=typeof thread?.metadata?.customTitle==="string"?thread.metadata.customTitle:typeof task.metadata?.customTitle==="string"?task.metadata.customTitle:null;
@@ -719,7 +757,7 @@ export class CodexProvider implements AgentProvider {
   async rewindThread(task: DeckTask, prompt: string, point: { beforeTurnId: string; branch: boolean }) {
     if (!task.threadId) throw new Error("A confirmed thread ID is required to edit an earlier input.");
     const thread = await this.db.getCodexThread(task.threadId).catch(() => null);
-    const project = this.config.projects.find((item) => item.id === task.projectId && item.enabled) ?? this.projectForThread(task.cwd ?? thread?.cwd);
+    const project = localSessionProject(this.config, task, { requireEnabled: true }) ?? this.projectForThread(task.cwd ?? thread?.cwd);
     const identity=await this.restoreLocalIdentity(task,thread,project);
     const settings=newestExecutionSettings(thread,task);
     const customTitle=typeof thread?.metadata?.customTitle==="string"?thread.metadata.customTitle:typeof task.metadata?.customTitle==="string"?task.metadata.customTitle:null;
@@ -731,7 +769,7 @@ export class CodexProvider implements AgentProvider {
   async compactThread(task: DeckTask) {
     if (!task.threadId) throw new Error("A confirmed thread ID is required for context compaction.");
     const thread=await this.db.getCodexThread(task.threadId).catch(()=>null);
-    const project=this.config.projects.find(item=>item.id===task.projectId&&item.enabled)??this.projectForThread(task.cwd??thread?.cwd);
+    const project=localSessionProject(this.config,task,{requireEnabled:true})??this.projectForThread(task.cwd??thread?.cwd);
     const identity=await this.restoreLocalIdentity(task,thread,project);
     const settings=newestExecutionSettings(thread,task);
     const customTitle=typeof thread?.metadata?.customTitle==="string"?thread.metadata.customTitle:typeof task.metadata?.customTitle==="string"?task.metadata.customTitle:null;
@@ -797,6 +835,7 @@ export class CodexProvider implements AgentProvider {
     if (!["pending", "queued", "running", "waiting", "unknown"].includes(task.status)) throw Object.assign(new Error("Only active tasks can be stopped."), { statusCode:409 });
     if (task.commandMarker?.startsWith("claudex-workhouse-codex:")) {
       task = await this.refreshWorker(task);
+      if(TERMINAL_TASK_STATUS.has(task.status))return task;
       if (!this.processMatchesWorker(task)) throw Object.assign(new Error("Codex worker identity no longer matches the recorded process."), { statusCode:409 });
       if (usesWindowsWorkerLiveness()) {
         // Codex interrupts its turn before exiting, which takes up to 5 s.
@@ -805,10 +844,17 @@ export class CodexProvider implements AgentProvider {
         const current=await this.refreshWorker(task);
         return this.db.upsertTask({ ...current, status:"stopped", updatedAt:now() });
       }
-      process.kill(-task.pgid!, "SIGTERM");
-      for(let i=0;i<20;i++){await new Promise(resolve=>setTimeout(resolve,250));const current=await this.refreshWorker(task);if(!this.processMatchesWorker(current))return this.db.upsertTask({...current,status:"stopped",updatedAt:now()});}
-      if(this.processMatchesWorker(task))process.kill(-task.pgid!,"SIGKILL");
-      return this.db.upsertTask({ ...task, status:"stopped", updatedAt:now() });
+      // Give the worker time to interrupt the turn and release its native
+      // writer. Killing the whole group first races that RPC with process exit.
+      try{process.kill(task.pid!,"SIGTERM");}catch(error){if((error as NodeJS.ErrnoException).code!=="ESRCH")throw error;}
+      for(let i=0;i<80&&this.processMatchesWorker(task);i++)await new Promise(resolve=>setTimeout(resolve,100));
+      if(this.processMatchesWorker(task)){
+        try{process.kill(-task.pgid!,"SIGKILL");}catch(error){if((error as NodeJS.ErrnoException).code!=="ESRCH")throw error;}
+        for(let i=0;i<20&&this.processMatchesWorker(task);i++)await new Promise(resolve=>setTimeout(resolve,100));
+      }
+      if(this.processMatchesWorker(task))throw Object.assign(new Error("Codex worker has not exited yet."),{statusCode:409});
+      markWorkerStateStopped(this.stateFile(task.id));
+      return this.refreshWorker(task);
     }
     if (!task.jobId) throw Object.assign(new Error("No verified cx job is linked to this session."), { statusCode:403 });
     const project = this.config.projects.find((item) => item.id === task.projectId)!;

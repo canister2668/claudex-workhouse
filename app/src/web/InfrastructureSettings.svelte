@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "./uuid";
   import { onMount } from "svelte";
   import {
     CheckCircle2,
@@ -174,7 +175,7 @@
       remediation:item.remediation&&typeof item.remediation==="object"?item.remediation:undefined
     })): [];
     return{
-      id:String(value.id??crypto.randomUUID()),
+      id:String(value.id??uuid()),
       targetType:value.targetType==="execution-host"?"execution-host":"server",
       targetId:String(value.targetId??"local"),
       startedAt:String(value.startedAt??new Date().toISOString()),
@@ -248,7 +249,7 @@
     healthBusy="server";
     notice="";
     try{
-      healthRun=responseHealth(await api("/api/infrastructure/health/server",{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:"{}"}));
+      healthRun=responseHealth(await api("/api/infrastructure/health/server",{method:"POST",headers:{"Idempotency-Key":uuid()},body:"{}"}));
       if(server&&healthRun)server={...server,healthStatus:healthRun.overall,lastHealthCheck:healthRun};
     }catch(error){notice=error instanceof Error?error.message:String(error)}
     finally{healthBusy="";}
@@ -258,7 +259,7 @@
     healthBusy=hostId;
     notice="";
     try{
-      const run=responseHealth(await api(`/api/infrastructure/health/hosts/${encodeURIComponent(hostId)}`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:"{}"}));
+      const run=responseHealth(await api(`/api/infrastructure/health/hosts/${encodeURIComponent(hostId)}`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:"{}"}));
       healthRun=run;
       if(run)hosts=hosts.map(item=>item.id===hostId?{...item,healthStatus:run.overall,lastHealthCheck:run}:item);
     }catch(error){notice=error instanceof Error?error.message:String(error)}
@@ -296,7 +297,7 @@
     const endpoint=String(action.payload?.endpoint??"");
     healthBusy=`action:${item.key}`;
     try{
-      await api(endpoint,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify(action.payload?.body??{})});
+      await api(endpoint,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify(action.payload?.body??{})});
       const target=visibleHealth;
       if(target?.targetType==="execution-host")await runHostHealth(target.targetId);
       else await runServerHealth();
@@ -308,14 +309,14 @@
     const displayName=prompt($t("host.displayName"),item.displayName)?.trim();
     if(!displayName||displayName===item.displayName)return;
     try{
-      await api(`/api/hosts/${encodeURIComponent(item.id)}`,{method:"PATCH",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({displayName})});
+      await api(`/api/hosts/${encodeURIComponent(item.id)}`,{method:"PATCH",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({displayName})});
       await load();
     }catch(error){notice=error instanceof Error?error.message:String(error)}
   }
   async function rotateCredential(item:Host){
     if(item.type!=="worker"||!confirm($t("host.rotateCredentialConfirm",{name:item.displayName})))return;
     try{
-      await api(`/api/hosts/${encodeURIComponent(item.id)}/credential/rotate`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({confirm:true})});
+      await api(`/api/hosts/${encodeURIComponent(item.id)}/credential/rotate`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirm:true})});
       notice=$t("host.credentialRotated");
       await load();
     }catch(error){notice=error instanceof Error?error.message:String(error)}
@@ -325,14 +326,14 @@
     const disabled=item.status!=="disabled";
     if(!confirm($t(disabled?"host.disableConfirm":"host.enableConfirm",{name:item.displayName})))return;
     try{
-      await api(`/api/hosts/${encodeURIComponent(item.id)}/disable`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({disabled,confirm:true})});
+      await api(`/api/hosts/${encodeURIComponent(item.id)}/disable`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({disabled,confirm:true})});
       await load();
     }catch(error){notice=error instanceof Error?error.message:String(error)}
   }
   async function revoke(item:Host){
     if(item.type!=="worker"||!confirm($t("host.revokeConfirm",{name:item.displayName})))return;
     try{
-      await api(`/api/hosts/${encodeURIComponent(item.id)}/revoke`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({confirm:true})});
+      await api(`/api/hosts/${encodeURIComponent(item.id)}/revoke`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirm:true})});
       await load();
     }catch(error){notice=error instanceof Error?error.message:String(error)}
   }
@@ -341,7 +342,7 @@
     const enabled=!executionBackend?.trustedHost?.enabled;
     if(enabled&&!confirm($t("host.trustedAutoConfirm")))return;
     try{
-      await api(`/api/hosts/${encodeURIComponent(selectedHost)}/trusted-auto`,{method:"PUT",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({enabled,provider:"codex",confirmNoSandbox:true,version:1})});
+      await api(`/api/hosts/${encodeURIComponent(selectedHost)}/trusted-auto`,{method:"PUT",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({enabled,provider:"codex",confirmNoSandbox:true,version:1})});
       await loadExecutionBackend();
       notice=$t(enabled?"host.trustedAutoEnabled":"host.trustedAutoDisabled");
     }catch(error){notice=error instanceof Error?error.message:String(error)}
@@ -349,7 +350,7 @@
   async function reprobeSandbox(){
     if(selectedHost!=="local")return;
     try{
-      const data=await api(`/api/hosts/${encodeURIComponent(selectedHost)}/execution-backend/reprobe`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({confirm:true})});
+      const data=await api(`/api/hosts/${encodeURIComponent(selectedHost)}/execution-backend/reprobe`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirm:true})});
       executionBackend={...executionBackend,nativeSandbox:data.nativeSandbox};
       notice=$t("host.sandboxReprobed");
     }catch(error){notice=error instanceof Error?error.message:String(error)}
@@ -357,7 +358,7 @@
 
   async function startPairing(){
     try{
-      const result=await api("/api/hosts/pairings",{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:"{}"});
+      const result=await api("/api/hosts/pairings",{method:"POST",headers:{"Idempotency-Key":uuid()},body:"{}"});
       pairing=result.pairing;
       workerInstaller=null;
       await loadWorkerInstaller();
@@ -370,7 +371,7 @@
     try{
       workerInstaller=await api("/api/deployment/worker-instructions",{
         method:"POST",
-        headers:{"Idempotency-Key":crypto.randomUUID()},
+        headers:{"Idempotency-Key":uuid()},
         body:JSON.stringify({
           platform:workerPlatform,
           architecture:workerPlatform==="windows"?"x64":workerArchitecture,
@@ -496,7 +497,7 @@
     try{
       planResult=await api("/api/deployment/plans",{
         method:"POST",
-        headers:{"Idempotency-Key":crypto.randomUUID()},
+        headers:{"Idempotency-Key":uuid()},
         body:JSON.stringify({
           target:"main-server",
           platform:planPlatform,

@@ -114,3 +114,18 @@ describe("recent terminal sessions", () => {
     expect(chooseProviderRecent(completed,resumed)).toBe(resumed);
   });
 });
+
+it("does not reopen a finished task on a stale list, but accepts a newer resume",()=>{
+  const row={id:"one",provider:"codex",status:"running",updatedAt:"2026-08-03T11:00:00Z"};
+  const state=createTaskState<typeof row>();
+  let rows:typeof row[]=[];
+  const stop=state.subscribe(value=>rows=value);
+  state.replace([row]);
+  state.patchStatus("codex","one","completed","2026-08-03T11:00:01Z");
+  state.replaceProvider("codex",[row]);
+  state.upsert(row);
+  expect(rows[0].status).toBe("completed");
+  state.upsert({...row,updatedAt:"2026-08-03T11:00:02Z"});
+  expect(rows[0].status).toBe("running");
+  stop();
+});

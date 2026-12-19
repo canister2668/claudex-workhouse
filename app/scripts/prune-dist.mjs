@@ -4,6 +4,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
+const started=performance.now();
+let keptBytes=0,removedBytes=0;
 const KEEP_MS = 7 * 86400000;
 const root = new URL("../dist", import.meta.url).pathname;
 
@@ -16,7 +18,11 @@ for (const dir of [path.join(root, "assets"), root]) {
     const file = path.join(dir, name);
     try {
       const stat = fs.statSync(file);
-      if (stat.isFile() && Date.now() - stat.mtimeMs > KEEP_MS) fs.rmSync(file, { force: true });
+      if(!stat.isFile())continue;
+      if(Date.now()-stat.mtimeMs>KEEP_MS){
+        fs.rmSync(file,{force:true});
+        removedBytes+=stat.size;
+      }else keptBytes+=stat.size;
     } catch { /* ignore */ }
   }
 }
@@ -32,10 +38,13 @@ let removed = 0;
 const mirror = (relative) => {
   let entries = [];
   try { entries = fs.readdirSync(path.join(emoticons, relative), { withFileTypes: true }); } catch { return; }
+  let originals;
+  try { originals=new Set(fs.readdirSync(path.join(source,relative))); }
+  catch(error){ if(error.code!=="ENOENT")throw error; originals=new Set(); }
   for (const entry of entries) {
     const next = path.join(relative, entry.name);
     if (entry.isDirectory()) { mirror(next); continue; }
-    if (fs.existsSync(path.join(source, next))) continue;
+    if (originals.has(entry.name)) continue;
     fs.rmSync(path.join(emoticons, next), { force: true });
     removed += 1;
   }
@@ -44,3 +53,4 @@ if (fs.existsSync(source)) {
   mirror("");
   console.log(`emoticons mirrored (${removed} stale file${removed === 1 ? "" : "s"} removed)`);
 }
+console.log(`asset maintenance: retained=${keptBytes} removed=${removedBytes} bytes in ${Math.round(performance.now()-started)}ms`);

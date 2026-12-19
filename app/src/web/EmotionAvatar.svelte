@@ -5,7 +5,7 @@
   import AvatarOutfitPicker from "./AvatarOutfitPicker.svelte";
   import { emotionAssetUrl } from "./collaboration-assets";
   import { emotionAssetFile, emotionStateMatchesContext, localizedEmotionCopy, statusEmotion, type EmotionAssetEntry } from "./emotion-state";
-  import { subscribeEmotionStream, type EmotionTaskStates } from "./emotion-stream";
+  import { currentEmotionSnapshot, subscribeEmotionStream, type EmotionTaskStates } from "./emotion-stream";
   import { locale, t } from "./i18n";
   import { avatarDisplayMode, providerNameMark } from "./provider-name-mark";
 
@@ -231,9 +231,11 @@
     event.preventDefault();
   }
 
+  function applySnapshot(value:ReturnType<typeof currentEmotionSnapshot>){state={...state,...value.state};codexState={...codexState,...value.codexState};grokState={...grokState,...value.grokState};deepseekState={...deepseekState,...value.deepseekState};ollamaState={...ollamaState,...value.ollamaState};antigravityState={...antigravityState,...value.antigravityState};taskStates=value.taskStates;outfitsByProvider=value.outfitsByProvider;assets=value.assets;inputMode=value.mode;bootstrapStatus=value.bootstrapStatus;}
+  $: if(mounted&&ctxEngine!==undefined)applySnapshot(currentEmotionSnapshot());
   onMount(() => {
     mounted=true;scheduleCollapse();
-    const unsubscribe=subscribeEmotionStream(value=>{state={...state,...value.state};codexState={...codexState,...value.codexState};grokState={...grokState,...value.grokState};deepseekState={...deepseekState,...value.deepseekState};ollamaState={...ollamaState,...value.ollamaState};antigravityState={...antigravityState,...value.antigravityState};taskStates=value.taskStates;outfitsByProvider=value.outfitsByProvider;assets=value.assets;inputMode=value.mode;bootstrapStatus=value.bootstrapStatus;});
+    const unsubscribe=subscribeEmotionStream(applySnapshot,()=>ctxEngine);
     const visibility = () => { if (document.visibilityState === "hidden")clearCollapseTimer();else scheduleCollapse(); };
     document.addEventListener("visibilitychange", visibility);
     return () => { mounted=false;document.removeEventListener("visibilitychange", visibility);window.removeEventListener("pointerup",endPointerInteraction);window.removeEventListener("pointercancel",endPointerInteraction);clearCollapseTimer();unsubscribe(); };
@@ -245,7 +247,7 @@
     <aside bind:this={asideEl} class="emotion-side size-{sizeStep}" class:draggable={allowDrag&&dragEnabled} class:collapsed style={allowDrag&&pos ? `left:${pos.x}px;top:${pos.y}px;right:auto;bottom:auto;` : ""} onpointerdown={beginPointerInteraction} onpointerenter={hoverStart} onpointerleave={hoverEnd}>
       <!-- svelte-ignore a11y_no_noninteractive_tabindex (role and tabindex are paired when this card is collapsible) -->
       <div class="avatar-panel" role={collapsible||externalState?.action?"button":undefined} tabindex={collapsible||externalState?.action?0:undefined} aria-label={externalState?.action?statusLine:collapsible?(collapsed?$t("avatar.expandStatus"):$t("avatar.collapseStatus")):undefined} aria-expanded={collapsible?!collapsed:undefined} onclick={handlePanelClick} onkeydown={(e) => { if ((collapsible||externalState?.action)&&(e.key === "Enter"||e.key === " ") && !dragEnabled){e.preventDefault();handlePanelClick();} }}>
-        {#if $avatarDisplayMode==="name-mark"}<span class="avatar-visual provider-name-mark" data-provider={markProvider} aria-hidden="true">{nameMark}</span>{:else}{#key `${imageKey}:${fallbackStep}`}<img class="avatar-visual" src={candidates[fallbackStep]} alt={emotion} onerror={onError} draggable="false"/>{/key}{/if}
+        {#if $avatarDisplayMode==="name-mark"}<span class="avatar-visual provider-name-mark" data-provider={markProvider} aria-hidden="true">{nameMark}</span>{:else}{#key `${imageKey}:${fallbackStep}`}<img decoding="async" class="avatar-visual" src={candidates[fallbackStep]} alt={emotion} onerror={onError} draggable="false"/>{/key}{/if}
         <div class="avatar-texts" aria-hidden={collapsed}>
           {#if nameLabel}<p class="avatar-name">{nameLabel}</p>{/if}
           {#if line}<p class="avatar-line">{line}</p>{/if}
@@ -272,11 +274,11 @@
     </aside>
   {:else}
     <button class="avatar-mini" class:open={onMiniClick?miniExpanded:open} onclick={() => onMiniClick?onMiniClick():(open=!open)} aria-label={resolvedMiniLabel} aria-expanded={onMiniClick?miniExpanded:open} title={statusLine || line || resolvedMiniLabel}>
-      {#if $avatarDisplayMode==="name-mark"}<span class="avatar-visual provider-name-mark" data-provider={markProvider} aria-hidden="true">{nameMark}</span>{:else}{#key `${imageKey}:${fallbackStep}`}<img class="avatar-visual" src={candidates[fallbackStep]} alt={emotion} onerror={onError} draggable="false"/>{/key}{/if}
+      {#if $avatarDisplayMode==="name-mark"}<span class="avatar-visual provider-name-mark" data-provider={markProvider} aria-hidden="true">{nameMark}</span>{:else}{#key `${imageKey}:${fallbackStep}`}<img decoding="async" class="avatar-visual" src={candidates[fallbackStep]} alt={emotion} onerror={onError} draggable="false"/>{/key}{/if}
     </button>
     {#if open&&!onMiniClick}
       <div class="avatar-pop" role="status">
-        {#if $avatarDisplayMode==="name-mark"}<span class="avatar-visual provider-name-mark" data-provider={markProvider} aria-hidden="true">{nameMark}</span>{:else}<img class="avatar-visual" src={candidates[fallbackStep]} alt={emotion} onerror={onError} draggable="false"/>{/if}
+        {#if $avatarDisplayMode==="name-mark"}<span class="avatar-visual provider-name-mark" data-provider={markProvider} aria-hidden="true">{nameMark}</span>{:else}<img decoding="async" class="avatar-visual" src={candidates[fallbackStep]} alt={emotion} onerror={onError} draggable="false"/>{/if}
         {#if line}<p class="avatar-line">{line}</p>{/if}
         {#if statusLine}<p class="avatar-status">{statusLine}</p>{/if}
       </div>

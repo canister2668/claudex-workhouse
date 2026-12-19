@@ -26,11 +26,12 @@
   import CodexBillingCard from "./CodexBillingCard.svelte";
   import SpeedCostNotice from "../SpeedCostNotice.svelte";
   import { PROVIDER_TABS, type ProviderTab } from "./settings-nav";
+  import type { ClaudeTokenStatus } from "../claude-token";
 
   type ProviderId = "codex" | "claude" | "deepseek" | "ollama" | "antigravity" | "grok";
   type CompatibleProvider = "antigravity" | "deepseek" | "ollama" | "grok";
   type ConnectionAuthProvider = "codex" | "claude" | "antigravity" | "grok";
-  type ProviderAccount = { provider: ProviderId; state: "unavailable" | "disconnected" | "unknown" | "connected"; accountType: string | null; planType: string | null; emailMasked: string | null; errorCategory: string | null; checkedAt: string };
+  type ProviderAccount = { provider: ProviderId; state: "unavailable" | "disconnected" | "unknown" | "connected"; accountType: string | null; planType: string | null; emailMasked: string | null; errorCategory: string | null; checkedAt: string; longLivedToken?: boolean; apiKeyOverrideWarning?: boolean; reloginRequired?: boolean; lastAuthenticatedAt?: string | null; claudeToken?: ClaudeTokenStatus };
   type RuntimeStatus = { provider: ProviderId | "gemini-cli"; name: string; current: string | null; latest: string | null; updateAvailable: boolean | null; managed: boolean; source: string; checkedAt: string | null; canUpdate: boolean; checksum: string | null; checksumSource?: "package" | "binary" | null; fault?: string | null; management: "managed" | "external" | "api"; dependsOn: "codex" | "claude" | null; configured: boolean | null };
   type AntigravityExecutionSettings = { version: 1; backend: "consumer" | "vertex" | "vertex-agent"; vertex: { projectId: string; location: string; credentialsPath: string; creditsUrl: string } };
   type GeminiCliReadiness = { installed: boolean; source: string | null; version: string | null; ripgrep: boolean; projectId: string; location: string; credentials: string };
@@ -126,6 +127,8 @@
   export let submitAuthCode: (provider: "claude" | "antigravity") => void;
   export let cancelProviderLogin: (provider: ConnectionAuthProvider) => void;
   export let logoutProvider: (provider: ConnectionAuthProvider) => void;
+  export let claudeTokenAction: (action: any) => void = () => {};
+  export let claudeTokenBusy = false;
   export let copy: (value: string | null) => void;
   export let onauthcode: (provider: ConnectionAuthProvider, value: string) => void;
   export let compatibleProviderSettings: Record<"deepseek" | "ollama", any>;
@@ -257,7 +260,7 @@
   <SettingsSection title={$t("settings.providerTab.account")}>
     <svelte:fragment slot="actions"><button type="button" disabled={providerAccountsLoading} onclick={onrefreshaccounts}><RefreshCw size={14} class={providerAccountsLoading ? "spin" : ""}/>{$t(providerAccountsLoading ? "status.checking" : "common.refreshStatus")}</button></svelte:fragment>
     <div class="provider-connections single">
-      <ProviderConnectionCard {provider} {account} {providerAccountsLoading} attempt={authAttempts[provider]} {runningAttempt} feedback={authFeedback[provider]} authCode={authCodes[provider] ?? ""} {antigravityUsesVertex} {providerName} {accountStatusLabel} {planLabel} {authErrorLabel} {startProviderLogin} {submitAuthCode} {cancelProviderLogin} {logoutProvider} {copy} {onauthcode}
+      <ProviderConnectionCard {provider} {account} {providerAccountsLoading} attempt={authAttempts[provider]} {runningAttempt} feedback={authFeedback[provider]} authCode={authCodes[provider] ?? ""} {antigravityUsesVertex} {providerName} {accountStatusLabel} {planLabel} {authErrorLabel} {startProviderLogin} {submitAuthCode} {cancelProviderLogin} {logoutProvider} {claudeTokenAction} {claudeTokenBusy} {copy} {onauthcode}
         compatibleSettings={provider === "deepseek" || provider === "ollama" ? compatibleProviderSettings[provider] : undefined} compatibleSecret={provider === "deepseek" || provider === "ollama" ? compatibleProviderSecrets[provider] : ""} {compatibleProviderSaving} {updateCompatibleBaseUrl} {updateCompatibleSecret} {saveCompatibleProvider} {loadProviderAccounts}/>
     </div>
     <p class="provider-scope-notice">{$t("provider.connectionScope")}</p>

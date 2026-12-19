@@ -298,8 +298,12 @@ export class HostWorkspaceManager {
     if(!requested||requested.includes("\0")||path.isAbsolute(requested)||!requested.toLowerCase().endsWith(".md"))throw Object.assign(new Error("A relative Markdown path is required."),{statusCode:400,code:"MARKDOWN_PATH_REQUIRED"});
     const target=path.resolve(workspace.canonicalPath,requested);
     if(!inside(workspace.canonicalPath,target)||target===workspace.canonicalPath)throw Object.assign(new Error("Markdown path escaped the Workspace."),{statusCode:403,code:"WORKSPACE_PATH_ESCAPE"});
-    const parent=path.dirname(target),parentReal=fs.realpathSync(parent);
-    if(!inside(workspace.canonicalPath,parentReal)&&parentReal!==workspace.canonicalPath)throw Object.assign(new Error("Markdown parent escaped the Workspace."),{statusCode:403,code:"WORKSPACE_PATH_ESCAPE"});
+    const parent=path.dirname(target),insideWorkspace=(real:string)=>real===workspace.canonicalPath||inside(workspace.canonicalPath,real);
+    let existing=parent;while(!fs.existsSync(existing)&&existing!==workspace.canonicalPath)existing=path.dirname(existing);
+    if(!insideWorkspace(fs.realpathSync(existing)))throw Object.assign(new Error("Markdown parent escaped the Workspace."),{statusCode:403,code:"WORKSPACE_PATH_ESCAPE"});
+    if(existing!==parent)fs.mkdirSync(parent,{recursive:true,mode:0o700});
+    const parentReal=fs.realpathSync(parent);
+    if(!insideWorkspace(parentReal))throw Object.assign(new Error("Markdown parent escaped the Workspace."),{statusCode:403,code:"WORKSPACE_PATH_ESCAPE"});
     if(fs.existsSync(target))throw Object.assign(new Error("The Markdown destination already exists."),{statusCode:409,code:"MARKDOWN_ALREADY_EXISTS"});
     const body=content.endsWith("\n")?content:`${content}\n`;
     if(Buffer.byteLength(body,"utf8")>256*1024)throw Object.assign(new Error("Markdown conclusion exceeds 256 KiB."),{statusCode:413,code:"MARKDOWN_TOO_LARGE"});

@@ -21,6 +21,7 @@ import{consumeShareTargetPayload,nativeShareTargetNavigation}from"./share-target
 import rateLimit from "@fastify/rate-limit";
 import { bypassGlobalRateLimit, globalRateLimitKey } from "./rate-limit-policy.js";
 import { EMBEDDED_APP_CSP, EMBEDDED_APP_PREFIX, registerEmbeddedApps } from "./embedded-apps.js";
+import { nonCanonicalRequestTarget } from "./security/request-target.js";
 import fastifyWebsocket from "@fastify/websocket";
 import { z } from "zod";
 import { applyManagedTempEnvironment, ensureRuntimeDirectories, loadConfig } from "./config.js";
@@ -51,7 +52,8 @@ import { registerEmotionMcp } from "./mcp-emotion.js";
 import {MCP_REGISTRY_SETTING_KEY,externalMcpProviderSupport,mcpRegistryPutSchema,normalizeMcpRegistrySettings,publicMcpRegistrySettings} from "./mcp-registry.js";
 import {McpSecretStore} from "./mcp-secrets.js";
 import {registerExternalMcpProxy} from "./external-mcp-proxy.js";
-import { createStreamEndCheck, cleanupStreamEvents, mergeStreamAgentLifecycle, readStreamAgentLifecycle, readStreamEvents, readStreamFileChanges, sseResumeSequence, staleClaudeTerminalSequences, STREAM_REPLAY_LIMIT } from "./stream-events.js";
+import { expireStreamCache, followStream, createStreamEndCheck, cleanupStreamEvents, mergeStreamAgentLifecycle, readStreamAgentLifecycle, readStreamEvents, readStreamFileChanges, sseResumeSequence, staleClaudeTerminalSequences, STREAM_REPLAY_LIMIT } from "./stream-events.js";
+import { abnormalWorkerExit, isActiveTaskStatus, latestActivityAt, workerProcessAlive, workerStateFileMtime, workspaceChangeAt, type TaskActivitySnapshot } from "./task-activity.js";
 import {mergePersistedImageOutputs,persistedImageOutputEvents,persistedImageOutputsFromEvents} from "./image-outputs.js";
 import { observedTokenUsage, codexQuotaForModel, mapAntigravityQuotaError, mapClaudeQuota, mapCodexQuota, mapDeepseekBalance, mapGrokQuota, mapOllamaPlan, mapOllamaQuota, quotaCacheDuration, readFreshCodexRateLimits, restorableClaudeQuota, CLAUDE_QUOTA_RESTORE_MAX_AGE_MS, QUOTA_CACHE_OK_MS, type ProviderBalance, type ProviderQuota } from "./quota.js";
 import { createClaudeResetCreditsReader } from "./claude-reset-credits.js";
@@ -75,7 +77,7 @@ import { resolveTaskApproval } from "./approval-resolution.js";
 import { PushManager } from "./push.js";
 import { EMPTY_PROMPT_PRESET_SETTINGS, nextPromptPresetUpdatedAt, normalizeStoredPromptPresetSettings, promptPresetPutSchema, promptPresetSettingsSchema } from "./prompt-presets.js";
 import type { HistorySearchResult } from "./history-search.js";
-import { assertAutomationSupported, automationLevel, automationLevelForNewTask, fullAccessAcknowledgementValid, isPermissionProfile, permissionForAutomation, platformAutomationDefault } from "./automation-level.js";
+import { assertAutomationSupported, automationLevel, automationLevelForNewTask, codexSettingsPatch, fullAccessAcknowledgementValid, isPermissionProfile, permissionForAutomation, platformAutomationDefault } from "./automation-level.js";
 import { CollaborationEventBus } from "./collaboration/events.js";
 import { CollaborationOrchestrator } from "./collaboration/orchestrator.js";
 import { RelayArtifactStore } from "./collaboration/relay-artifacts.js";
@@ -530,7 +532,9 @@ const localEntryToken=process.env.CLAUDEX_WORKHOUSE_ENTRY_TOKEN;
 delete process.env.CLAUDEX_WORKHOUSE_ENTRY_TOKEN;
 const localEntry=new LocalEntryAuth({authMode:config.authMode,entryToken:localEntryToken});
 const authenticate = createAuthenticator(config,{localEntry});
-cleanupStreamEvents(config.dataRoot);
+void cleanupStreamEvents(config.dataRoot);
+setInterval(()=>void cleanupStreamEvents(config.dataRoot),6*60*60_000).unref();
+setInterval(expireStreamCache,5*60_000).unref();
 let streamConnections = 0;
 const taskStreamConnections = new Map<string,number>();
 const MAX_TASK_STREAMS = 24;
@@ -540,13 +544,16 @@ let taskListSynchronization:Promise<any>|null=null;
 let taskListSnapshotRevision=1;
 const taskListSnapshotMutations:Array<{revision:number;mutation:TaskSnapshotMutation}>=[];
 const TASK_LIST_JOURNAL_LIMIT=4096;
-const taskListSnapshotJournal:Array<{revision:number;mutation:TaskSnapshotMutation}>=[];
+// The browser delta journal only needs the list projection. Keeping 4096
+// historical versions of prompts, results and logs can dwarf the snapshot.
+type JournalMutation=Exclude<TaskSnapshotMutation,{kind:"upsert"}>|{kind:"upsert";task:ReturnType<typeof projectTaskListItem>};
+const taskListSnapshotJournal:Array<{revision:number;mutation:JournalMutation}>=[];
 let taskListSnapshotJournalFloor=0;
 const appendTaskListJournal=(revision:number,mutation:TaskSnapshotMutation)=>{
-  taskListSnapshotJournal.push({revision,mutation});
+  taskListSnapshotJournal.push({revision,mutation:mutation.kind==="upsert"?{kind:"upsert",task:projectTaskListItem(mutation.task)}:mutation});
   while(taskListSnapshotJournal.length>TASK_LIST_JOURNAL_LIMIT){const removed=taskListSnapshotJournal.shift();if(removed)taskListSnapshotJournalFloor=Math.max(taskListSnapshotJournalFloor,removed.revision);}
 };
-const recordTaskListMutation=(mutation:TaskSnapshotMutation)=>{const revision=++taskListSnapshotRevision;taskListSnapshotMutations.push({revision,mutation});appendTaskListJournal(revision,mutation);};
+const recordTaskListMutation=(mutation:TaskSnapshotMutation)=>{const revision=++taskListSnapshotRevision;if(taskListSynchronization)taskListSnapshotMutations.push({revision,mutation});appendTaskListJournal(revision,mutation);};
 const publishTaskSnapshots=(rows:DeckTask[],provider:ProviderId|undefined,afterRevision:number)=>{
   const previousRows=taskListSnapshot.filter(task=>!provider||task.provider===provider);
   const previous=new Map(previousRows.map(task=>[task.id,task]));
@@ -577,6 +584,13 @@ function limited<T>(promise:Promise<T>,timeoutMs:number,label:string):Promise<T>
 
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? "info", redact: ["req.headers.cookie", "req.headers.cf-access-jwt-assertion", "req.headers.x-claudex-proxy-auth", "req.headers.authorization", "req.body.token", "req.body.apiKey", "req.body.participantToken", "req.body.claimToken", "req.body.ownerCredential", "req.body.pairingCode"],serializers:{req(request:any){return{method:request.method,url:sanitizeSensitiveText(request.url),host:request.hostname,remoteAddress:request.ip,remotePort:request.socket?.remotePort};},err(error:any){return sanitizeSensitiveObject(error);}} }, bodyLimit: 65536, trustProxy: false });
 logSlowOperation=event=>app.log.warn(event,"slow db operation");
+// Must stay the first onRequest hook: every later hook decides "is this an API
+// request?" from the raw request.url prefix, which only holds for canonical
+// origin-form targets (see security/request-target.ts).
+app.addHook("onRequest",async(request)=>{
+  const reason=nonCanonicalRequestTarget(request.raw.url??request.url);
+  if(reason)throw Object.assign(new Error("Request target is not in canonical form."),{statusCode:400,code:"REQUEST_TARGET_REJECTED"});
+});
 const sweepTempStorage=async()=>{
   try{
     const {tasks,workspaces,knownRoots}=await loadTempStorageContext();
@@ -979,12 +993,20 @@ async function pumpSessionMessageQueue(){
   // Every caller fires this without awaiting, so a rejection here becomes an
   // unhandled one and takes the whole server down. A busy database is a normal
   // transient condition -- skip this tick and let the 1s interval try again.
-  try{const rows=await db.listQueuedSessionMessages(100),seen=new Set<string>();for(const item of rows){const key=`${item.provider}:${item.threadId}`;if(seen.has(key))continue;seen.add(key);try{await dispatchQueuedMessage(item.id,false);}catch{}}}
+  try{const rows=await db.listQueuedSessionMessages(100,true),seen=new Set<string>();for(const item of rows){const key=`${item.provider}:${item.threadId}`;if(seen.has(key))continue;seen.add(key);try{await dispatchQueuedMessage(item.id,false);}catch{}}}
   catch(error){app.log.warn({err:sanitizeSensitiveObject(error)},"Skipping a session message queue pump.");}
   finally{queuePumpBusy=false;}
 }
 const gitRefreshedTerminalTasks=new Set<string>();
-function projectTasksWithLiveGitAttribution(tasks:DeckTask[]){const capturedAt=new Date().toISOString();return projectTaskList(tasks.map(task=>{if(!activeTaskStatus(task.status))return task;const attribution=mergeLiveTaskGitAttribution(readStreamFileChanges(config.dataRoot,task.id),task.metadata?.gitAttribution,capturedAt);return attribution?{...task,metadata:{...task.metadata,gitAttribution:attribution}}:task;}));}
+function withLiveGitAttribution(task:ReturnType<typeof projectTaskListItem>,capturedAt:string){
+  if(!activeTaskStatus(task.status))return task;
+  const attribution=mergeLiveTaskGitAttribution(readStreamFileChanges(config.dataRoot,task.id),task.metadata?.gitAttribution,capturedAt);
+  return attribution?{...task,metadata:{...task.metadata,gitAttribution:attribution}}:task;
+}
+function projectTasksWithLiveGitAttribution(tasks:DeckTask[]){
+  const capturedAt=new Date().toISOString();
+  return tasks.map(task=>withLiveGitAttribution(projectTaskListItem(task),capturedAt));
+}
 async function settleTaskLeases(task:DeckTask){if(!task.workspaceId||!["completed","failed","stopped"].includes(task.status))return;for(const lease of await db.listWorkspaceLeases(task.workspaceId))if(!lease.releasedAt&&(lease.sessionId===task.id||lease.sessionId===task.threadId))await db.releaseWorkspaceLease(lease.id,new Date().toISOString());if(gitRefreshedTerminalTasks.has(task.id))return;gitRefreshedTerminalTasks.add(task.id);if(gitRefreshedTerminalTasks.size>10_000)gitRefreshedTerminalTasks.delete(gitRefreshedTerminalTasks.values().next().value!);try{const workspace=await hostWorkspaces.requireWorkspace(task.workspaceId,task.executionHostId??LOCAL_HOST_ID);let status:Record<string,unknown>;if(workspace.hostId===LOCAL_HOST_ID)status=await hostWorkspaces.gitStatus(workspace.id);else{status=await workerHub.request(workspace.hostId,"workspace.git.status",{workspaceId:workspace.id}) as Record<string,unknown>;const timestamp=new Date().toISOString();await db.upsertWorkspace({...workspace,gitRemote:(status as any).remote??null,defaultBranch:(status as any).branch??null,lastKnownCommit:(status as any).commit??null,lastGitStatus:status,lastVerifiedAt:timestamp,updatedAt:timestamp});}const attribution=taskGitAttribution(readStreamFileChanges(config.dataRoot,task.id),status,new Date().toISOString());if(attribution)await db.upsertTask({...task,metadata:{...task.metadata,gitAttribution:attribution}});}catch{gitRefreshedTerminalTasks.delete(task.id);}}
 function hash(value: unknown) { return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex"); }
 function attachmentDisposition(name:string){const encoded=encodeURIComponent(name).replace(/['()*]/g,value=>`%${value.charCodeAt(0).toString(16).toUpperCase()}`),extension=path.extname(name).replace(/[^A-Za-z0-9.]/g,"").slice(0,16);return `attachment; filename="download${extension}"; filename*=UTF-8''${encoded}`;}
@@ -1048,7 +1070,7 @@ async function authIdempotent(request:FastifyRequest,action:string,body:unknown,
 
 const providerAuth=new ProviderAuthManager(config,async(entry)=>{
   await db.appendAudit({createdAt:entry.finishedAt??entry.startedAt,actor:entry.actor,action:"provider-auth-login",provider:entry.provider,taskId:null,projectId:null,outcome:entry.outcome,detail:`method=${entry.method};category=${entry.category??"none"}`});
-},{antigravityExecution:async()=>normalizeAntigravityExecutionSettings((await db.getSystemSetting("antigravity.execution"))?.value)});
+},{antigravityExecution:async()=>normalizeAntigravityExecutionSettings((await db.getSystemSetting("antigravity.execution"))?.value),log:(level,message,fields)=>{app.log[level](fields??{},message);}});
 const externalAccess=new ExternalAccessCoordinator(config,db);
 await externalAccess.reconcile();
 registerExternalAccessRoutes(app,{coordinator:externalAccess,idempotent,audit:(request,action,outcome,detail)=>audit(request,action,outcome,undefined,detail)});
@@ -1573,7 +1595,7 @@ app.get("/api/application-updates/events",{config:{rateLimit:{max:20,timeWindow:
   applicationUpdateStreams++;reply.hijack();const response=reply.raw;response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 5000\n\n");
   let closed=false;const send=(event:any)=>{if(closed||response.destroyed||response.writableLength>128*1024)return;response.write(`id: ${event.sequence}\nevent: application-update\ndata: ${JSON.stringify(sanitizeSensitiveValue(event))}\n\n`);};
   const listener=(event:any)=>send(event);applicationUpdateEvents.on("status",listener);void applicationUpdateStatus().then(status=>send({sequence:++applicationUpdateSequence,occurredAt:new Date().toISOString(),status})).catch(()=>{});
-  const heartbeat=setInterval(()=>{if(!closed&&!response.destroyed)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();
+  const heartbeat=setInterval(()=>{if(!closed&&!response.destroyed&&!response.writableEnded&&!response.writableNeedDrain)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();
   const close=()=>{if(closed)return;closed=true;clearInterval(heartbeat);applicationUpdateEvents.off("status",listener);applicationUpdateStreams=Math.max(0,applicationUpdateStreams-1);};request.raw.once("close",close);response.once("close",close);response.once("error",close);
 });
 app.post("/api/deployment/plans",{config:{rateLimit:{max:10,timeWindow:"10 minutes"}}},async(request)=>{
@@ -1869,9 +1891,9 @@ app.get("/api/provider-connections/attempts",{config:{rateLimit:{max:90,timeWind
 app.post("/api/provider-connections/:provider/login",{config:{rateLimit:{max:5,timeWindow:"10 minutes"}}},async(request)=>{
   const provider=connectionAuthProviderParam.parse((request.params as any).provider) as AuthProvider;
   assertManagedWindowsProviderLoginUnavailable(provider);
-  const body=z.object({method:z.enum(["device","browser","subscription","console","sso","google-oauth","google-cloud"])}).parse(request.body) as{method:LoginMethod};
+  const body=z.object({method:z.enum(["device","browser","subscription","console","sso","setup-token","google-oauth","google-cloud"])}).parse(request.body) as{method:LoginMethod};
   if(provider==="codex"&&!(["device","browser"] as string[]).includes(body.method))throw Object.assign(new Error("This Codex login method is not supported."),{statusCode:400,code:"CODEX_LOGIN_METHOD_UNSUPPORTED"});
-  if(provider==="claude"&&!(["subscription","console","sso"] as string[]).includes(body.method))throw Object.assign(new Error("This Claude login method is not supported."),{statusCode:400,code:"CLAUDE_LOGIN_METHOD_UNSUPPORTED"});
+  if(provider==="claude"&&!(["subscription","console","sso","setup-token"] as string[]).includes(body.method))throw Object.assign(new Error("This Claude login method is not supported."),{statusCode:400,code:"CLAUDE_LOGIN_METHOD_UNSUPPORTED"});
   if(provider==="antigravity"&&body.method!=="google-oauth"&&body.method!=="google-cloud")throw Object.assign(new Error("This Gemini login method is not supported."),{statusCode:400,code:"ANTIGRAVITY_LOGIN_METHOD_UNSUPPORTED"});
   if(provider==="grok"&&body.method!=="google-oauth"&&body.method!=="device")throw Object.assign(new Error("This Grok login method is not supported."),{statusCode:400,code:"GROK_LOGIN_METHOD_UNSUPPORTED"});
   return authIdempotent(request,`provider-auth-start:${provider}`,body,async()=>({attempt:await providerAuth.start(provider,body.method,(request as any).actor)}));
@@ -1892,6 +1914,28 @@ app.post("/api/provider-connections/:provider/logout",{config:{rateLimit:{max:3,
   assertManagedWindowsProviderLoginUnavailable(provider);
   return authIdempotent(request,`provider-auth-logout:${provider}`,body,async()=>{const account=await providerAuth.logout(provider);await db.appendAudit({createdAt:new Date().toISOString(),actor:(request as any).actor,action:"provider-auth-logout",provider,taskId:null,projectId:null,outcome:"success",detail:null});return{account};});
 });
+// Long-lived Claude token (`claude setup-token`). Responses carry only the
+// masked token and its dates; the secret file is never read back to a client.
+const claudeTokenAudit=async(request:any,action:string,detail:string|null=null)=>db.appendAudit({createdAt:new Date().toISOString(),actor:request.actor,action,provider:"claude",taskId:null,projectId:null,outcome:"success",detail});
+app.post("/api/provider-connections/claude/long-lived-token/verify",{config:{rateLimit:{max:5,timeWindow:"10 minutes"}}},async(request)=>{
+  assertManagedWindowsProviderLoginUnavailable("claude");
+  return authIdempotent(request,"claude-token-verify",{},async()=>{const result=await providerAuth.reverifyClaudeToken();await claudeTokenAudit(request,"claude-token-verify",`outcome=${result.outcome}`);return result;});
+});
+app.post("/api/provider-connections/claude/long-lived-token/delete",{config:{rateLimit:{max:5,timeWindow:"10 minutes"}}},async(request)=>{
+  const body=z.object({confirm:z.literal(true)}).parse(request.body);
+  assertManagedWindowsProviderLoginUnavailable("claude");
+  return authIdempotent(request,"claude-token-delete",body,async()=>{const account=await providerAuth.deleteClaudeToken();await claudeTokenAudit(request,"claude-token-delete");return{account};});
+});
+app.put("/api/provider-connections/claude/credential-preference",{config:{rateLimit:{max:20,timeWindow:"10 minutes"}}},async(request)=>{
+  const body=z.object({preference:z.enum(["auto","token","login"])}).parse(request.body);
+  assertManagedWindowsProviderLoginUnavailable("claude");
+  return authIdempotent(request,"claude-credential-preference",body,async()=>{const account=await providerAuth.setClaudeCredentialPreference(body.preference==="auto"?null:body.preference);await claudeTokenAudit(request,"claude-credential-preference",`preference=${body.preference}`);return{account};});
+});
+app.put("/api/provider-connections/claude/long-lived-token/issued-at",{config:{rateLimit:{max:20,timeWindow:"10 minutes"}}},async(request)=>{
+  const body=z.object({issuedAt:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(value=>{const parsed=Date.parse(`${value}T00:00:00Z`);return Number.isFinite(parsed)&&parsed<=Date.now()+86_400_000&&new Date(parsed).toISOString().startsWith(value);},"A past calendar date is required.").nullable()}).parse(request.body);
+  assertManagedWindowsProviderLoginUnavailable("claude");
+  return authIdempotent(request,"claude-token-issued-at",body,async()=>({account:await providerAuth.setClaudeEnvTokenIssuedAt(body.issuedAt?`${body.issuedAt}T00:00:00.000Z`:null)}));
+});
 app.get("/api/provider-connections/:provider/attempts/:attemptId/events",{config:{rateLimit:{max:12,timeWindow:"5 minutes"}}},async(request,reply)=>{
   const params=z.object({provider:connectionAuthProviderParam,attemptId:z.string().uuid()}).parse(request.params);const allowedOrigins=new Set([config.externalOrigin,...(config.authMode==="test"?["http://127.0.0.1:3410"]:[])]);
   assertManagedWindowsProviderLoginUnavailable(params.provider);
@@ -1902,7 +1946,7 @@ app.get("/api/provider-connections/:provider/attempts/:attemptId/events",{config
   response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 5000\n\n");
   let closed=false,unsubscribe=()=>{};const close=()=>{if(closed)return;closed=true;unsubscribe();clearInterval(heartbeat);authStreamConnections=Math.max(0,authStreamConnections-1);const next=Math.max(0,(authAttemptStreams.get(params.attemptId)??1)-1);if(next)authAttemptStreams.set(params.attemptId,next);else authAttemptStreams.delete(params.attemptId);};
   const terminal=new Set(["completed","failed","cancelled","timeout"]);unsubscribe=providerAuth.subscribe(params.provider,params.attemptId,event=>{if(closed||response.destroyed||response.writableLength>128*1024)return;response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);if(terminal.has(event.state))setTimeout(()=>{if(!response.destroyed)response.end();close();},50).unref?.();});
-  const heartbeat=setInterval(()=>{if(!closed&&!response.destroyed)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();request.raw.once("close",close);response.once("close",close);response.once("error",close);
+  const heartbeat=setInterval(()=>{if(!closed&&!response.destroyed&&!response.writableEnded&&!response.writableNeedDrain)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();request.raw.once("close",close);response.once("close",close);response.once("error",close);
 });
 let lastRuntimeCheck:Awaited<ReturnType<typeof localRuntimeStatuses>>|null=null;
 // External CLIs that update themselves (Grok) keep their live `--version`
@@ -1942,7 +1986,7 @@ app.get("/api/runtime-updates/events",{config:{rateLimit:{max:20,timeWindow:"5 m
   response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 5000\n\n");
   let closed=false;const rawLast=request.headers["last-event-id"],after=typeof rawLast==="string"&&/^\d+$/.test(rawLast)?Number(rawLast):0;
   const send=(event:any)=>{if(closed||response.destroyed||response.writableLength>128*1024)return;response.write(`id: ${event.sequence}\nevent: runtime-update\ndata: ${JSON.stringify(sanitizeSensitiveValue(event))}\n\n`);};
-  const unsubscribe=runtimeUpdates.subscribe(after,send),heartbeat=setInterval(()=>{if(!closed&&!response.destroyed)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();
+  const unsubscribe=runtimeUpdates.subscribe(after,send),heartbeat=setInterval(()=>{if(!closed&&!response.destroyed&&!response.writableEnded&&!response.writableNeedDrain)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();
   const close=()=>{if(closed)return;closed=true;unsubscribe();clearInterval(heartbeat);runtimeUpdateStreams=Math.max(0,runtimeUpdateStreams-1);};
   request.raw.once("close",close);response.once("close",close);response.once("error",close);
 });
@@ -1953,7 +1997,7 @@ app.get("/api/model-catalog/events",{config:{rateLimit:{max:20,timeWindow:"5 min
   response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 5000\n\n");
   let closed=false;const rawLast=request.headers["last-event-id"],after=typeof rawLast==="string"&&/^\d+$/.test(rawLast)?Number(rawLast):0;
   const send=(event:any)=>{if(closed||response.destroyed||response.writableLength>128*1024)return;response.write(`id: ${event.sequence}\nevent: model-catalog\ndata: ${JSON.stringify(sanitizeSensitiveValue(event))}\n\n`);};
-  const unsubscribe=modelAnnouncements.subscribe(after,send),heartbeat=setInterval(()=>{if(!closed&&!response.destroyed)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();
+  const unsubscribe=modelAnnouncements.subscribe(after,send),heartbeat=setInterval(()=>{if(!closed&&!response.destroyed&&!response.writableEnded&&!response.writableNeedDrain)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();
   const close=()=>{if(closed)return;closed=true;unsubscribe();clearInterval(heartbeat);modelCatalogStreams=Math.max(0,modelCatalogStreams-1);};request.raw.once("close",close);response.once("close",close);response.once("error",close);
 });
 app.post("/api/runtime-updates/:provider",{config:{rateLimit:{max:3,timeWindow:"10 minutes"}}},async(request)=>{
@@ -1985,7 +2029,17 @@ app.post("/api/runtime-installs/:provider",{config:{rateLimit:{max:3,timeWindow:
 // file tools. Old uploads are pruned on boot (7 days).
 const uploadsDir = path.join(config.dataDir, "uploads");
 fs.mkdirSync(uploadsDir, { recursive: true });
-try { for (const name of fs.readdirSync(uploadsDir)) { const file = path.join(uploadsDir, name); if (Date.now() - fs.statSync(file).mtimeMs > 7 * 86400000) fs.rmSync(file, { force: true }); } } catch { /* ignore */ }
+async function pruneExpiredUploads(){
+  const cutoff=Date.now()-7*86400000;
+  for(const name of await fs.promises.readdir(uploadsDir)){
+    const file=path.join(uploadsDir,name);
+    try{
+      const stat=await fs.promises.lstat(file);
+      if(stat.isFile()&&stat.mtimeMs<cutoff)await fs.promises.unlink(file);
+    }catch{/* A concurrent cleanup may already have removed it. */}
+  }
+}
+void pruneExpiredUploads().catch(()=>{});
 async function saveUploadPart(part:any){
   const safe=(path.basename(part.filename??"file").replace(/[^\w.\- ()가-힣]/g,"_").slice(0,80))||"file",dest=path.join(uploadsDir,`${crypto.randomUUID().slice(0,8)}-${safe}`);
   await pipeline(part.file,fs.createWriteStream(dest,{mode:0o600}));
@@ -2777,7 +2831,7 @@ app.get("/api/collaborations/:collaborationId/events",{config:{rateLimit:{max:20
   collaborationStreams++;reply.hijack();const response=reply.raw;response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 3000\n\n");let closed=false;
   let deliveredSequence=after;const send=(event:any)=>{const sequence=Number(event?.sequence)||0;if(sequence&&sequence<=deliveredSequence)return;if(sequence)deliveredSequence=sequence;if(!closed&&!response.destroyed)response.write(`id: ${event.eventId}\nevent: collaboration-event\ndata: ${JSON.stringify(sanitizeSensitiveValue(event,{preserveSourceIdentifiers:true}))}\n\n`);};
   const replay=collaborationEvents.replay(collaborationId,after);if(replay.replayMissed)response.write(`event: resync\ndata: ${JSON.stringify({reason:"replay-window-exceeded",latestSequence:replay.latestSequence})}\n\n`);else for(const event of replay.events)send(event);
-  const unsubscribe=collaborationEvents.subscribe(collaborationId,send),heartbeat=setInterval(()=>{if(!closed&&!response.destroyed)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();const close=()=>{if(closed)return;closed=true;unsubscribe();clearInterval(heartbeat);collaborationStreams=Math.max(0,collaborationStreams-1);};request.raw.once("close",close);response.once("close",close);response.once("error",close);
+  const unsubscribe=collaborationEvents.subscribe(collaborationId,send),heartbeat=setInterval(()=>{if(!closed&&!response.destroyed&&!response.writableEnded&&!response.writableNeedDrain)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();const close=()=>{if(closed)return;closed=true;unsubscribe();clearInterval(heartbeat);collaborationStreams=Math.max(0,collaborationStreams-1);};request.raw.once("close",close);response.once("close",close);response.once("error",close);
 });
 
 app.get("/api/projects", async () => ({ projects: (await db.listProjects()).map((item) => ({ ...item, enabled:!item.archivedAt, error:null })) }));
@@ -2800,7 +2854,7 @@ app.get("/api/tasks", async (request,reply) => {
       const sinceRevision=query.revision;
       const mutations=taskListSnapshotJournal
         .filter(entry=>entry.revision>sinceRevision&&(!query.provider||(entry.mutation.kind==="upsert"?entry.mutation.task.provider:entry.mutation.provider)===query.provider))
-        .map(entry=>entry.mutation.kind==="upsert"?{kind:"upsert",task:projectTasksWithLiveGitAttribution([entry.mutation.task])[0]}:entry.mutation);
+        .map(entry=>entry.mutation.kind==="upsert"?{kind:"upsert",task:withLiveGitAttribution(entry.mutation.task,new Date().toISOString())}:entry.mutation);
       return{tasks:[],mutations,delta:true,partial:false,warnings:[],snapshot:true,unchanged:mutations.length===0,revision:taskListSnapshotRevision};
     }
     const tasks=taskListSnapshot
@@ -2868,12 +2922,14 @@ app.get("/api/tasks", async (request,reply) => {
   phase("merge");
   if(storedResult.ok)publishTaskSnapshots(tasks,query.provider,synchronizationRevision);
   phase("publish");
-  const rows=listRows(tasks);phase("project");
+  // The revision must describe the rows actually returned. A terminal update
+  // or follow-up published during provider I/O wins over the older response.
+  const rows=listRows(storedResult.ok?taskListSnapshot.filter(task=>!query.provider||task.provider===query.provider):tasks);phase("project");
   reply.header("Server-Timing",timings.join(", "));
   return { tasks:rows, partial:!storedResult.ok||warnings.length>0, warnings,revision:taskListSnapshotRevision };
   })();
   taskListSynchronization=synchronization;
-  try{return await synchronization;}finally{if(taskListSynchronization===synchronization)taskListSynchronization=null;}
+  try{return await synchronization;}finally{if(taskListSynchronization===synchronization){taskListSynchronization=null;taskListSnapshotMutations.length=0;}}
 });
 async function createTaskFromBody(body:CreateTaskBody,requestedNativeId?:string,extension?:unknown,boardContext?:{workChainId:string;boardRole:"implementer"|"revision"}){
     body={...body,reasoningEffort:body.reasoningEffort==="default"?null:body.reasoningEffort};
@@ -3136,19 +3192,40 @@ app.get("/api/tasks/:provider/:taskId/events/output", async (request) => {
   const normalized=normalizeAgentEvent(event,"claude");
   return{outputRef:query.outputRef,content:normalized.content,truncatedBytes:typeof normalized.metadata?.truncatedBytes==="number"?normalized.metadata.truncatedBytes:0};
 });
+// One liveness answer per task for the session view: the newest of provider
+// events, worker output and workspace file changes, plus whether the worker
+// process still exists. Polled only while a running task is on screen.
+app.get("/api/tasks/:provider/:taskId/activity",{config:{rateLimit:{max:120,timeWindow:"1 minute"}}},async(request):Promise<TaskActivitySnapshot>=>{
+  const item=await taskFromParams(request.params);
+  let task=item.task;
+  const local=!task.executionHostId||task.executionHostId===LOCAL_HOST_ID;
+  let processAlive=task.owned&&local?workerProcessAlive(task):null;
+  // A gone process with an active row is settled by the provider's own refresh,
+  // which records a normal terminal state or marks the loss.
+  if(processAlive===false&&isActiveTaskStatus(task.status)){
+    task=await item.provider.getTask(task).catch(()=>task);
+    processAlive=workerProcessAlive(task)??processAlive;
+  }
+  const lastEvent=task.owned?readStreamEvents(config.dataRoot,task.id,0,1).events.at(-1):undefined;
+  const active=isActiveTaskStatus(task.status);
+  const sources={
+    providerEventAt:typeof lastEvent?.timestamp==="string"?lastEvent.timestamp:null,
+    outputAt:task.owned&&local?workerStateFileMtime(config.dataDir,task.provider,task.id):null,
+    workspaceChangeAt:active&&local?await workspaceChangeAt(task.cwd):null
+  };
+  return{taskId:task.id,status:task.status,active,processAlive,abnormalExit:abnormalWorkerExit({processAlive,refreshedStatus:task.status,interruptionCause:task.metadata?.interruptionCause}),lastActivityAt:latestActivityAt(sources),sources,checkedAt:new Date().toISOString()};
+});
 app.get("/api/tasks/:provider/:taskId/events", async (request) => {
   const eventQuery=z.object({transcriptTurns:z.coerce.number().int().min(12).max(24).optional()}).parse(request.query);
   const item = await taskFromParams(request.params);
   const task = item.task.executionHostId&&executionHostUsesWorker(item.task.executionHostId)?item.task:await item.provider.getTask(item.task);
   const stream=task.owned?readStreamEvents(config.dataRoot,task.id,0,STREAM_REPLAY_LIMIT):null;
   let durableImageOutputs=mergePersistedImageOutputs(task.metadata?.imageOutputs);
-  let linkedCodexTasks:any[]=[];
   if(task.provider==="codex"&&task.threadId){
     // Task rows hold only their own images, so the session's images are the
     // union of every row in the thread plus the thread-level index.
-    const[storedThread,linkedTasks,threadImages]=await Promise.all([db.getCodexThread(task.threadId).catch(()=>null),db.listProviderTaskLinksByThreads("codex",[task.threadId]).catch(()=>[]),db.listThreadImageOutputs("codex",task.threadId).catch(()=>[] as unknown[][])]);
-    linkedCodexTasks=linkedTasks;
-    durableImageOutputs=mergePersistedImageOutputs(...threadImages,durableImageOutputs,storedThread?.metadata?.imageOutputs,...linkedTasks.map((linked:any)=>linked.metadata?.imageOutputs));
+    const[storedThread,threadImages]=await Promise.all([db.getCodexThread(task.threadId).catch(()=>null),db.listThreadImageOutputs("codex",task.threadId).catch(()=>[] as unknown[][])]);
+    durableImageOutputs=mergePersistedImageOutputs(...threadImages,durableImageOutputs,storedThread?.metadata?.imageOutputs);
   }
   const durableImageEvents=persistedImageOutputEvents(durableImageOutputs);
   const currentTaskImageEvents=persistedImageOutputEvents(durableImageOutputs,task.id);
@@ -3162,14 +3239,13 @@ app.get("/api/tasks/:provider/:taskId/events", async (request) => {
     // thread/turns/list keeps returning that stale native page. Prefer the
     // managed thread reconstruction whenever this thread has sibling tasks so
     // reopening or following up cannot jump back to an old interrupted turn.
-    const orderedLinks=linkedCodexTasks.filter((link:any)=>link.owned)
-      .sort((left:any,right:any)=>String(left.createdAt??"").localeCompare(String(right.createdAt??""))||String(left.id).localeCompare(String(right.id)));
-    const loadMembers=async(count:number)=>(await Promise.all(orderedLinks.slice(-count).map((link:any)=>db.getTask(link.id)))).filter((member:any):member is DeckTask=>Boolean(member&&member.provider==="codex"&&member.threadId===task.threadId&&member.owned));
+    // One bounded worker round trip, including only owned rows from this thread.
+    const loadMembers=(count:12|36)=>db.recentOwnedTurns("codex",task.threadId!,count);
     let loadedMembers=await loadMembers(12);
     // An edited input hides the rows of the turns it replaced, so refill the
     // window from older rows. Threads without edits keep the 12-row read.
     const rewound=loadedMembers.some(rewoundThreadMember);
-    if(rewound&&orderedLinks.length>12)loadedMembers=await loadMembers(36);
+    if(rewound&&loadedMembers.length===12)loadedMembers=await loadMembers(36);
     const loadedById=new Map(loadedMembers.map(member=>[member.id,member]));
     const managedMembers=loadedMembers.filter(member=>!supersededByRewind(member,loadedById)).slice(-12);
     // After a rewind the native thread history moved under any app-server that
@@ -3255,26 +3331,28 @@ app.get("/api/tasks/:provider/:taskId/events/stream", { config:{ rateLimit:{ max
   response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});
   response.write("retry: 3000\n\n");
   let closed=false;
-  const ending=createStreamEndCheck(item.task.status,async()=>(await db.getTask(item.task.id))?.status,()=>{
-    if(closed||readStreamEvents(config.dataRoot,item.task.id,sequence,1).latestSequence>sequence)return;
+  const ending=createStreamEndCheck(item.task.status,async()=>db.taskStreamStatus(item.task.id),()=>{
+    if(closed||response.destroyed||response.writableEnded||response.writableNeedDrain||readStreamEvents(config.dataRoot,item.task.id,sequence,1).latestSequence>sequence)return;
     send("stream-end",{});response.end();
   });
   const send=(event:string,data:unknown,id?:string)=>{if(closed||response.destroyed||response.writableLength>1024*1024)return false;if(id)response.write(`id: ${id}\n`);response.write(`event: ${event}\n`);response.write(`data: ${JSON.stringify(sanitizeSensitiveValue(data,{preserveSourceIdentifiers:true}))}\n\n`);return true;};
-  const pump=()=>{
-    const replay=readStreamEvents(config.dataRoot,item.task.id,sequence,STREAM_REPLAY_LIMIT);
+  const pump=(read:(after:number)=>ReturnType<typeof readStreamEvents>)=>{
+    if(closed||response.destroyed||response.writableEnded||response.writableNeedDrain)return;
+    const replay=read(sequence);
     if(replay.replayMissed){send("resync",{reason:"replay-window-exceeded",latestSequence:replay.latestSequence});sequence=replay.latestSequence;return;}
     for(const event of replay.events){
       if(item.task.provider==="claude"&&staleClaudeTerminals.has(event.sequence)){sequence=event.sequence;continue;}
       if(!send("agent-event",applyPathDisplayPolicy(event,hideLocalPaths),event.eventId)){response.end();return;}
       sequence=event.sequence;
       if(event.terminal)ending.terminal();
+      if(response.writableNeedDrain)return;
     }
     if(sequence>=replay.latestSequence)ending.poll();
   };
-  pump();
-  const poll=setInterval(pump,250);poll.unref?.();
-  const heartbeat=setInterval(()=>{if(!closed&&!response.destroyed)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();
-  const close=()=>{if(closed)return;closed=true;clearInterval(poll);clearInterval(heartbeat);streamConnections=Math.max(0,streamConnections-1);const next=Math.max(0,(taskStreamConnections.get(item.task.id)??1)-1);if(next)taskStreamConnections.set(item.task.id,next);else taskStreamConnections.delete(item.task.id);};
+  pump(after=>readStreamEvents(config.dataRoot,item.task.id,after,STREAM_REPLAY_LIMIT));
+  const unsubscribe=followStream(config.dataRoot,item.task.id,pump);
+  const heartbeat=setInterval(()=>{if(!closed&&!response.destroyed&&!response.writableEnded&&!response.writableNeedDrain)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();
+  const close=()=>{if(closed)return;closed=true;unsubscribe();clearInterval(heartbeat);streamConnections=Math.max(0,streamConnections-1);const next=Math.max(0,(taskStreamConnections.get(item.task.id)??1)-1);if(next)taskStreamConnections.set(item.task.id,next);else taskStreamConnections.delete(item.task.id);};
   request.raw.once("close",close);response.once("close",close);response.once("error",close);
 });
 async function taskRecoveryPreview(task:DeckTask){
@@ -3530,9 +3608,9 @@ app.patch("/api/tasks/codex/:taskId/settings",async(request)=>{
   const body=codexSettings.parse(request.body),item=await taskFromParams({provider:"codex",taskId:(request.params as any).taskId});
   await requireGlobalModel("codex",body.model);
   const located=await setTaskLocationForNextRequest(item.task,body.projectId,body.workspaceId);
-  const requestedPermission=body.permissionProfile??located.permissionProfile;
-  const level=automationLevel(body.automationLevel,requestedPermission),valid=await codex.validateSettings({...body,permissionProfile:requestedPermission});
-  const updated=await db.upsertTask({...located,requestedModel:valid.model,requestedReasoningEffort:valid.reasoningEffort,requestedServiceTier:valid.serviceTier,permissionProfile:valid.permissionProfile,metadata:{...located.metadata,...(body.workMode?{workMode:body.workMode}:{}),automationLevel:level},settingsUpdatedAt:new Date().toISOString(),updatedAt:new Date().toISOString()});
+  const patch=codexSettingsPatch(located,body);
+  const valid=await codex.validateSettings({model:located.requestedModel,reasoningEffort:located.requestedReasoningEffort,serviceTier:located.requestedServiceTier,...body,...patch});
+  const updated=await db.upsertTask({...located,requestedModel:valid.model,requestedReasoningEffort:valid.reasoningEffort,requestedServiceTier:valid.serviceTier,permissionProfile:valid.permissionProfile,metadata:{...located.metadata,workMode:patch.workMode,automationLevel:patch.automationLevel},settingsUpdatedAt:new Date().toISOString(),updatedAt:new Date().toISOString()});
   if(!Boolean(updated.executionHostId&&executionHostUsesWorker(updated.executionHostId))&&updated.threadId&&await db.getCodexThread(updated.threadId))await codex.updateThreadSettings(updated.threadId,body);
   await audit(request,"codex-task-settings","success",updated);return{task:updated};
 });
@@ -3572,7 +3650,7 @@ app.delete("/api/tasks/:provider/:taskId/session",async(request)=>{
   });
 });
 
-app.get("/api/codex/threads", async (request) => {return{...(await codex.listThreads(threadQuery.parse(request.query)))};});
+app.get("/api/codex/threads", async (request) => {if((request.query as {recent?:string}).recent==="true")return codex.recentThreads();return{...(await codex.listThreads(threadQuery.parse(request.query)))};});
 app.get("/api/codex/search", async (request,reply) => {
   const q=z.object({q:z.string().trim().min(1).max(500),cursor:z.string().uuid().optional(),limit:z.coerce.number().int().min(1).max(100).default(50)}).parse(request.query);
   return codex.searchThreads(q.q,q.cursor,q.limit,()=>reply.raw.destroyed);
@@ -3635,13 +3713,18 @@ app.patch("/api/codex/threads/:threadId/settings",async(request)=>{
       const hostId=current?.executionHostId??stored.metadata?.executionHostId??LOCAL_HOST_ID;
       if(hostId!==LOCAL_HOST_ID)throw Object.assign(new Error("Change the project of a remote session from that task view."),{statusCode:409,code:"REMOTE_SESSION_PROJECT_CHANGE"});
       const projectId=body.projectId??stored.projectId;location=await selectedWorkspace(projectId,hostId,body.workspaceId);
-      for(const task of linked)locatedLinked.push(await setTaskLocationForNextRequest(task,projectId,location.workspace.id,false));
+      // The composer includes its location on every save. Avoid moving all
+      // historical tasks and reinjecting instructions on a settings-only edit.
+      if(stored.workspaceId===location.workspace.id&&stored.projectId===projectId&&!stored.metadata?.nextWorkspaceId&&
+        (!current||(current.workspaceId===location.workspace.id&&current.projectId===projectId&&!current.metadata?.nextWorkspaceId)))location=null;
+      else for(const task of linked)locatedLinked.push(await setTaskLocationForNextRequest(task,projectId,location.workspace.id,false));
     }
     const timestamp=new Date().toISOString();
     const deferred=locatedLinked.some(task=>activeTaskStatus(task.status));
-    const preparedThread=await codex.updateThreadSettings(threadId,{...body,...(location?{projectId:location.workspace.projectId,cwd:location.workspace.canonicalPath,workspaceId:location.workspace.id,executionHostId:LOCAL_HOST_ID,workspaceChangedAt:timestamp,deferWorkspaceChange:deferred}:{})},false);
-    if(location){const applied=await db.applyTaskThreadSettings(locatedLinked,preparedThread);await Promise.all(linked.map(task=>releasePreviousTaskWorkspaceLease(task,location.workspace.id).catch(()=>{})));return{thread:applied.thread};}
-    const thread=await db.upsertCodexThread(preparedThread);return{thread};
+    const thread=await codex.updateThreadSettings(threadId,{...body,workspaceId:location?.workspace.id,...(location?{projectId:location.workspace.projectId,cwd:location.workspace.canonicalPath,executionHostId:LOCAL_HOST_ID,workspaceChangedAt:timestamp,deferWorkspaceChange:deferred}:{})},
+      location?async row=>(await db.applyTaskThreadSettings(locatedLinked,row)).thread:true);
+    if(location)await Promise.all(linked.map(task=>releasePreviousTaskWorkspaceLease(task,location.workspace.id).catch(()=>{})));
+    return{thread};
   });
 });
 app.delete("/api/codex/threads/:threadId",async(request)=>{

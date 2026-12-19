@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "./uuid";
   import { onMount } from "svelte";
   import AvatarToneMenu from "./AvatarToneMenu.svelte";
   import { requestJson } from "./api-client";
@@ -31,14 +32,14 @@
     if(!taskId||busy||!editable)return;
     busy=true;
     const current=++generation;
-    try{const result=await requestJson(path(),{method:"PUT",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({tonePreset,scope:nextScope})});if(current===generation){selected=result.tonePreset;scope=result.scope;error="";}}
+    try{const result=await requestJson(path(),{method:"PUT",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({tonePreset,scope:nextScope})});if(current===generation){selected=result.tonePreset;scope=result.scope;error="";}}
     catch(e){if(current===generation)error=e instanceof Error?e.message:String(e);}
     finally{busy=false;}
   }
   async function favorites(tones:TonePreset[]){
     if(busy)return;busy=true;
     const target=provider,current=++generation;
-    try{const result=await requestJson(`/api/system-settings/characters/${target}/tone-favorites`,{method:"PUT",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({favorites:tones})});onfavorites?.(target,result.settings.providers[target].toneFavorites);if(current===generation){character=result.settings.providers[target];error="";}}
+    try{const result=await requestJson(`/api/system-settings/characters/${target}/tone-favorites`,{method:"PUT",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({favorites:tones})});onfavorites?.(target,result.settings.providers[target].toneFavorites);if(current===generation){character=result.settings.providers[target];error="";}}
     catch(e){if(current===generation)error=e instanceof Error?e.message:String(e);}
     finally{busy=false;}
   }

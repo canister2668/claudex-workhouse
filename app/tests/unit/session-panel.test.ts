@@ -57,8 +57,11 @@ describe("left session panel preference",()=>{
 
   it("reuses the sessions list data and keeps the chosen tab when a row opens",()=>{
     const app=web("App.svelte");
-    const panel=app.slice(app.indexOf("{#snippet sessionPanel()}"),app.indexOf("{/snippet}",app.indexOf("{#snippet sessionPanel()}")));
-    expect(panel).toContain("sidebarRows.slice(0,SESSION_PANEL_ROW_LIMIT)");
+    const snippet=(name:string)=>app.slice(app.indexOf(`{#snippet ${name}`),app.indexOf("{/snippet}",app.indexOf(`{#snippet ${name}`)));
+    // The row markup lives in its own snippet so the single-workspace and grouped views share it.
+    const panel=snippet("sessionPanel()")+snippet("sessionPanelRow(");
+    expect(panel).toContain("pinFirst(sidebarWorkspaceRows).slice(0,SESSION_PANEL_ROW_LIMIT)");
+    expect(panel).toContain("{@render sessionPanelRow(row)}");
     expect(panel).toContain("applySidebarFilters(value,sidebarScope)");
     expect(panel).toContain("applySidebarFilters(sidebarProvider,value)");
     expect(web("SessionFilterPill.svelte")).toContain("use:dismissOnOutside");
@@ -130,7 +133,7 @@ describe("changed files chip",()=>{
       expect(source).toContain("detailFileEntries=collectChangedFiles(");
       expect(source).not.toContain("session-side-rail");
     }
-    expect(app).toContain("openConversationFile({path:file.path,pathBase:file.pathBase as \"workspace\"|\"task-cwd\",sourceTaskId:selected.id})");
+    expect(app).toContain("openConversationFile({path:file.path,pathBase:file.pathBase as \"workspace\"|\"task-cwd\",sourceTaskId:selected.id,review:true})");
     expect(web("styles.css")).not.toContain(".session-side-rail");
   });
 });

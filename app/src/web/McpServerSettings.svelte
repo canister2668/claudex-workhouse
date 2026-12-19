@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "./uuid";
   import {onMount} from "svelte";
   import {ArrowDown,ArrowUp,CircleAlert,KeyRound,Plus,RefreshCw,Save,Trash2} from "@lucide/svelte";
   import {t} from "./i18n";
@@ -7,11 +8,11 @@
   let servers:McpServerDraft[]=[],updatedAt:string|null=null,loading=false,saving=false,notice="",saved=false;
   const update=(index:number,patch:Partial<McpServerDraft>)=>servers=servers.map((server,i)=>i===index?{...server,...patch}:server);
   const toggleRole=(index:number,role:McpServerRole,checked:boolean)=>update(index,{roles:checked?[...new Set([...servers[index].roles,role])]:servers[index].roles.filter(item=>item!==role)});
-  function add(){servers=[...servers,newMcpServer(`mcp-${crypto.randomUUID()}`)];saved=false;}
+  function add(){servers=[...servers,newMcpServer(`mcp-${uuid()}`)];saved=false;}
   function remove(index:number){servers=servers.filter((_,i)=>i!==index);saved=false;}
   function move(index:number,direction:-1|1){const target=index+direction;if(target<0||target>=servers.length)return;const next=[...servers];[next[index],next[target]]=[next[target],next[index]];servers=next;saved=false;}
   async function load(){loading=true;notice="";try{const result=normalizeMcpServerSettings(await api("/api/system-settings/mcp-servers"));servers=result.settings.servers;updatedAt=result.updatedAt;saved=false;}catch(error){notice=error instanceof Error?error.message:String(error);}finally{loading=false;}}
-  async function save(){if(saving||servers.some(server=>!mcpServerDraftIsValid(server))){notice=$t("mcp.validation");return;}saving=true;notice="";try{const result=normalizeMcpServerSettings(await api("/api/system-settings/mcp-servers",{method:"PUT",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify(mcpServerSavePayload(servers,updatedAt))}));servers=result.settings.servers;updatedAt=result.updatedAt;saved=true;notice=$t("mcp.saved");}catch(error){saved=false;notice=error instanceof Error?error.message:String(error);}finally{saving=false;}}
+  async function save(){if(saving||servers.some(server=>!mcpServerDraftIsValid(server))){notice=$t("mcp.validation");return;}saving=true;notice="";try{const result=normalizeMcpServerSettings(await api("/api/system-settings/mcp-servers",{method:"PUT",headers:{"Idempotency-Key":uuid()},body:JSON.stringify(mcpServerSavePayload(servers,updatedAt))}));servers=result.settings.servers;updatedAt=result.updatedAt;saved=true;notice=$t("mcp.saved");}catch(error){saved=false;notice=error instanceof Error?error.message:String(error);}finally{saving=false;}}
   onMount(load);
 </script>
 

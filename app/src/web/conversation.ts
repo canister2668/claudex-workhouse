@@ -181,11 +181,20 @@ export function compactText(value:unknown,max=110){
   return text.length>max?`${text.slice(0,max-1)}…`:text;
 }
 
+/**
+ * Path a file-change event names. A start that has not been counted as a change
+ * yet (Antigravity) carries `targetPath` instead of `path`.
+ */
+export function fileEventPath(event:Pick<AgentEvent,"metadata">){
+  const metadata=event.metadata??{};
+  return String(metadata.path??metadata.targetPath??"").trim();
+}
+
 function fileChangeSummary(event:AgentEvent){
   const metadata=event.metadata??{};
   const changes=Array.isArray(metadata.changes)?metadata.changes.filter((change):change is Record<string,unknown>=>Boolean(change)&&typeof change==="object"):[];
   const latest=changes.at(-1);
-  const path=String(metadata.path??latest?.path??latest?.file??latest?.filePath??"").trim();
+  const path=fileEventPath(event)||String(latest?.path??latest?.file??latest?.filePath??"").trim();
   const additions=Number(metadata.additions);
   const deletions=Number(metadata.deletions);
   const stats=[Number.isFinite(additions)&&additions>0?`+${additions}`:"",Number.isFinite(deletions)&&deletions>0?`-${deletions}`:""].filter(Boolean).join(" ");
@@ -217,6 +226,8 @@ export function processEventSummary(event:AgentEvent){
   if(event.type.startsWith("file_change_")||event.type==="file_write")return fileChangeSummary(event);
   if(event.type.startsWith("tool_")||event.type.startsWith("mcp_")||event.type==="file_read")return compactText([event.serverName,event.toolName,event.content].filter(Boolean).join(" · "))||translate("process.toolRan");
   if(event.type==="context_compaction")return translate("context.compacted");
+  // Provider activity Workhouse does not model yet keeps only its native type name.
+  if(event.metadata?.otherActivity===true)return compactText(`${translate("activity.otherActivity")} · ${String(event.metadata.nativeType??"")}`);
   return compactText(method||event.content)||translate("event.internal");
 }
 
@@ -437,6 +448,14 @@ const sameEventScope=(left:AgentEvent,right:AgentEvent)=>{
   return true;
 };
 const hasEventScope=(event:AgentEvent)=>Boolean(eventThread(event)||messageTurn(event));
+// Provider transcripts and per-task streams identify each user input even when
+// the row carries no thread or turn. Two inputs with different identities are
+// separate requests, however alike their words ("계속", "continue").
+const distinctInputIdentity=(left:AgentEvent,right:AgentEvent)=>{
+  const leftUuid=cleanNativeString(left.metadata?.transcriptUuid),rightUuid=cleanNativeString(right.metadata?.transcriptUuid);
+  if(leftUuid&&rightUuid&&leftUuid!==rightUuid)return true;
+  return Boolean(left.taskId&&right.taskId&&left.taskId!==right.taskId);
+};
 const sameMessageStream=(left:DisplayEvent,right:AgentEvent)=>{
   if(left.itemId||right.itemId)return Boolean(left.itemId&&right.itemId&&left.itemId===right.itemId&&sameEventScope(left,right));
   if(!hasEventScope(left)&&!hasEventScope(right))return false;
@@ -494,6 +513,17 @@ export function hideConversationEvent(event: AgentEvent) {
 
 export function displayEvents(raw: AgentEvent[], request = "", busy = false, rootThreadId:string|null=null, requestTimestamp:string|null=null): DisplayEvent[] {
   const output: DisplayEvent[] = [];
+  // These are negative lookup guards only. When a scope is present, retain
+  // the exact item, content and thread comparisons used by replay.
+  const assistantScopes=new Set<string>(),userScopes=new Set<string>();
+  const scope=(event:AgentEvent)=>JSON.stringify([eventThread(event),messageTurn(event)]);
+  function duplicateOutput(event:AgentEvent){
+    const key=scope(event);
+    if(assistantScopes.has(key))return completedOutputIndex(output,event);
+    assistantScopes.add(key);
+    return -1;
+  }
+  let hasStreams=false;
   const syntheticRequest=(fields:Partial<DisplayEvent>={}):DisplayEvent=>({
     type:"message",
     content:request,
@@ -525,22 +555,33 @@ export function displayEvents(raw: AgentEvent[], request = "", busy = false, roo
       pendingRequest=false;
     }
     if (hideConversationEvent(event)) continue;
-    if (event.type === "message_delta") {
-      const streamIndex=messageStreamIndex(output,event);
-      if(streamIndex>=0)output[streamIndex].content=`${output[streamIndex].content||""}${event.content||""}`;
-      else if(!output.some(row=>!row._stream&&isAssistant(row)&&sameMessageStream(row,event)))output.push({ ...event, type:"message_completed", content:event.content || "", _stream:true });
+    if(event.type==="message_delta"){
+      const streamIndex=hasStreams?messageStreamIndex(output,event):-1;
+      if(streamIndex>=0){
+        const row=output[streamIndex]!;
+        output[streamIndex]={...row,content:row.content+event.content};
+      }else if(!assistantScopes.has(scope(event))||!output.some(row=>!row._stream&&isAssistant(row)&&sameMessageStream(row,event))){
+        output.push({...event,type:"message_completed",content:event.content||"",_stream:true});
+        hasStreams=true;
+        assistantScopes.add(scope(event));
+      }
       continue;
     }
-    if (event.type === "message_completed") {
-      const streamIndex=messageStreamIndex(output,event);
-      if(streamIndex>=0)output[streamIndex]={ ...event };
-      else{const duplicate=completedOutputIndex(output,event);if(duplicate>=0)output[duplicate]={...event};else if(adjacentCompletedOutput(output.at(-1),event))output[output.length-1]={...event};else output.push({ ...event });}
+    if(event.type==="message_completed"){
+      const streamIndex=hasStreams?messageStreamIndex(output,event):-1;
+      if(streamIndex>=0)output[streamIndex]=event;
+      else{
+        const duplicate=duplicateOutput(event);
+        if(duplicate>=0)output[duplicate]=event;
+        else if(adjacentCompletedOutput(output.at(-1),event))output[output.length-1]=event;
+        else output.push(event);
+      }
       continue;
     }
     if(isAssistant(event)){
-      const duplicate=completedOutputIndex(output,event);
-      if(duplicate>=0){output[duplicate]={...event};continue;}
-      if(adjacentCompletedOutput(output.at(-1),event)){output[output.length-1]={...event};continue;}
+      const duplicate=duplicateOutput(event);
+      if(duplicate>=0){output[duplicate]=event;continue;}
+      if(adjacentCompletedOutput(output.at(-1),event)){output[output.length-1]=event;continue;}
     }
     const visibleEvent=isRootUserEvent(event,rootThreadId)
       &&!event.timestamp
@@ -548,12 +589,17 @@ export function displayEvents(raw: AgentEvent[], request = "", busy = false, roo
       &&event.content.trim()===request.trim()
       ?{...event,timestamp:requestTimestamp}
       :event;
-    if(isRootUserEvent(visibleEvent,rootThreadId)&&output.some(row=>isRootUserEvent(row,rootThreadId)&&row.content.trim()===visibleEvent.content.trim()&&sameEventScope(row,visibleEvent)))continue;
+    if(isRootUserEvent(visibleEvent,rootThreadId)){
+      const key=scope(visibleEvent);
+      if((userScopes.has(key)||request&&visibleEvent.content.trim()===request.trim())&&
+        output.some(row=>isRootUserEvent(row,rootThreadId)&&row.content.trim()===visibleEvent.content.trim()&&sameEventScope(row,visibleEvent)&&!distinctInputIdentity(row,visibleEvent)))continue;
+      userScopes.add(key);
+    }
     const last = output.at(-1);
     // Two agents may receive the same instruction in one parent turn. Their
     // lifecycle rows can have identical text while naming different children.
     if (last && last.type === visibleEvent.type && last.content === visibleEvent.content && sameEventScope(last,visibleEvent) && !isParallelAgentEvent(visibleEvent) && !["file_change_started", "file_change_completed"].includes(visibleEvent.type)) continue;
-    output.push({ ...visibleEvent });
+    output.push(visibleEvent);
   }
   return output;
 }
@@ -566,7 +612,10 @@ export function firstConversationOutput(...values: Array<string | null | undefin
   return values.find((value): value is string => typeof value === "string" && value.trim().length > 0) ?? "";
 }
 
-export function organizeConversation(raw: AgentEvent[], request = "", busy = false, rootThreadId:string|null=null, requestTimestamp:string|null=null): ConversationTurn[] {
+type TurnCache={root:string|null;busy:boolean;entries:{events:DisplayEvent[];turn:ConversationTurn}[]};
+export function createTurnCache():TurnCache{return {root:null,busy:false,entries:[]};}
+
+export function organizeConversation(raw: AgentEvent[], request = "", busy = false, rootThreadId:string|null=null, requestTimestamp:string|null=null,cache?:TurnCache): ConversationTurn[] {
   const rows = displayEvents(raw, request, busy, rootThreadId, requestTimestamp);
   const buckets: DisplayEvent[][] = [];
   let current: DisplayEvent[] = [];
@@ -599,7 +648,17 @@ export function organizeConversation(raw: AgentEvent[], request = "", busy = fal
   }
   if (current.length) buckets.push(current);
 
+  // Only reuse completed buckets from this viewer. A late event, replaced
+  // snapshot or transition out of the active state invalidates the bucket.
+  const previous=cache&&cache.root===rootThreadId&&cache.busy===busy?cache.entries:[];
+  if(cache){cache.root=rootThreadId;cache.busy=busy;cache.entries=[];}
   return buckets.map((events, turnIndex) => {
+    const prior=previous[turnIndex];
+    if(cache&&prior&&!prior.turn.active&&turnIndex<buckets.length-1&&prior.events.length===events.length&&
+      events.every((event,i)=>event===prior.events[i])){
+      cache.entries[turnIndex]=prior;
+      return prior.turn;
+    }
     const isFinal=finalAssistantOutputResolver(events,rootThreadId,!busy);
     const rootFinalArrived=events.some(isFinal);
     const active = busy && turnIndex === buckets.length - 1 && !rootFinalArrived;
@@ -673,7 +732,7 @@ export function organizeConversation(raw: AgentEvent[], request = "", busy = fal
       if(last?.kind==="process")last.active=true;
       else timeline.push({kind:"process",id:"process-active",events:[],active:true});
     }
-    return {
+    const turn:ConversationTurn={
       // One provider turn can open more than one bucket: a request followed by
       // its attachment rows is two root user events in the same turn. Keying the
       // rendered list on the turn id alone then produced duplicate keys and
@@ -686,6 +745,8 @@ export function organizeConversation(raw: AgentEvent[], request = "", busy = fal
       active,
       outputUsage:summarizeTurnOutputUsage(events,rootThreadId)
     };
+    if(cache&&turnIndex<buckets.length-1)cache.entries[turnIndex]={events,turn};
+    return turn;
   });
 }
 

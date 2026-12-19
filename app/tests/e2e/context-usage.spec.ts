@@ -39,6 +39,12 @@ test("keeps Claude context compacted instead of restoring a legacy cumulative 10
   });
 
   await page.goto("/?task=context-task");
+  // A completed session opens with its title row folded (fc4034f); the meter
+  // lives in the expanded row, as mobile.spec.ts already expects.
+  const heading=page.locator(".task-heading");
+  await expect(heading).toHaveClass(/collapsed/);
+  await heading.locator(".heading-toggle").click();
+  await expect(heading).not.toHaveClass(/collapsed/);
   const meter=page.locator(".context-meter");
   const summary=meter.locator(".context-summary");
   await expect(summary).toHaveAccessibleName("Claude 컨텍스트 정리됨");

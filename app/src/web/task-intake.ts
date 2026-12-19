@@ -1,3 +1,4 @@
+import { uuid } from "./uuid";
 export type PromptPreset={id:string;label:string;prompt:string};
 export type IntakeRecommendation={kind:"single"|"review";provider:"codex"|"claude";reason:"code"|"review"|"explanation"|"default"};
 
@@ -19,7 +20,7 @@ export function normalizePromptPresets(value:unknown):PromptPreset[]{
     if(!item||typeof item!=="object")continue;
     const label=codePointSlice(String((item as any).label??"").trim(),40),prompt=codePointSlice(String((item as any).prompt??"").trim(),4000);
     if(!label||!prompt)continue;
-    let id=String((item as any).id??crypto.randomUUID()).replace(/[^a-zA-Z0-9_-]/g,"").slice(0,80)||crypto.randomUUID();
+    let id=String((item as any).id??uuid()).replace(/[^a-zA-Z0-9_-]/g,"").slice(0,80)||uuid();
     if(BUILTIN_PROMPT_PRESETS.some(preset=>preset.id===id))id=`custom-${id}`.slice(0,80);
     if(seen.has(id))continue;
     seen.add(id);presets.push({id,label,prompt});

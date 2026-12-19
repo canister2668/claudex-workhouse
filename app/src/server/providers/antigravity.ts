@@ -10,6 +10,7 @@ import {runCommand,stripAnsi} from "../process.js";
 import {ProviderTaskSnapshotCache} from "../provider-task-snapshot.js";
 import {ensureTaskTempDirectory} from "../workspace-temp.js";
 import type {AgentProvider,CreateTaskInput,DeckTask,ProjectConfig,UnifiedStatus} from "../types.js";
+import {localSessionProject} from "./session-project.js";
 import {antigravityFinalResponse,parseAntigravityModels} from "../antigravity-runtime.js";
 import {antigravityBinary,antigravityEnvironment,antigravityTaskEnvironment,geminiCliEnvironment} from "../antigravity-environment.js";
 import {geminiCliInstalledVersion,resolveGeminiCliEntry,ripgrepAvailable} from "../gemini-cli-runtime.js";
@@ -21,6 +22,7 @@ import{workspaceInstructionFollowUpMetadata}from"../workspace-instructions.js";
 import{prepareExternalMcpEnvironment}from"../external-mcp-runtime.js";
 import{EXTERNAL_MCP_BUNDLE_ENV}from"../external-mcp-bundle.js";
 import{RuntimeModelCatalog,type RuntimeModelCatalogSnapshot}from"../runtime-model-catalog.js";
+import{missingWorkerFailedTask,waitForWorkerSpawn,workerSpawnFailedTask}from"../provider-worker-launch.js";
 
 const now=()=>new Date().toISOString();
 const active=(status:string)=>["pending","queued","running","waiting","unknown"].includes(status);
@@ -36,8 +38,9 @@ export class AntigravityProvider implements AgentProvider{
   constructor(private config:AppConfig,private db:DeckDatabase){this.stateDir=path.join(config.dataDir,"antigravity-jobs");fs.mkdirSync(this.stateDir,{recursive:true,mode:0o700});this.snapshot=new ProviderTaskSnapshotCache(db,this.id);}
   private stateFile(id:string){return path.join(this.stateDir,`${id.replaceAll(":","_")}.json`);}
   warmTaskSnapshot(tasks:DeckTask[]){this.snapshot.prime(tasks.filter(task=>task.provider===this.id));}
+  private async refreshMissingWorker(task:DeckTask){const failed=missingWorkerFailedTask(task,this.stateFile(task.id),"claudex-workhouse-antigravity:");if(!failed)return task;const saved=await this.db.upsertTask(failed);this.snapshot.applyAll([saved]);return saved;}
   private async refresh(task:DeckTask){
-    let stat:fs.Stats;try{stat=fs.statSync(this.stateFile(task.id));}catch{return task;}const signature=`${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;if(this.signatures.get(task.id)===signature&&!active(task.status))return task;this.signatures.set(task.id,signature);
+    let stat:fs.Stats;try{stat=fs.statSync(this.stateFile(task.id));}catch{return this.refreshMissingWorker(task);}const signature=`${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;if(this.signatures.get(task.id)===signature&&!active(task.status))return task;this.signatures.set(task.id,signature);
     let state:any;try{state=JSON.parse(fs.readFileSync(this.stateFile(task.id),"utf8"));}catch{return task;}
     const rawResult=state.result??task.result,normalizedResult=antigravityFinalResponse(state.result??"")||rawResult;
     const merged:DeckTask={...task,threadId:state.sessionId??task.threadId,providerSessionId:state.sessionId??task.providerSessionId,status:(state.status??task.status) as UnifiedStatus,updatedAt:state.updatedAt??task.updatedAt,result:normalizedResult,error:state.error??null,log:stripAnsi(state.log??task.log),pid:state.pid??task.pid,pgid:state.pgid??task.pgid,processStart:state.processStart??task.processStart,effectiveModel:state.model??task.effectiveModel,metadata:{...task.metadata,...(state.compaction?{compaction:state.compaction}:{}),activity:state.activity??task.metadata?.activity,outputUsage:state.outputUsage??task.metadata?.outputUsage,conversationUsage:state.conversationUsage??task.metadata?.conversationUsage,contextUsage:Object.hasOwn(state,"contextUsage")?state.contextUsage:task.metadata?.contextUsage,grounding:state.grounding??task.metadata?.grounding,modelUsage:state.modelUsage??task.metadata?.modelUsage,approvalMode:state.approvalMode??task.metadata?.approvalMode,googleSearchMode:normalizeVertexGoogleSearchMode(state.googleSearchMode??task.metadata?.googleSearchMode)}};
@@ -46,7 +49,7 @@ export class AntigravityProvider implements AgentProvider{
   }
   async listTasks(){const stored=await this.snapshot.load().catch(()=>this.snapshot.current()),rows=await Promise.all(stored.map(task=>this.refresh(task)));this.snapshot.applyAll(rows);return rows;}
   getTask(task:DeckTask){return this.refresh(task);}
-  private sessionProject(task:DeckTask):ProjectConfig{const project=this.config.projects.find(item=>item.id===task.projectId);if(project)return project;if(task.cwd)try{if(fs.statSync(task.cwd).isDirectory())return{id:task.projectId,name:task.cwd,path:task.cwd,realPath:task.cwd,enabled:true,error:null};}catch{}throw Object.assign(new Error("Session working directory is unavailable."),{statusCode:404});}
+  private sessionProject(task:DeckTask):ProjectConfig{const project=localSessionProject(this.config,task);if(project)return project;throw Object.assign(new Error("Session working directory is unavailable."),{statusCode:404});}
   private model(value:string|null|undefined){const model=String(value??process.env.CLAUDEX_WORKHOUSE_ANTIGRAVITY_DEFAULT_MODEL??"").trim();if(!model)throw Object.assign(new Error("Select a Gemini model from the runtime catalog."),{statusCode:400});if(model.length>120||/[\r\n\0]/.test(model))throw Object.assign(new Error("Invalid Gemini model."),{statusCode:400});return model;}
   private effort(value:string|null|undefined){const effort=String(value??"default").trim()||"default";if(!["default","low","medium","high"].includes(effort))throw Object.assign(new Error("Gemini effort must be default, low, medium, or high."),{statusCode:400,code:"ANTIGRAVITY_EFFORT_UNSUPPORTED"});return effort;}
   private async executionSettings(){return normalizeAntigravityExecutionSettings((await this.db.getSystemSetting("antigravity.execution").catch(()=>null))?.value);}
@@ -89,7 +92,9 @@ export class AntigravityProvider implements AgentProvider{
 
     seedTaskEmotion(dataRoot,"antigravity",id,assignedSessionId);
     if(Object.keys(externalMcp.metadata).length){task=await this.db.upsertTask({...task,metadata:{...task.metadata,...externalMcp.metadata}});this.snapshot.applyAll([task]);}
-    const child=spawn(process.execPath,workerArgs,{cwd:workspacePath,detached:true,shell:false,windowsHide:true,stdio:"ignore",env:{...workerEnvironment,CLAUDEX_WORKHOUSE_DATA_ROOT:dataRoot,CLAUDEX_WORKHOUSE_CURRENT_TASK_ID:id,CLAUDEX_WORKHOUSE_RUNTIME_PROFILE:runtimeProfile,CLAUDEX_WORKHOUSE_DELEGATION_SETTINGS:JSON.stringify(delegationSettings),TMPDIR:taskTempDir,TMP:taskTempDir,TEMP:taskTempDir}});child.unref();
+    const child=spawn(process.execPath,workerArgs,{cwd:workspacePath,detached:true,shell:false,windowsHide:true,stdio:"ignore",env:{...workerEnvironment,CLAUDEX_WORKHOUSE_DATA_ROOT:dataRoot,CLAUDEX_WORKHOUSE_CURRENT_TASK_ID:id,CLAUDEX_WORKHOUSE_RUNTIME_PROFILE:runtimeProfile,CLAUDEX_WORKHOUSE_DELEGATION_SETTINGS:JSON.stringify(delegationSettings),TMPDIR:taskTempDir,TMP:taskTempDir,TEMP:taskTempDir}});
+    try{await waitForWorkerSpawn(child);}catch(error){task=await this.db.upsertTask(workerSpawnFailedTask(task,error));this.snapshot.applyAll([task]);throw Object.assign(new Error(task.error??"Worker process could not start."),{statusCode:503,code:"WORKER_SPAWN_FAILED"});}
+    child.unref();
     task=await this.db.upsertTask({...task,log:`${workerLabel} worker started.`,pid:child.pid??null,pgid:child.pid??null});this.snapshot.applyAll([task]);return task;
   }
   createTask(input:CreateTaskInput){return this.launch(input,"new",null,null);}

@@ -4,6 +4,8 @@ import {createHash} from "node:crypto";
 import readline from"node:readline";
 import{fileURLToPath}from"node:url";
 import Database from"better-sqlite3";
+// readline in the client also ends a line at U+2028/U+2029; JSON.stringify leaves them raw.
+const lineSafe=(text:string)=>text.replace(/\u2028/g,"\\u2028").replace(/\u2029/g,"\\u2029");
 
 type Row=Record<string,any>;
 const dbPath=process.argv[2];
@@ -118,6 +120,7 @@ FROM session_message_queue;
 DROP TABLE session_message_queue;
 ALTER TABLE session_message_queue_v17 RENAME TO session_message_queue;
 CREATE INDEX session_message_queue_pending_idx ON session_message_queue(provider,thread_id,status,created_at,id);
+CREATE INDEX IF NOT EXISTS session_message_queue_dispatch_idx ON session_message_queue(created_at,id) WHERE status='queued';
 COMMIT;
 `,"Session message queue v17 foreign-key validation failed");
 
@@ -419,9 +422,10 @@ function handle(op:string,p:Row):any{
     if(ids.length)rows.push(...all(`SELECT ${columns} FROM tasks WHERE id IN (${ids.map(()=>"?").join(",")}) AND status NOT IN (?,?,?,?,?)`,[...ids,...active]));
     return rows.sort((left,right)=>String(right.updated_at??"").localeCompare(String(left.updated_at??""))).map(row=>objectRow(row));
   }
-  if(op==="get_task")return taskRow(one("SELECT * FROM tasks WHERE id=?",[p.id]));
+  if(op==="get_task")return p.statusOnly?(one("SELECT status FROM tasks WHERE id=?",[p.id])?.status??null):taskRow(one("SELECT * FROM tasks WHERE id=?",[p.id]));
   if(op==="get_managed_task_by_reference")return taskRow(one("SELECT * FROM tasks WHERE execution_host_id=? AND workspace_id=? AND owned=1 AND ownership='claudex-workhouse' AND source='claudex-workhouse' AND (id=? OR native_id=? OR thread_id=? OR provider_session_id=?) ORDER BY updated_at DESC LIMIT 1",[p.executionHostId,p.workspaceId,p.reference,p.reference,p.reference,p.reference]));
   if(op==="get_native_task")return taskRow(one("SELECT * FROM tasks WHERE provider=? AND native_id=? ORDER BY updated_at DESC LIMIT 1",[p.provider,p.nativeId]));
+  if(op==="list_provider_tasks"&&p.threadId&&p.recentOwned)return all("SELECT * FROM tasks WHERE id IN (SELECT id FROM tasks WHERE provider=? AND thread_id=? AND owned=1 ORDER BY created_at DESC,id DESC LIMIT ?) ORDER BY created_at,id",[p.provider,p.threadId,p.limit]).map(taskRow);
   if(op==="list_provider_tasks"&&p.threadId)return all("SELECT * FROM tasks WHERE provider=? AND thread_id=? ORDER BY updated_at DESC LIMIT ?",[p.provider,p.threadId,p.limit??5000]).map(taskRow);
   // Keyset page: (updated_at,id) strictly below the cursor, newest first.
   if(op==="list_provider_tasks"&&p.page)return all(p.cursorUpdatedAt?"SELECT * FROM tasks WHERE provider=? AND (updated_at<? OR (updated_at=? AND id<?)) ORDER BY updated_at DESC,id DESC LIMIT ?":"SELECT * FROM tasks WHERE provider=? ORDER BY updated_at DESC,id DESC LIMIT ?",p.cursorUpdatedAt?[p.provider,p.cursorUpdatedAt,p.cursorUpdatedAt,p.cursorId,p.limit??200]:[p.provider,p.limit??200]).map(taskRow);
@@ -442,6 +446,12 @@ function handle(op:string,p:Row):any{
   if(op==="enqueue_session_message"){const x=p.item;run("INSERT INTO session_message_queue(id,provider,thread_id,source_task_id,prompt,status,created_at,updated_at,dispatched_task_id,error) VALUES(?,?,?,?,?,'queued',?,?,NULL,?)",[x.id,x.provider,x.threadId,x.sourceTaskId,x.prompt,x.createdAt,x.updatedAt,x.error]);return objectRow(one("SELECT * FROM session_message_queue WHERE id=?",[x.id]));}
   if(op==="update_session_message"){if(run("UPDATE session_message_queue SET prompt=?,updated_at=? WHERE id=? AND status='queued'",[p.prompt,p.updatedAt,p.id]).changes!==1)return null;return objectRow(one("SELECT * FROM session_message_queue WHERE id=?",[p.id]));}
   if(op==="list_session_messages")return all("SELECT * FROM session_message_queue WHERE provider=? AND thread_id=? AND status IN ('queued','dispatching','delivery-uncertain','failed') ORDER BY created_at,id",[p.provider,p.threadId]).map(row=>objectRow(row));
+  if(op==="list_queued_session_messages"&&p.keysOnly)return all(`SELECT q.id,q.provider,q.thread_id FROM session_message_queue q
+    WHERE q.status='queued' AND (q.error IS NULL OR q.error NOT LIKE 'paid-credit-consent-required:%')
+      AND q.id=(SELECT h.id FROM session_message_queue h WHERE h.provider=q.provider AND h.thread_id=q.thread_id
+        AND h.status='queued' AND (h.error IS NULL OR h.error NOT LIKE 'paid-credit-consent-required:%')
+        ORDER BY h.created_at,h.id LIMIT 1)
+    ORDER BY q.created_at,q.id LIMIT ?`,[p.limit??100]).map(row=>objectRow(row));
   if(op==="list_queued_session_messages")return all("SELECT * FROM session_message_queue WHERE status='queued' AND (error IS NULL OR error NOT LIKE 'paid-credit-consent-required:%') ORDER BY created_at,id LIMIT ?",[p.limit??100]).map(row=>objectRow(row));
   if(op==="list_credit_waiting_session_messages")return all("SELECT * FROM session_message_queue WHERE status='queued' AND error LIKE 'paid-credit-consent-required:%' ORDER BY created_at,id LIMIT ?",[p.limit??100]).map(row=>objectRow(row));
   if(op==="defer_session_message_credit"){run("UPDATE session_message_queue SET updated_at=?,error=? WHERE id=? AND status='queued'",[p.updatedAt,p.error,p.id]);return objectRow(one("SELECT * FROM session_message_queue WHERE id=?",[p.id]));}
@@ -634,10 +644,10 @@ lines.on("line",line=>{
       started=performance.now();
       const result=await handle(request.op,request.params??{});
       const workerMs=Number((performance.now()-started).toFixed(2));
-      process.stdout.write(JSON.stringify({id:request.id,ok:true,result,workerMs})+"\n");
+      process.stdout.write(lineSafe(JSON.stringify({id:request.id,ok:true,result,workerMs}))+"\n");
     }catch(error){
       const workerMs=started===undefined?undefined:Number((performance.now()-started).toFixed(2));
-      process.stdout.write(JSON.stringify({id:request.id??null,ok:false,error:error instanceof Error?error.message:String(error),workerMs})+"\n");
+      process.stdout.write(lineSafe(JSON.stringify({id:request.id??null,ok:false,error:error instanceof Error?error.message:String(error),workerMs}))+"\n");
     }
   });
 });

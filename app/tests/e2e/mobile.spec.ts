@@ -146,6 +146,7 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   await page.route("**/api/workspaces/workspace-local/files/resolve",async route=>route.fulfill({contentType:"application/json",body:JSON.stringify({entry:editorEntry})}));
   await page.route("**/api/workspaces/workspace-local/files/read",async route=>route.fulfill({contentType:"application/json",body:JSON.stringify({relativePath:"src/App.ts",size:editorContent.length,modifiedAt:new Date().toISOString(),sensitive:false,requiresConfirmation:false,binary:false,content:editorContent,offset:0,nextOffset:null})}));
   await page.route("**/api/workspaces/workspace-local/files/edit/read",async route=>route.fulfill({contentType:"application/json",body:JSON.stringify({fileId:editorEntry.id,relativePath:"src/App.ts",content:editorContent,revision:editorRevision,lineEnding:"lf",hasUtf8Bom:false,endsWithNewline:true,modifiedAt:new Date().toISOString(),byteLength:editorContent.length})}));
+  await page.route("**/api/workspaces/workspace-local/git-diff",route=>route.fulfill({json:{diff:"+export const mobile = false;"}}));
   const editorWrites:Array<{content:string;expectedRevision:string}> = [];
   await page.route("**/api/workspaces/workspace-local/files/write",async route=>{const body=route.request().postDataJSON() as {content:string;expectedRevision:string};editorWrites.push(body);editorContent=body.content;editorRevision="revision-2";await route.fulfill({contentType:"application/json",body:JSON.stringify({relativePath:"src/App.ts",revision:editorRevision,previousRevision:body.expectedRevision,byteLength:editorContent.length,modifiedAt:new Date().toISOString(),status:{changedFiles:["src/App.ts"]}})});});
   const queuedMessages=new Map<string,Array<any>>();
@@ -238,12 +239,16 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   await expect(page.getByText("비공개 reasoning")).toHaveCount(0);
   expect(await page.evaluate(()=>document.documentElement.scrollWidth-window.innerWidth)).toBeLessThanOrEqual(0);
   await page.locator(".participant-block").first().getByRole("button",{name:"실제 세션 열기"}).click();
+  await expect(page.locator(".codex-detail .task-heading")).toHaveClass(/collapsed/);
+  await page.locator(".codex-detail .heading-toggle").click();
   await expectDefaultHeading(".codex-detail .task-heading");
   await expectDefaultHeadingTitle(".codex-detail .task-heading","Codex mobile fixture");
   await primaryNav.getByRole("button",{name:"세션",exact:true}).click();
   await engineTabs.getByRole("button",{name:"전체",exact:true}).click();
   await page.getByRole("button",{name:/^Codex: .+ — 진행 중·최근 작업 보기$/}).click();
   const avatarSessions=page.getByRole("dialog",{name:"Codex 아바타 및 세션"});await avatarSessions.getByRole("button",{name:/External Codex task fixture/}).click();
+  await expect(page.locator(".codex-detail .task-heading")).toHaveClass(/collapsed/);
+  await page.locator(".codex-detail .heading-toggle").click();
   await expectDefaultHeading(".codex-detail .task-heading");
   await expectDefaultHeadingTitle(".codex-detail .task-heading","External Codex task fixture");
   await primaryNav.getByRole("button",{name:"세션",exact:true}).click();
@@ -389,9 +394,19 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   if((page.viewportSize()?.width??0)<=760)await expect(changedFilesPop).toHaveClass(/sheet/);else await expect(changedFilesPop).not.toHaveClass(/sheet/);
   await changedFilesChip.click();await expect(changedFile).toBeHidden();await changedFilesChip.click();await expect(changedFile).toBeVisible();
   await changedFile.click();
-  const workspaceViewer=page.locator(".viewer-dialog .viewer");await expect(workspaceViewer).toBeVisible();const mobileEditor=workspaceViewer.locator("textarea.editor");await expect(mobileEditor).toBeVisible({timeout:15_000});await expect(mobileEditor).toHaveValue("export const mobile = false;\n");await expect(workspaceViewer.getByRole("button",{name:"뷰어",exact:true})).toBeVisible();await expect(workspaceViewer.getByRole("button",{name:"수정기",exact:true})).toHaveAttribute("aria-pressed","true");await expect(workspaceViewer.getByRole("button",{name:"변경 비교",exact:true})).toBeVisible();await expect(mobileEditor).toHaveAttribute("wrap","off");const wrap=workspaceViewer.getByRole("button",{name:"자동 줄바꿈",exact:true});if(!await wrap.isVisible())await workspaceViewer.locator(".file-more summary").click();await wrap.click();await expect(wrap).toHaveAttribute("aria-pressed","true");await expect(mobileEditor).toHaveAttribute("wrap","soft");await mobileEditor.fill("export const mobile = true;\n");await workspaceViewer.getByRole("button",{name:"변경 비교",exact:true}).click();await expect(workspaceViewer.locator("pre.diff")).toContainText("- export const mobile = false;");await expect(workspaceViewer.locator("pre.diff")).toContainText("+ export const mobile = true;");await expect(workspaceViewer.locator(".diff-shell")).toBeVisible();await expect(workspaceViewer.getByText("− 삭제",{exact:true})).toBeVisible();await expect(workspaceViewer.getByText("+ 추가",{exact:true})).toBeVisible();await workspaceViewer.getByRole("button",{name:"변경 비교",exact:true}).click();await expect(mobileEditor).toHaveValue("export const mobile = true;\n");await workspaceViewer.getByRole("button",{name:"변경 비교",exact:true}).click();await expect(workspaceViewer.locator("pre.diff")).toBeVisible();await workspaceViewer.getByRole("button",{name:"뷰어",exact:true}).click();await expect(workspaceViewer.locator("pre.code")).toContainText("export const mobile = false;");await workspaceViewer.getByRole("button",{name:"수정기",exact:true}).click();await expect(mobileEditor).toHaveValue("export const mobile = true;\n");await workspaceViewer.getByRole("button",{name:"저장",exact:true}).click();await expect(workspaceViewer.locator("pre.code")).toHaveClass(/wrap-lines/);
+  const workspaceViewer=page.locator(".viewer-dialog .viewer");await expect(workspaceViewer).toBeVisible();await expect(workspaceViewer.getByRole("button",{name:"변경 비교",exact:true})).toHaveAttribute("aria-pressed","true");await workspaceViewer.getByRole("button",{name:"수정기",exact:true}).click();const mobileEditor=workspaceViewer.locator("textarea.editor");await expect(mobileEditor).toBeVisible({timeout:15_000});await expect(mobileEditor).toHaveValue("export const mobile = false;\n");await expect(workspaceViewer.getByRole("button",{name:"뷰어",exact:true})).toBeVisible();await expect(workspaceViewer.getByRole("button",{name:"수정기",exact:true})).toHaveAttribute("aria-pressed","true");await expect(workspaceViewer.getByRole("button",{name:"변경 비교",exact:true})).toBeVisible();await expect(mobileEditor).toHaveAttribute("wrap","off");const wrap=workspaceViewer.getByRole("button",{name:"자동 줄바꿈",exact:true});if(!await wrap.isVisible())await workspaceViewer.locator(".file-more summary").click();await wrap.click();await expect(wrap).toHaveAttribute("aria-pressed","true");await expect(mobileEditor).toHaveAttribute("wrap","soft");await mobileEditor.fill("export const mobile = true;\n");await workspaceViewer.getByRole("button",{name:"변경 비교",exact:true}).click();await expect(workspaceViewer.locator("pre.diff")).toContainText("- export const mobile = false;");await expect(workspaceViewer.locator("pre.diff")).toContainText("+ export const mobile = true;");await expect(workspaceViewer.locator(".diff-shell")).toBeVisible();await expect(workspaceViewer.getByText("− 삭제",{exact:true})).toBeVisible();await expect(workspaceViewer.getByText("+ 추가",{exact:true})).toBeVisible();await workspaceViewer.getByRole("button",{name:"변경 비교",exact:true}).click();await expect(mobileEditor).toHaveValue("export const mobile = true;\n");await workspaceViewer.getByRole("button",{name:"변경 비교",exact:true}).click();await expect(workspaceViewer.locator("pre.diff")).toBeVisible();await workspaceViewer.getByRole("button",{name:"뷰어",exact:true}).click();await expect(workspaceViewer.locator("pre.code")).toContainText("export const mobile = false;");await workspaceViewer.getByRole("button",{name:"수정기",exact:true}).click();await expect(mobileEditor).toHaveValue("export const mobile = true;\n");await workspaceViewer.getByRole("button",{name:"저장",exact:true}).click();await expect(workspaceViewer.locator("pre.code")).toHaveClass(/wrap-lines/);
   await expect.poll(()=>editorWrites.length).toBe(1);expect(editorWrites[0]).toMatchObject({content:"export const mobile = true;\n",expectedRevision:"revision-1"});
   const viewerDialog=page.locator(".viewer-dialog"),appShell=page.locator(".shell"),fileList=workspaceViewer.getByRole("navigation",{name:"파일 목록"});
+  const reviewViewport=page.viewportSize()!;
+  if(reviewViewport.width<=760){
+    await expect(viewerDialog).toHaveClass(/layout-fullscreen/);
+    await expect(workspaceViewer.locator(".viewer-layout-controls")).toBeHidden();
+    // Manual split controls are available on wide screens only.
+    await page.setViewportSize({width:1280,height:900});
+  }else{
+    await expect(viewerDialog).toHaveClass(/layout-columns/);
+    await workspaceViewer.getByRole("button",{name:"기본 창"}).click();
+  }
   await workspaceViewer.getByRole("button",{name:"좌우 반반"}).click();await expect(viewerDialog).toHaveClass(/layout-columns/);await expect(fileList).toBeHidden();
   // A split viewer already takes the second column, so the left sessions panel steps aside.
   await expect(page.locator(".session-panel")).toHaveCount(0);
@@ -407,6 +422,7 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   await workspaceViewer.getByRole("button",{name:"세션과 뷰어 위아래 바꾸기"}).click();splitRects=await page.evaluate(()=>{const viewer=document.querySelector(".viewer-dialog")!.getBoundingClientRect(),shell=document.querySelector(".shell")!.getBoundingClientRect();return{viewerX:viewer.x,viewerY:viewer.y,viewerWidth:viewer.width,viewerHeight:viewer.height,shellX:shell.x,shellY:shell.y,shellWidth:shell.width,shellHeight:shell.height,width:innerWidth,height:innerHeight};});expect(splitRects.viewerY).toBeLessThan(splitRects.shellY);
   await workspaceViewer.getByRole("button",{name:"전체 화면"}).click();await expect(viewerDialog).toHaveClass(/layout-fullscreen/);await workspaceViewer.getByRole("button",{name:"기본 창"}).click();await expect(viewerDialog).toHaveClass(/layout-window/);
   expect(await page.evaluate(()=>document.documentElement.scrollWidth-window.innerWidth)).toBeLessThanOrEqual(0);await workspaceViewer.getByRole("button",{name:"대화상자 닫기"}).click();
+  if(reviewViewport.width<=760)await page.setViewportSize(reviewViewport);
   const collapsedActions=page.getByRole("button",{name:"작업 메뉴 펼치기",exact:true});if(await collapsedActions.isVisible())await collapsedActions.click();
   const assistButton=await sessionAction(page,"검토 모델 선택");await expect(assistButton).toBeVisible();await assistButton.click();
   const assistDialog=page.getByRole("dialog",{name:"보조 검토 모델 선택"});await expect(assistDialog).toBeVisible();await expect(assistDialog.getByLabel("요청")).toHaveValue(/Codex final result/);await assistDialog.getByLabel("엔진",{exact:true}).selectOption("deepseek");await expect(assistDialog.getByLabel("모델",{exact:true})).toHaveValue("deepseek-review");expect(await assistDialog.evaluate(element=>element.scrollWidth-element.clientWidth)).toBeLessThanOrEqual(1);await assistDialog.getByRole("button",{name:"닫기"}).click();await (await sessionAction(page,"검토 모델 선택")).click();await expect(assistDialog.getByLabel("엔진",{exact:true})).toHaveValue("deepseek");await page.getByRole("dialog",{name:"보조 검토 모델 선택"}).getByRole("button",{name:"닫기"}).click();
@@ -426,7 +442,7 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   await settings.getByRole("button",{name:"호스트·Worker",exact:true}).click();
   await expect(settings.getByRole("heading",{name:"서버 및 실행 장치",exact:true})).toBeVisible();
   // Provider accounts live on each agent page under 계정·연결.
-  const settingsNav=settings.getByRole("navigation",{name:"설정"});
+  const settingsNav=settings.getByRole("navigation",{name:"설정",exact:true}).and(settings.locator(".settings-nav"));
   await settingsNav.getByRole("button",{name:"에이전트별 설정",exact:true}).click();
   const providers=settings.getByRole("navigation",{name:"에이전트별 설정"});
   await providers.getByRole("button",{name:"Claude",exact:true}).click();
@@ -435,7 +451,7 @@ test("mobile task list, details, and PWA shell fit the viewport", async ({ page 
   await providers.getByRole("button",{name:"Codex",exact:true}).click();
   await settings.getByRole("button",{name:"계정·연결",exact:true}).click();
   await expect(settings.locator(".provider-connection-card").getByText("Codex",{exact:true})).toBeVisible();
-  await expect(settings.getByRole("navigation",{name:"설정"})).toBeVisible();
+  await expect(settingsNav).toBeVisible();
   const originalViewport=page.viewportSize()!;
   await page.setViewportSize({width:1100,height:900});
   await settings.getByRole("button",{name:"Git",exact:true}).click();

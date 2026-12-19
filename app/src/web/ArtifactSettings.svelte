@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "./uuid";
   import { HardDrive, RefreshCw, ShieldCheck, Trash2 } from "@lucide/svelte";
   import { onMount } from "svelte";
   import { formatDateTime, locale, t } from "./i18n";
@@ -28,7 +29,7 @@
   async function scanTemp(){if(tempLoading||tempDeleting)return;tempLoading=true;tempError="";try{applyTemp(await api("/api/infrastructure/temp-storage/scan",{method:"POST",body:JSON.stringify({confirmReadOnly:true})}));}catch(error){tempLoading=false;tempError=error instanceof Error?error.message:String(error);}}
   function toggle(id:string){const next=new Set(selected);next.has(id)?next.delete(id):next.add(id);selected=next;}
   function selectAll(){selected=new Set(deletableEntries.map(item=>item.id));}
-  async function removeEntries(entries:TempEntry[]){if(!entries.length||tempDeleting)return;if(!confirm($t("infrastructure.temp.deleteConfirm",{count:entries.length,size:formatBytes(entries.reduce((sum,item)=>sum+item.sizeBytes,0))})))return;tempDeleting=true;try{const result=await api("/api/infrastructure/temp-storage/delete",{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({entryIds:entries.map(item=>item.id),confirm:true})});applyTemp({state:"ready",overview:result.overview,stale:true});selected=new Set();await loadArtifacts();}catch(error){tempError=error instanceof Error?error.message:String(error);}finally{tempDeleting=false;}}
+  async function removeEntries(entries:TempEntry[]){if(!entries.length||tempDeleting)return;if(!confirm($t("infrastructure.temp.deleteConfirm",{count:entries.length,size:formatBytes(entries.reduce((sum,item)=>sum+item.sizeBytes,0))})))return;tempDeleting=true;try{const result=await api("/api/infrastructure/temp-storage/delete",{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({entryIds:entries.map(item=>item.id),confirm:true})});applyTemp({state:"ready",overview:result.overview,stale:true});selected=new Set();await loadArtifacts();}catch(error){tempError=error instanceof Error?error.message:String(error);}finally{tempDeleting=false;}}
   async function removeTemp(){await removeEntries(deletableEntries.filter(item=>selected.has(item.id)));}
   const statusKey=(status:Artifact["status"])=>`artifacts.status.${status}`;
   onMount(()=>{void loadArtifacts();void loadTemp();return()=>{if(poll)clearTimeout(poll);};});

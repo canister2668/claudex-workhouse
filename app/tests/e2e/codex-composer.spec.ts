@@ -73,9 +73,25 @@ test("Codex composer shows the saved permission and requires acknowledgment for 
     const shield=composer.locator(".composer-permission");
     await expect(shield).toHaveAccessibleName(label);
     await expect(shield).toHaveAttribute("title",label);
-    await expect(shield).toHaveText(level==="full"?"전체":"");
+    await expect(shield).toHaveText(level==="full"?"전체":label);
     expect(writes.at(-1)?.body).toMatchObject({automationLevel:level,model:"gpt-5.4",reasoningEffort:"high",serviceTier:"priority",workspaceId:"workspace"});
   }
+});
+
+test("choosing a writable permission leaves Codex plan mode before saving", async ({page})=>{
+  const {writes}=await openThread(page);
+  const composer=page.locator(".codex-detail .shared-composer");
+  await composer.locator(".composer-config-chip").click();
+  const dialog=page.getByRole("dialog",{name:"다음 요청 설정"});
+  const modes=dialog.getByRole("group",{name:"작업 방식"});
+  await modes.getByRole("button",{name:"계획 먼저"}).click();
+  const levels=dialog.getByRole("group",{name:"자동화 수준"});
+  await expect(levels.getByRole("button",{name:/^읽기 전용/})).toHaveAttribute("aria-pressed","true");
+  await levels.getByRole("button",{name:/^자동 실행/}).click();
+  await expect(modes.getByRole("button",{name:"바로 실행"})).toHaveAttribute("aria-pressed","true");
+  await dialog.getByRole("button",{name:"다음 요청부터 적용"}).click();
+  await expect.poll(()=>writes.length).toBe(1);
+  expect(writes[0].body).toMatchObject({workMode:"default",permissionProfile:":workspace",automationLevel:"auto"});
 });
 
 test("sending a Codex plan keeps the draft on settings failure and applies the mode before sending", async ({page})=>{

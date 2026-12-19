@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "./uuid";
   import { Check, FolderGit2, KeyRound, LoaderCircle, Play, Server, X } from "@lucide/svelte";
   import { onDestroy, onMount } from "svelte";
   import type { ApiRequestOptions } from "./api-client";
@@ -16,9 +17,9 @@
   $: stage=test.succeeded?5:test.status!=="not-started"?4:!providerStepConfirmed?2:workspaces.length?4:3;
   function stateKey(state:string){return state==="not-installed"?"setup.notInstalled":state==="login-required"?"setup.loginRequired":state==="ready"?"setup.available":"setup.needsCheck";}
   async function load(){try{data=await api("/api/setup");error="";}catch(value){error=value instanceof Error?value.message:String(value);}finally{loading=false;}}
-  async function install(provider:string){busy=`install:${provider}`;error="";details="";try{await api(`/api/runtime-installs/${provider}`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({confirm:true})},{timeoutMs:15*60_000});await load();}catch(value){error=$t("setup.installFailed");details=value instanceof Error?value.message:String(value);}finally{busy="";}}
-  async function runTest(){const provider=providers.find((item:any)=>item.state==="ready"),workspace=workspaces[0];if(!provider||!workspace)return;busy="test";error="";try{await api("/api/setup/test",{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({provider:provider.provider,workspaceId:workspace.id})});await load();}catch(value){error=value instanceof Error?value.message:String(value);}finally{busy="";}}
-  async function complete(){busy="complete";error="";try{await api("/api/setup",{method:"PUT",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({step:10,completed:true,accessMode:"local",steps:{server:true,providers:true,workspace:true,testTask:true}})});oncomplete();}catch(value){error=value instanceof Error?value.message:String(value);}finally{busy="";}}
+  async function install(provider:string){busy=`install:${provider}`;error="";details="";try{await api(`/api/runtime-installs/${provider}`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirm:true})},{timeoutMs:15*60_000});await load();}catch(value){error=$t("setup.installFailed");details=value instanceof Error?value.message:String(value);}finally{busy="";}}
+  async function runTest(){const provider=providers.find((item:any)=>item.state==="ready"),workspace=workspaces[0];if(!provider||!workspace)return;busy="test";error="";try{await api("/api/setup/test",{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({provider:provider.provider,workspaceId:workspace.id})});await load();}catch(value){error=value instanceof Error?value.message:String(value);}finally{busy="";}}
+  async function complete(){busy="complete";error="";try{await api("/api/setup",{method:"PUT",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({step:10,completed:true,accessMode:"local",steps:{server:true,providers:true,workspace:true,testTask:true}})});oncomplete();}catch(value){error=value instanceof Error?value.message:String(value);}finally{busy="";}}
   onMount(()=>{void load();timer=setInterval(()=>{if(data?.readiness?.firstTest?.taskId&&!data.readiness.firstTest.succeeded)void load();},2000);});
   onDestroy(()=>{if(timer)clearInterval(timer);});
 </script>

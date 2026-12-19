@@ -34,6 +34,10 @@ const command = process.argv[2] ?? "status";
 function serviceEnvironment(extra={}){
   const launchedFromProvider=Boolean(process.env.CLAUDEX_WORKHOUSE_CURRENT_TASK_ID||process.env.CLAUDEX_WORKHOUSE_PROVIDER_ID||process.env.CLAUDEX_WORKHOUSE_CURRENT_SESSION_ID);
   const base={...process.env};
+  // A Claude worker started with the app-issued long-lived token carries it
+  // in CLAUDE_CODE_OAUTH_TOKEN. Read the marker before it is scrubbed so a
+  // restart from such a turn never turns that token into a server-wide env token.
+  const workerCredential=base.CLAUDEX_WORKHOUSE_CLAUDE_CREDENTIAL;
   const taskScopedKeys=[
     "CLAUDEX_WORKHOUSE_CURRENT_TASK_ID","CLAUDEX_WORKHOUSE_CURRENT_SESSION_ID",
     "CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_MCP_URL","CLAUDEX_WORKHOUSE_MANAGED_PROVIDER_TOKEN",
@@ -43,10 +47,11 @@ function serviceEnvironment(extra={}){
     "CLAUDEX_WORKHOUSE_EMOTION_MCP_URL","CLAUDEX_WORKHOUSE_TASK_STARTED_AT",
     "CLAUDEX_WORKHOUSE_CLAUDE_SESSION_ID","CLAUDEX_WORKHOUSE_CLAUDE_CREDIT_LEDGER",
     "CLAUDEX_WORKHOUSE_CLAUDE_FAST_MODE","CLAUDEX_WORKHOUSE_CLAUDE_SWITCH_MODELS_ON_FLAG",
-    "CLAUDEX_WORKHOUSE_CONVERSATION_ATTACHMENTS",
+    "CLAUDEX_WORKHOUSE_CONVERSATION_ATTACHMENTS","CLAUDEX_WORKHOUSE_CLAUDE_CREDENTIAL",
     "CLAUDEX_WORKHOUSE_CODEX_API_KEY","CLAUDEX_WORKHOUSE_CODEX_CREDIT_LEDGER","CLAUDEX_WORKHOUSE_CODEX_CREDIT_RATES"
   ];
   for(const key of taskScopedKeys)delete base[key];
+  if(workerCredential==="app-token"){delete base.CLAUDE_CODE_OAUTH_TOKEN;delete base.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB;}
   // Provider workers inherit the executable selected when their task started.
   // Never turn that task-scoped, installer-owned path into a service override:
   // managed runtime state selects the active version for the restarted server.
@@ -64,8 +69,12 @@ function serviceEnvironment(extra={}){
       "CLAUDECODE","CLAUDE_CODE_CHILD_SESSION","CLAUDE_CODE_ENTRYPOINT",
       "CLAUDE_CODE_EXECPATH","CLAUDE_CODE_SESSION_ID","CLAUDE_CODE_SUBAGENT_MODEL",
       "CLAUDE_EFFORT","CLAUDE_PID","CLAUDE_CODE_MESSAGING_SOCKET","CLAUDE_CODE_MESSAGING_TOKEN",
-      "CLAUDE_CODE_SESSION_ATTENDED","CLAUDE_CODE_CHILD_NOTES_DIR","CLAUDE_PLUGIN_DATA",
-      "CODEX_THREAD_ID","CODEX_SESSION_ID","CODEX_COMPANION_SESSION_ID","CODEX_TOOL_CALL_ID"
+      "CLAUDE_CODE_SESSION_ATTENDED","CLAUDE_CODE_CHILD_NOTES_DIR","CLAUDE_PLUGIN_DATA","CLAUDE_CODE_SUBPROCESS_ENV_SCRUB",
+      "CODEX_THREAD_ID","CODEX_SESSION_ID","CODEX_COMPANION_SESSION_ID","CODEX_TOOL_CALL_ID",
+      // Set by the provider CLIs for their own tool shells. ANTHROPIC_DEFAULT_*_MODEL
+      // stays: it is the user's own model mapping from settings.json.
+      "CLAUDE_CODE_PERSONS_COREDUMP_FILTER","CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+      "CODEX_CI","CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS"
     ])delete base[key];
   }
   base.HOME=serviceHome;

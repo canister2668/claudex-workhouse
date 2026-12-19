@@ -56,8 +56,24 @@ export function permissionForAutomation(provider:ProviderId,level:AutomationLeve
   return provider==="codex"?":workspace":":workspace-write";
 }
 
-export function executionPolicyTurnInstructions(provider:ProviderId,level:AutomationLevel,workspaceRoot?:string){
+/** A PATCH that supplies a new automation level must not inherit the old
+ * permission profile. A mode-only patch must never raise authority. */
+export function codexSettingsPatch(stored:ExecutionSettingsSnapshot,patch:{permissionProfile?:string|null;automationLevel?:AutomationLevel;workMode?:"plan"|"default"}){
+  const permission=patch.permissionProfile??(patch.automationLevel?permissionForAutomation("codex",patch.automationLevel):stored.permissionProfile);
+  const priorLevel=permission===":workspace"&&stored.metadata?.automationLevel!=="confirm"?"auto":stored.metadata?.automationLevel;
+  const level=automationLevel(patch.automationLevel??(patch.permissionProfile?undefined:priorLevel),permission);
+  const writable=(patch.automationLevel||patch.permissionProfile)&&level!=="read";
+  const workMode=patch.workMode??(!writable&&stored.metadata?.workMode==="plan"?"plan":"default");
+  return{permissionProfile:permissionForAutomation("codex",level),automationLevel:level,workMode};
+}
+
+export function executionPolicyScope(level:AutomationLevel){
   const scope=level==="full"?"This turn has explicit full access: no filesystem sandbox and no approval prompt.":level==="read"?"This turn is read-only. Do not write files or claim write capability.":level==="confirm"?"This turn uses workspace access with approval when the provider requests it.":"This turn has automatic access within the selected workspace.";
+  return scope;
+}
+
+export function executionPolicyTurnInstructions(provider:ProviderId,level:AutomationLevel,workspaceRoot?:string){
+  const scope=executionPolicyScope(level);
   const workspace=workspaceRoot?`- Workspace root: ${JSON.stringify(workspaceRoot)}`:null;
   return[`# Claudex Workhouse effective execution policy for this turn`,`- Provider: ${provider}`,`- Automation: ${level}`,workspace,`- ${scope}`,"Treat `here`, `this project`, and unqualified repository or file references as the current workspace root. Do not select a different target by scanning parent or sibling directories, unrelated processes, or other sessions unless the user explicitly names that external path or asks for cross-workspace work.","Full filesystem access changes capability, not task scope. It does not authorize searching unrelated workspaces for a more likely target.","This per-turn policy supersedes permission assumptions and sandbox failures remembered from earlier turns in the same provider session.","When the request requires local files or commands, run a minimal current-turn probe such as pwd or a requested file read before claiming that local execution is unavailable.","Local file links work only for files below the current session workspace root on the local execution host; move artifacts from outside paths such as `/tmp` into that workspace before linking, and do not emit file links for remote execution hosts. Use a normal absolute-path link for documents, source files, HTML, images, media, and other reviewable output so Workhouse opens its viewer; the viewer already provides Download. Use `?download=1` for archives, installers, executable or package artifacts, and when the user explicitly requests direct download. Write the link target as the bare absolute path, e.g. `[index.html](/abs/path/index.html)`; never use `file://` URLs. The user has no file browser, so show every image you created or want reviewed inline with `![label](/abs/path/image.png)` (a JPG copy around 1600px for large PNGs) instead of only naming its path.","Report SANDBOX_BOOTSTRAP_FAILED or another execution blocker only when it occurs in this turn. Do not repeat an earlier bwrap failure as the current state without re-probing."].filter((line):line is string=>Boolean(line)).join("\n");
 }

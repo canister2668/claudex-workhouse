@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
+  import { showTaskNotification } from "./local-notification";
   import { flip } from "svelte/animate";
   import { crossfade, fade } from "svelte/transition";
   import { agentPhase, emptyArrangement, fitActiveRow, formatElapsed, markSeen, nextArrangement, outcomeAcknowledged, pileOf, pileWidth, type AgentPhase, type ActiveRowFit } from "./agent-arrangement";
@@ -123,11 +124,10 @@
   let claudeNotice:NoticeControl|null=null;
   const emptySource=()=>({codex:null,claude:null,grok:null,antigravity:null,deepseek:null,ollama:null}) as Record<LiveProvider,(()=>void)|null>;
   const emptyKeys=()=>({codex:"",claude:"",grok:"",antigravity:"",deepseek:"",ollama:""}) as Record<LiveProvider,string>;
-  const emptyCursors=()=>({codex:{taskId:"",sequence:0},claude:{taskId:"",sequence:0},grok:{taskId:"",sequence:0},antigravity:{taskId:"",sequence:0},deepseek:{taskId:"",sequence:0},ollama:{taskId:"",sequence:0}}) as Record<LiveProvider,{taskId:string;sequence:number}>;
   let liveStatuses:Record<LiveProvider,string>={codex:"",claude:"",grok:"",antigravity:"",deepseek:"",ollama:""};
   const sources=emptySource();
   const sourceKeys=emptyKeys();
-  const sourceCursors=emptyCursors();
+  const sourceTasks:Partial<Record<LiveProvider,string>>={};
   let liveActivity:Record<LiveProvider,{phase:string;raw:string;labelKey:string}|null>={codex:null,claude:null,grok:null,antigravity:null,deepseek:null,ollama:null};
   let terminalStatus:Partial<Record<LiveProvider,{taskId:string;status:"completed"|"failed"|"stopped";at:string}>>={};
   // Floating cards stack newest-first. Only the empty -> active transition counts
@@ -135,6 +135,7 @@
   let activitySeq=0;
   let lastActive:Record<LiveProvider,number>={codex:0,claude:0,grok:0,antigravity:0,deepseek:0,ollama:0};
   function setLiveStatus(provider:LiveProvider,status:string){
+    if(status===liveStatuses[provider])return;
     if(status&&!liveStatuses[provider])lastActive={...lastActive,[provider]:++activitySeq};
     else if(!status&&lastActive[provider])lastActive={...lastActive,[provider]:0};
     liveStatuses={...liveStatuses,[provider]:status};
@@ -143,7 +144,7 @@
     // Do not restore terminal state from localStorage. It belongs to a concrete
     // task and otherwise contaminates the next task while snapshots are loading.
     if(!recent){sources[provider]?.();sources[provider]=null;sourceKeys[provider]="";terminalStatus={...terminalStatus,[provider]:undefined};setLiveStatus(provider,"");liveActivity={...liveActivity,[provider]:null};return;}
-    const previousTaskId=sourceCursors[provider].taskId;
+    const previousTaskId=sourceTasks[provider];
     if(previousTaskId&&previousTaskId!==recent.taskId)liveActivity={...liveActivity,[provider]:null};
     const terminalRecord=terminalStatus[provider];
     if(terminalRecord&&terminalRecord.taskId!==recent.taskId)terminalStatus={...terminalStatus,[provider]:undefined};
@@ -157,11 +158,25 @@
     if(sourceKeys[provider]===key){if(!key)setLiveStatus(provider,recent.status??"");return;}
     sources[provider]?.();sources[provider]=null;sourceKeys[provider]=key;
     setLiveStatus(provider,recent.status??"");
-    if(!key||!recent?.taskId||document.visibilityState!=="visible")return;
-    if(sourceCursors[provider].taskId!==recent.taskId)sourceCursors[provider]={taskId:recent.taskId,sequence:0};
-    const applyStatus=(status:string)=>setLiveStatus(provider,status);
+    if(!key||!recent?.taskId)return;
+    if(document.visibilityState!=="visible"){sourceKeys[provider]="";return;}
+    sourceTasks[provider]=recent.taskId;
+    const applyStatus=(status:string)=>{
+      if(sourceKeys[provider]!==key)return;
+      setLiveStatus(provider,status);
+      if(status==="completed"||status==="failed"||status==="stopped"){
+        terminalStatus={...terminalStatus,[provider]:{taskId:recent.taskId!,status,at:new Date().toISOString()}};
+        onStatusChange?.(provider,recent.taskId!,status);
+        sources[provider]?.();sources[provider]=null;
+      }
+    };
     let terminal=false;
-    const unsubscribe=subscribeTaskLiveness({provider,taskId:recent.taskId,after:sourceCursors[provider].sequence,onChange:value=>{if(!value.eventCount)return;setLiveStatus(provider,value.phase);liveActivity={...liveActivity,[provider]:{phase:value.phase,raw:value.recentActivity?.raw??"",labelKey:value.recentActivity?.labelKey??""}};},onEvent:(event)=>{const sequence=Number(event.sequence)||0;if(sequence)sourceCursors[provider].sequence=Math.max(sourceCursors[provider].sequence,sequence);if(!event.terminal)return;terminal=true;const status=event.type==="task_completed"?"completed":event.type==="task_stopped"?"stopped":"failed";terminalStatus={...terminalStatus,[provider]:{taskId:recent.taskId!,status,at:event.timestamp??new Date().toISOString()}};setLiveStatus(provider,status);onStatusChange?.(provider,recent.taskId!,status);if(document.visibilityState!=="visible"){if(vibration&&navigator.vibrate)navigator.vibrate(status==="completed"?[80]:[100,80,100]);if(backgroundNotifications&&"Notification" in window&&Notification.permission==="granted")new Notification(recent.title,{body:$t(status==="completed"?"notification.taskCompleted":"notification.checkTask")});}sources[provider]?.();sources[provider]=null;},onResync:(value)=>{sourceCursors[provider].sequence=Math.max(sourceCursors[provider].sequence,Number(value?.latestSequence)||0);fetch(`/api/tasks/${provider}/${encodeURIComponent(recent.taskId!)}`,{headers:{Accept:"application/json"}}).then(response=>response.ok?response.json():null).then(data=>{const status=data?.task?.status;if(typeof status==="string"&&!terminalStatus[provider])applyStatus(status);}).catch(()=>{});}});
+    const unsubscribe=subscribeTaskLiveness({provider,taskId:recent.taskId,onChange:value=>{if(!value.eventCount)return;
+      setLiveStatus(provider,value.phase);
+      const previous=liveActivity[provider],raw=value.recentActivity?.raw??"",labelKey=value.recentActivity?.labelKey??"";
+      if(previous?.phase===value.phase&&previous.raw===raw&&previous.labelKey===labelKey)return;
+      liveActivity={...liveActivity,[provider]:{phase:value.phase,raw,labelKey}};
+    },onEvent:(event)=>{if(!event.terminal)return;terminal=true;const status=event.type==="task_completed"?"completed":event.type==="task_stopped"?"stopped":"failed";terminalStatus={...terminalStatus,[provider]:{taskId:recent.taskId!,status,at:event.timestamp??new Date().toISOString()}};setLiveStatus(provider,status);onStatusChange?.(provider,recent.taskId!,status);if(document.visibilityState!=="visible"){if(vibration&&navigator.vibrate)navigator.vibrate(status==="completed"?[80]:[100,80,100]);if(backgroundNotifications)showTaskNotification({title:recent.title,body:$t(status==="completed"?"notification.taskCompleted":"notification.checkTask"),kind:status==="completed"?"completed":"failed",taskId:recent.taskId!,provider});}sources[provider]?.();sources[provider]=null;},onResync:()=>{fetch(`/api/tasks/${provider}/${encodeURIComponent(recent.taskId!)}`,{headers:{Accept:"application/json"}}).then(response=>response.ok?response.json():null).then(data=>{const status=data?.task?.status;if(typeof status==="string"&&!terminalStatus[provider])applyStatus(status);}).catch(()=>{});}});
     if(terminal)unsubscribe();else sources[provider]=unsubscribe;
   }
   $: sync("codex",codex);

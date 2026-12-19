@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uuid } from "./uuid";
   import { CircleCheck, ExternalLink, GitBranch, KeyRound, RefreshCw } from "@lucide/svelte";
   import { onMount } from "svelte";
   import { t } from "./i18n";
@@ -9,15 +10,15 @@
   async function refresh(){loading=true;notice="";try{state=await api(`/api/hosts/${encodeURIComponent(hostId)}/git`);name=state.commitIdentity?.name??"";email=state.commitIdentity?.email??"";if(state.github?.username)tokenUsername=state.github.username;}catch(error){notice=error instanceof Error?error.message:String(error)}finally{loading=false;}}
   async function changeHost(){token="";tokenUsername="";repositories=[];repositoriesLoaded=false;login=null;if(loginTimer)clearTimeout(loginTimer);await refresh();}
   function localTokenSupported(){return hostId==="local"||hosts.find(item=>item.id===hostId)?.type==="local";}
-  async function saveIdentity(){try{state=await api(`/api/hosts/${encodeURIComponent(hostId)}/git/identity`,{method:"PUT",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({name,email})});notice=text("operationDone");}catch(error){notice=error instanceof Error?error.message:String(error)}}
-  async function connect(){try{const data=await api(`/api/hosts/${encodeURIComponent(hostId)}/github/connect`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({protocol:"https"})});if(data.alreadyConnected){await refresh();return;}login=data.attempt;pollLogin();}catch(error){notice=error instanceof Error?error.message:String(error)}}
+  async function saveIdentity(){try{state=await api(`/api/hosts/${encodeURIComponent(hostId)}/git/identity`,{method:"PUT",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({name,email})});notice=text("operationDone");}catch(error){notice=error instanceof Error?error.message:String(error)}}
+  async function connect(){try{const data=await api(`/api/hosts/${encodeURIComponent(hostId)}/github/connect`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({protocol:"https"})});if(data.alreadyConnected){await refresh();return;}login=data.attempt;pollLogin();}catch(error){notice=error instanceof Error?error.message:String(error)}}
   async function connectToken(){
     if(!token.trim()||!tokenUsername.trim()||tokenBusy)return;
     tokenBusy=true;notice="";
     const body=JSON.stringify({username:tokenUsername.trim(),token:token.trim(),protocol:tokenProtocol});
     token="";
     try{
-      const data=await api(`/api/hosts/${encodeURIComponent(hostId)}/github/token`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body});
+      const data=await api(`/api/hosts/${encodeURIComponent(hostId)}/github/token`,{method:"POST",headers:{"Idempotency-Key":uuid()},body});
       tokenUsername=data.github?.username??tokenUsername;
       state={...state,github:{...state?.github,...data.github,connected:true,hostAuthenticated:true,connectionMethod:"token",tokenConnected:true,tokenProtocol:data.github?.protocol??tokenProtocol}};
       await refresh();
@@ -27,7 +28,7 @@
     finally{token="";tokenBusy=false;}
   }
   function pollLogin(){if(!login||login.status!=="running")return;loginTimer=setTimeout(async()=>{try{login=(await api(`/api/hosts/${encodeURIComponent(hostId)}/github/connect/${login.id}`)).attempt;if(login.status==="completed")await refresh();else pollLogin();}catch(error){notice=error instanceof Error?error.message:String(error)}},2000);}
-  async function disconnect(){if(!confirm(`${text("disconnectGitHub")} — ${text("hostAuthRetained")}`))return;try{await api(`/api/hosts/${encodeURIComponent(hostId)}/github/disconnect`,{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({hostLogout:false})});await refresh();notice=text("hostAuthRetained");}catch(error){notice=error instanceof Error?error.message:String(error)}}
+  async function disconnect(){if(!confirm(`${text("disconnectGitHub")} — ${text("hostAuthRetained")}`))return;try{await api(`/api/hosts/${encodeURIComponent(hostId)}/github/disconnect`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({hostLogout:false})});await refresh();notice=text("hostAuthRetained");}catch(error){notice=error instanceof Error?error.message:String(error)}}
   async function loadRepos(){try{const params=new URLSearchParams({visibility,search});repositories=(await api(`/api/hosts/${encodeURIComponent(hostId)}/github/repositories?${params}`)).repositories??[];repositoriesLoaded=true;}catch(error){notice=error instanceof Error?error.message:String(error)}}
   onMount(()=>{void loadHosts();return()=>{if(loginTimer)clearTimeout(loginTimer);}});
 </script>

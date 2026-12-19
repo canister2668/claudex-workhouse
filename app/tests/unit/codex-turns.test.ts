@@ -67,3 +67,14 @@ describe("Codex native turn presentation",()=>{
     ]);
   });
 });
+
+it("renders a native MCP content array as text without retaining encoded media",()=>{
+  const events=codexTurnsToEvents([{id:"turn",items:[
+    {type:"userMessage",text:"show results"},
+    {type:"mcpToolCall",server:"example",tool:"inspect",result:{content:[
+      {type:"text",text:"result"},{type:"image",data:"encoded-image"}
+    ]}},
+    {type:"agentMessage",text:"done"}
+  ]}]);
+  expect(organizeConversation(events)[0].process[0].content).toBe("result");
+});
