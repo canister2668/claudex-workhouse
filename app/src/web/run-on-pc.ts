@@ -1,0 +1,61 @@
+import {readonly,writable} from "svelte/store";
+import {startPolling,type Poller} from "./polling";
+import {watchLive,type LiveWatch} from "./live-updates";
+import {uuid} from "./uuid";
+import {runOnPcReason,type FolderProgress,type PcFolderView,type RunOnPcReason,type RunOnPcStatus} from "../server/run-on-pc-rules";
+import {visibleMovedRequest} from "../server/moved-prompt";
+import type {AgentEvent} from "./events";
+
+export {runOnPcReason,type PcFolderView,type RunOnPcReason,type RunOnPcStatus};
+type Api=(path:string,init?:RequestInit)=>Promise<any>;
+export type DeviceRunView={
+  id:string;kind:"create"|"move";state:"running"|"asking"|"uncertain"|"done"|"stayed"|"cancelled";
+  step:"waking"|"connecting"|"checking"|"copying"|"starting"|null;code:string|null;detail:string|null;files:string[];
+  provider:string;title:string;from:{hostId:string;workspaceId:string};to:{hostId:string;workspaceId:string};sourceTaskId:string|null;threadId?:string|null;taskId:string|null;
+  copied:number;excluded:string[];truncated:boolean;linkId:string|null;progress:FolderProgress|null;createdAt:string;updatedAt:string;queued:boolean;prompt:string|null;
+};
+export type RunOnPcView=RunOnPcStatus&{runs:DeviceRunView[]};
+export type TaskDevice={device:RunOnPcStatus["device"];reason:RunOnPcReason|"session"|null;here:boolean;onDevice:boolean;folder:string;workspaceId:string|null;movedTo:string|null};
+export type FolderPreview={files:number;bytes:number;secrets:{count:number;names:string[]};service:{count:number;names:string[]};unread?:{count:number;names:string[]};readBy?:{count:number;names:string[]};lastSyncedAt:string|null};
+
+const state=writable<RunOnPcView|null>(null);
+export const runOnPc=readonly(state);
+// Progress and results belong to the screen that asked, or that has the session open. Questions go to every screen.
+const mine=writable<{runs:string[];open:Record<string,string|null>}>({runs:[],open:{}});
+export const followed=readonly(mine);
+export const viewSession=(view:"app"|"codex",taskId:string|null)=>mine.update(value=>value.open[view]===taskId?value:{...value,open:{...value.open,[view]:taskId}});
+let live:LiveWatch|null=null,poller:Poller|null=null,answers=0,busy=false;
+function show(value:RunOnPcView|null|undefined){if(!value||!Array.isArray(value.runs))return;const folders=value.folders??[];busy=value.runs.some(run=>run.state==="running")||folders.some(item=>item.progress||item.onDevice);state.set({...value,folders});}
+export function startRunOnPc(api:Api){
+  if(poller)return;
+  live=watchLive("runs",value=>{answers++;show(value);},()=>poller?.reschedule());
+  poller=startPolling(async()=>{const before=answers,value=await api("/api/run-on-pc");if(before===answers)show(value);},()=>live?.covered()?null:busy?2_000:30_000);
+}
+export function stopRunOnPc(){live?.stop();poller?.stop();live=null;poller=null;}
+/** The answer to the user's own request; the next pushed value replaces it. */
+export function noteRun(run:DeviceRunView){
+  mine.update(value=>value.runs.includes(run.id)?value:{...value,runs:[...value.runs,run.id]});
+  answers++;state.update(current=>current?{...current,runs:[...current.runs.filter(item=>item.id!==run.id),run]}:{device:null,folders:[],runs:[run]});
+  busy=run.state==="running"||busy;poller?.reschedule();
+}
+const write=(method:string,body:unknown):RequestInit=>({method,headers:{"Idempotency-Key":uuid()},body:JSON.stringify(body)});
+export async function answerRun(api:Api,id:string,answer:"stay"|"retry"|"cancel"){const data=await api(`/api/run-on-pc/runs/${id}/answer`,write("POST",{answer}));noteRun(data.run);return data.run as DeviceRunView;}
+export const readTaskDevice=(api:Api,provider:string,taskId:string)=>api(`/api/tasks/${provider}/${encodeURIComponent(taskId)}/device`) as Promise<TaskDevice>;
+export const setTaskDevice=(api:Api,provider:string,taskId:string,onDevice:boolean,folder="")=>api(`/api/tasks/${provider}/${encodeURIComponent(taskId)}/device`,write("PUT",{onDevice,folder})) as Promise<TaskDevice>;
+export const previewFolder=(api:Api,workspaceId:string,folder:string)=>api("/api/run-on-pc/preview",{method:"POST",body:JSON.stringify({workspaceId,folder})}) as Promise<FolderPreview>;
+export async function folderAction(api:Api,linkId:string,action:"resolve"|"release"|"sync"|"undo"|"forget",body:object={}){
+  const data=await api(`/api/run-on-pc/folders/${linkId}/${action}`,write("POST",body));
+  answers++;state.update(current=>current&&Array.isArray(data?.folders)?{...current,folders:data.folders}:current);poller?.reschedule();return data;
+}
+export const makePcWorkspace=async(api:Api,name:string)=>(await api("/api/run-on-pc/general",write("POST",{name}))).workspace as{id:string;canonicalPath:string};
+
+export type EarlierView={parts:Array<{fromHostId:string;toHostId:string;movedAt:string;lines:Array<{role:"user"|"assistant";content:string;timestamp:string|null}>}>;truncated:boolean};
+/** What was said on the other computer comes first, so a moved session still reads as one conversation. */
+export function withEarlier(events:AgentEvent[],earlier:EarlierView|null):AgentEvent[]{
+  if(!earlier?.parts.length)return events;
+  const before=earlier.parts.flatMap((part,index)=>[
+    ...part.lines.map((line,at)=>({type:line.role==="user"?"message":"message_completed",content:line.content,timestamp:line.timestamp??undefined,metadata:{role:line.role==="user"?"user":"agent",earlierId:`${index}:${at}`,...(line.role==="user"?{section:"request"}:{phase:"final_answer"})}}) as unknown as AgentEvent),
+    {type:"context_compaction",content:"",timestamp:part.movedAt,metadata:{trigger:"moved",movedToHostId:part.toHostId}} as unknown as AgentEvent
+  ]);
+  return[...before,...events.map(event=>event.type==="message"&&event.metadata?.role==="user"?{...event,content:visibleMovedRequest(String(event.content??""))}:event)];
+}

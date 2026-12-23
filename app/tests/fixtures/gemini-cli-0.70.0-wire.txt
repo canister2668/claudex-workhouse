@@ -1,0 +1,69 @@
+// Gemini CLI 0.70.0 seam shape, Apache-2.0: renamed response/stream bindings, strip before terminal-turn normalization.
+function stripToolCallIdPrefixes(contents) {
+  return contents.map((content) => ({
+    ...content,
+    parts: (content.parts || []).map((part) => {
+      const newPart = { ...part };
+      if (newPart.functionCall) {
+        const fc = newPart.functionCall;
+        const name3 = fc.name?.trim() || "generic_tool";
+        if (fc.id && fc.id.startsWith(`${name3}__`)) {
+          newPart.functionCall = {
+            ...fc,
+            id: fc.id.substring(name3.length + 2)
+          };
+        }
+      }
+      if (newPart.functionResponse) {
+        const fr2 = newPart.functionResponse;
+        const name3 = fr2.name?.trim() || "generic_tool";
+        if (fr2.id && fr2.id.startsWith(`${name3}__`)) {
+          newPart.functionResponse = {
+            // History parts are plain JSON objects, not class instances.
+            // eslint-disable-next-line @typescript-eslint/no-misused-spread
+            ...fr2,
+            id: fr2.id.substring(name3.length + 2)
+          };
+        }
+      }
+      return newPart;
+    })
+  }));
+}
+
+function send(contentsToUse, modelToUse) {
+  const strippedContents = stripToolCallIdPrefixes(contentsToUse);
+  const finalContents = strippedContents;
+  return finalContents;
+}
+
+// Exact retry predicate from GeminiChat.streamWithRetries, isolated for tests.
+function shouldRetry(isContentError, isRetryable, signal, emittedOutput = false) {
+  const isRetryableContentError = isContentError;
+  if (isRetryableContentError || isRetryable && !signal.aborted) {
+    return true;
+  }
+  return false;
+}
+
+async function compressFixture(prompt_id, force, model, abortSignal) {
+  const { newHistory, info: info2 } = await this.compressionService.compress(this.getChat(), prompt_id, force, model, this.config, this.hasFailedCompressionAttempt, abortSignal);
+  return {newHistory, info:info2};
+}
+
+async function apiCallFixture(url3, requestInit) {
+    return fetch(url3, requestInit).catch((e2) => {
+      throw new Error(`exception ${e2} sending request`);
+    });
+}
+
+function isRetryableError(error40, retryFetchErrors) {
+ return false;
+}
+
+async function* streamFixture(stream) {
+ let isConnectionPhase = true;
+ for await (const chunk of stream) {
+              yield { type: StreamEventType.CHUNK, value: chunk };
+ }
+}

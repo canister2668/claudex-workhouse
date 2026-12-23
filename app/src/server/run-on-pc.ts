@@ -1,0 +1,307 @@
+import crypto from "node:crypto";
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import { z } from "zod";
+import type { DeckDatabase } from "./db/client.js";
+import { DeviceRuns, deviceRunView, normalizeDeviceRunState, RunError, type DeviceRun, type RunCode, type RunPlace, type SessionMove, type StartProbe } from "./device-runs.js";
+import { LOCAL_HOST_ID } from "./host-workspaces.js";
+import { EARLIER_CLOSE, EARLIER_OPEN } from "./moved-prompt.js";
+import { earlierContext, earlierLines, EarlierConversations, joinConversation, WINDOWS_PROMPT_BYTES, type EarlierConversation } from "./moved-conversation.js";
+import { PcFolders, type PcLink } from "./pc-folders.js";
+import { runOnPcReason, type RunOnPcStatus } from "./run-on-pc-rules.js";
+import type { AgentEvent, DeckTask, ProviderId } from "./types.js";
+import type { WorkerHub } from "./worker-hub.js";
+
+export const RUNS_SETTING_KEY="device-runs.v1";
+const folderSchema=z.string().max(1_000).default(""),RETURN_EVERY_MS=5_000;
+const START_TIMEOUT_MS=60_000,COME_UP_MS=45_000;
+
+/** Refusals of the folder service, as the reason a run stops with. */
+const RUN_CODES:Record<string,RunCode>={FOLDER_SERVER_BUSY:"SOURCE_BUSY",FOLDER_ON_PC:"SOURCE_BUSY",SPACE_TAKEN:"SPACE_TAKEN",FOLDER_GONE:"FOLDER_GONE",FOLDER_LIVE:"FOLDER_LIVE",FOLDER_CONTAINER:"FOLDER_CONTAINER",FOLDER_DOCKER_DENIED:"FOLDER_DOCKER_DENIED",FOLDER_DOCKER_UNKNOWN:"FOLDER_DOCKER_UNKNOWN",FOLDER_NOT_ALLOWED:"FOLDER_NOT_ALLOWED"};
+const copyNote=(left:string[])=>`The working folder on this computer is a copy of a folder on the server; changed files go back to the server after every turn. The copy has no .git folder, no build results and no secret files${left.length?` (left out: ${left.slice(0,20).join(", ")})`:""}. Do not create a repository or replacements for the secret files here; commits are made on the server.`;
+/** Joins the text of the earlier conversation to the opening of the new session. */
+export type SessionOpening={earlier?:(otherBytes:number)=>string;metadata:Record<string,unknown>;adopt?:unknown};
+
+export type RunOnPcDependencies={
+  db:DeckDatabase;workerHub:Pick<WorkerHub,"isOnline"|"request">;
+  folders:PcFolders;
+  /** Throws when this AI is set up in a way that works on the server only. */
+  assertRunsElsewhere(provider:string):Promise<void>;
+  deviceHostId():string|null;canWake():boolean;
+  /** Uses the existing power control and reports how it ended. */
+  wake():Promise<{ok:true}|{ok:false;code:RunCode;detail:string|null}>;
+  usesWorker(hostId:string):boolean;
+  taskIdFor(provider:ProviderId,hostId:string,nativeId:string):string;
+  createTask(body:Record<string,unknown>,nativeId?:string,opening?:SessionOpening):Promise<DeckTask>;
+  /** Sends on the session where it already is. */
+  sendHere(task:DeckTask,prompt:string):Promise<DeckTask>;
+  conversation(task:DeckTask):Promise<{events:AgentEvent[];truncated:boolean}>;
+  sessionMoved(provider:string,threadId:string):void;
+  /** Asks the provider or the Worker, not the stored row. */
+  refresh(task:DeckTask):Promise<DeckTask>;
+  /** What the session has shown so far. */
+  spoke(task:DeckTask):{words:boolean;tools:boolean};
+  /** Removes a session that never came up. */
+  discard(task:DeckTask):Promise<void>;
+  pumpQueue():void;
+  changed():void;
+  conversationDirectory:string;
+  warn(error:unknown,message:string):void;
+};
+
+export async function createRunOnPc(deps:RunOnPcDependencies){
+  const{db,workerHub,folders}=deps,now=()=>new Date().toISOString(),conversations=new EarlierConversations(deps.conversationDirectory);
+  // Read without a fallback: starting without it could reopen a session that already runs on the PC.
+  const state=normalizeDeviceRunState((await db.getSystemSetting(RUNS_SETTING_KEY))?.value);
+
+  async function earlierOf(task:DeckTask):Promise<EarlierConversation|null>{
+    const own=(task.metadata?.movedFrom as any)?.conversationId;if(own)return conversations.load(own);
+    if(!task.threadId)return null;
+    const members=await db.listThreadTasks(task.provider,task.threadId).catch(()=>[] as DeckTask[]);
+    for(const member of members){const id=(member.metadata?.movedFrom as any)?.conversationId;if(id)return conversations.load(id);}
+    return null;
+  }
+
+  const runs=new DeviceRuns({
+    save:value=>db.putSystemSetting(RUNS_SETTING_KEY,value,now()).then(()=>{}),
+    deviceHostId:deps.deviceHostId,online:hostId=>workerHub.isOnline(hostId),wake:deps.wake,usesWorker:deps.usesWorker,changed:deps.changed,
+    ask:async hostId=>{
+      const value=await workerHub.request(hostId,"host.capabilities.read",{},undefined,10_000) as any;
+      return{commands:Array.isArray(value?.commands)?value.commands.map(String):[],providers:Array.isArray(value?.providerCapabilities)?value.providerCapabilities.map((item:any)=>({provider:String(item?.provider),runnable:item?.runnable===true})):null};
+    },
+    signedIn:async(hostId,provider)=>{const value=(await workerHub.request(hostId,"provider.signin.read",{provider},undefined,20_000) as any)?.signedIn;return typeof value==="boolean"?value:null;},
+    sync:async(run,watch)=>{
+      const link=linkOf(run),toDevice=run.to.hostId===link.hostId;
+      // Work that began elsewhere in the meantime is not mixed into the copy.
+      try{
+        const counts=await(toDevice?folders.toDevice(link,watch):folders.toServer(link,watch)),counted=toDevice?counts.device:counts.server;
+        return{to:toDevice?{hostId:link.hostId,workspaceId:link.deviceWorkspaceId!}:run.to,copied:counted.copied+counted.removed,excluded:link.secrets};
+      }catch(error){const code=RUN_CODES[String((error as any)?.code)];const used=(error as any)?.errorParams?.path;throw code?new RunError(code,[],used?`${(error as any).errorParams.name}: ${used}`:null):error;}
+    },
+    busy:async(place,exceptTaskId,linkId)=>{const link=folders.links().find(item=>item.id===linkId)??folders.onDevice(place.workspaceId);return link?place.hostId===LOCAL_HOST_ID?folders.serverBusy(link,exceptTaskId):folders.deviceBusy(link,exceptTaskId):false;},
+    start:async(run,adopt)=>{
+      let truncated=false;
+      const workspace=await db.getWorkspace(run.to.workspaceId);if(!workspace||workspace.archivedAt)throw new RunError("FOLDER_GONE");
+      const link=linkOf(run),toDevice=run.to.hostId===link.hostId,note=toDevice?copyNote(run.excluded):null,source=run.sourceTaskId?await db.getTask(run.sourceTaskId):null;
+      const opening:SessionOpening={metadata:{},adopt,...(note?{earlier:()=>`${EARLIER_OPEN} — none, this is a new session]\n${note}\n${EARLIER_CLOSE}`}:{})};
+      let body:Record<string,unknown>={...run.body};
+      if(run.kind==="move"){
+        if(!source)throw new RunError("START_FAILED");
+        let conversation=conversations.load(run.id);
+        if(!conversation||adopt===undefined){
+          const{events,truncated:cut}=await deps.conversation(source);
+          conversation=joinConversation(await earlierOf(source),{fromHostId:run.from.hostId,toHostId:run.to.hostId,movedAt:now(),lines:earlierLines(source,events)},cut);conversations.save(run.id,conversation);
+        }
+        const kept=conversation;
+        const windows=(await db.getHost(run.to.hostId).catch(()=>null))?.platform==="win32";
+        // How much fits is known only beside the other parts of the opening.
+        opening.earlier=otherBytes=>{const context=earlierContext(kept,run.prompt,otherBytes,windows?WINDOWS_PROMPT_BYTES:undefined,note??(link.path?`The working folder is now the whole workspace; the files of this conversation are in ${JSON.stringify(link.path)}.`:""));truncated=context.truncated;opening.metadata.movedFrom={...opening.metadata.movedFrom as object,truncated};return context.text;};
+        opening.metadata.movedFrom={taskId:source.id,hostId:run.from.hostId,conversationId:run.id,excluded:run.excluded,at:now(),truncated:kept.truncated};
+        body={provider:source.provider,prompt:run.prompt,title:source.title.slice(0,100),model:source.requestedModel??null,reasoningEffort:source.requestedReasoningEffort??null,serviceTier:source.requestedServiceTier??null,permissionProfile:source.permissionProfile??null,workMode:source.metadata?.workMode==="plan"?"plan":"default",...(typeof source.metadata?.automationLevel==="string"?{automationLevel:source.metadata.automationLevel}:{})};
+      }
+      const task=await deps.createTask({...body,projectId:workspace.projectId,workspaceId:workspace.id,executionHostId:run.to.hostId},run.nativeId,opening);
+      return{taskId:task.id,truncated:Boolean((task.metadata?.movedFrom as any)?.truncated??truncated)};
+    },
+    probe:async(run):Promise<StartProbe>=>{
+      const taskId=deps.taskIdFor(run.provider as ProviderId,run.to.hostId,run.nativeId);
+      if(!deps.usesWorker(run.to.hostId)){const task=await db.getTask(taskId);return task?{state:"started",value:task}:{state:"absent"};}
+      if(!workerHub.isOnline(run.to.hostId))return{state:"unknown"};
+      try{return{state:"started",value:await workerHub.request(run.to.hostId,"provider.task.status",{taskId,provider:run.provider,workspaceId:run.to.workspaceId},undefined,START_TIMEOUT_MS)};}
+      // Any other failure says nothing, and a second start could run the session twice.
+      catch(error){return{state:/\btask not found/i.test(error instanceof Error?error.message:"")?"absent":"unknown"};}
+    },
+    cameUp:async run=>{
+      const until=Date.now()+COME_UP_MS;let words=0;
+      for(;;){
+        const stored=run.taskId?await db.getTask(run.taskId):null;if(!stored)return{ok:false,detail:null};
+        const task=await deps.refresh(stored).catch(()=>stored),shown=deps.spoke(task);
+        if(task.status==="failed"&&!shown.tools){await deps.discard(task).catch(error=>deps.warn(error,"A session that did not come up could not be removed."));return{ok:false,detail:task.error?.slice(0,500)??null};}
+        if(shown.tools||["completed","stopped"].includes(task.status))return{ok:true};
+        // A refused sign-in also answers with words, but ends right after them.
+        if(shown.words&&++words>2||Date.now()>=until)return{ok:true};
+        await new Promise(resolve=>setTimeout(resolve,700));
+      }
+    },
+    claimMessage:async run=>{
+      const claimed=await db.claimSessionMessage(run.queueId!,now());
+      if(!claimed)return(await db.getSessionMessage(run.queueId!))?.status==="queued"?"blocked":"gone";
+      run.prompt=claimed.prompt;return"claimed";
+    },
+    returnMessage:async run=>{
+      const item=await db.getSessionMessage(run.queueId!);
+      if(item?.status==="dispatching")await db.finishSessionMessage(item.id,"queued",now());
+      else if(item?.status==="delivery-uncertain")await db.retrySessionMessage(item.id,now());
+    },
+    finished:async run=>{
+      if(run.queueId){
+        const item=await db.getSessionMessage(run.queueId);
+        if(item?.status==="dispatching")await db.finishSessionMessage(item.id,"sent",now(),run.taskId,null);
+        else if(item?.status==="delivery-uncertain")await db.resolveSessionMessageSent(item.id,now());
+      }
+      if(run.kind!=="move")return;
+      const source=await db.getTask(run.sourceTaskId!);
+      if(source)await db.upsertTask({...source,metadata:{...source.metadata,movedToTaskId:run.taskId}});
+      deps.sessionMoved(run.provider,run.threadId!);
+    },
+    stay:async run=>{
+      if(run.kind==="create")return(await deps.createTask(run.body!)).id;
+      const source=await db.getTask(run.sourceTaskId!);if(!source)throw new Error("The session no longer exists.");
+      if(run.queueId){deps.pumpQueue();return source.id;}
+      return(await deps.sendHere(source,run.prompt)).id;
+    },
+    cancelled:async run=>{
+      // Kept in the queue for the owner to decide, not sent by itself.
+      if(run.queueId&&await db.claimSessionMessage(run.queueId,now()))await db.finishSessionMessage(run.queueId,"failed",now(),null,"The move to the other computer was cancelled.");
+    },
+    log:run=>{
+      if(run.state==="running")return;
+      void db.appendAudit({createdAt:now(),actor:"system",action:`device-run-${run.kind}`,provider:run.provider,taskId:run.taskId??run.sourceTaskId,projectId:null,outcome:run.state==="done"?"success":run.state,detail:`run=${run.id};from=${run.from.hostId};to=${run.to.hostId};code=${run.code??"-"};files=${run.copied};excluded=${run.excluded.length}`}).catch(()=>{});
+    }
+  },state);
+
+  async function status():Promise<RunOnPcStatus>{
+    const hostId=deps.deviceHostId(),host=hostId?await db.getHost(hostId):null;
+    if(!hostId||!host||(host as any).disabledAt||(host as any).revokedAt)return{device:null,folders:[]};
+    const commands=host.capabilities?.commands,online=workerHub.isOnline(hostId);
+    return{device:{hostId,name:host.displayName,online,canWake:deps.canWake(),canSync:Array.isArray(commands)?commands.includes("workspace.sync.gone"):null},folders:folders.view()};
+  }
+  const view=async()=>({...await status(),runs:runs.list().filter(run=>["running","asking","uncertain"].includes(run.state)||Date.now()-Date.parse(run.updatedAt)<10*60_000).map(deviceRunView)});
+
+  function linkOf(run:Pick<DeviceRun,"linkId"|"from"|"to">):PcLink{
+    // A run from before the update names only its workspaces.
+    const link=folders.links().find(item=>item.id===run.linkId)??folders.onDevice(run.from.workspaceId)??folders.onDevice(run.to.workspaceId);
+    if(!link)throw new RunError("FOLDER_NOT_FOUND");return link;
+  }
+  /** The other side of the folder this session works in, or the reason there is none. */
+  async function otherPlace(provider:string,workspaceId:string|null|undefined,folder:string|null=""){
+    const current=await status(),here=folders.onDevice(workspaceId),reason=runOnPcReason(current,provider);
+    // Coming back is possible even when the PC could not take a new session.
+    if(reason&&reason!=="asleep"&&!(here&&reason==="provider"))throw Object.assign(new Error("This session cannot run on the PC."),{statusCode:409,code:`RUN_ON_PC_${reason.toUpperCase()}`});
+    const workspace=workspaceId?await db.getWorkspace(workspaceId):null;
+    if(!here&&(!workspace||workspace.hostId!==LOCAL_HOST_ID))throw Object.assign(new Error("This session cannot run on the PC."),{statusCode:409,code:"RUN_ON_PC_ONDEVICE"});
+    if(!here)await deps.assertRunsElsewhere(provider);
+    const link=here??await folders.ensure(workspaceId!,folder??""),server={hostId:LOCAL_HOST_ID,workspaceId:link.serverWorkspaceId},device={hostId:link.hostId,workspaceId:link.deviceWorkspaceId??""};
+    return{link,onDevice:Boolean(here),here:here?device:server,other:here?server:device};
+  }
+  async function movedTask(task:DeckTask){return runs.movedTo(task.provider,task.threadId);}
+
+  const service={
+    runs,view,status,
+    holds:(task:Pick<DeckTask,"provider"|"threadId">)=>runs.holds(task.provider,task.threadId),
+    hidden:(task:{provider:string;threadId?:string|null})=>runs.movedTo(task.provider,task.threadId)!==null,
+    movedTo:(task:Pick<DeckTask,"provider"|"threadId">)=>runs.movedTo(task.provider,task.threadId),
+    /** Every way to continue a session passes here, so it can never run in two places. */
+    assertHere(task:Pick<DeckTask,"provider"|"threadId">){
+      const to=runs.movedTo(task.provider,task.threadId);
+      if(to)throw Object.assign(new Error("This session continues on another computer."),{statusCode:409,code:"SESSION_MOVED"});
+      if(runs.holds(task.provider,task.threadId))throw Object.assign(new Error("This session is being moved to another computer."),{statusCode:409,code:"SESSION_MOVING"});
+    },
+    async startCreate(body:Record<string,unknown>&{provider:string;prompt:string;workspaceId:string;title?:string},folder=""){
+      const place=await otherPlace(body.provider,body.workspaceId,folder);
+      if(place.onDevice)throw Object.assign(new Error("Choose the workspace on the server first."),{statusCode:409,code:"RUN_ON_PC_ONDEVICE"});
+      return runs.create({kind:"create",provider:body.provider,title:(body.title??body.prompt).replace(/\s+/g," ").slice(0,80),prompt:body.prompt,body,linkId:place.link.id,from:place.here,to:place.other,sourceTaskId:null,threadId:null,queueId:null});
+    },
+    /** Null when the next request stays where the session is. */
+    async startMove(task:DeckTask,prompt:string,queueId:string|null=null){
+      const next=runs.next(task.provider,task.threadId);if(!next||!task.threadId)return null;
+      const from={hostId:task.executionHostId??LOCAL_HOST_ID,workspaceId:task.workspaceId??""};
+      if(next.hostId===from.hostId)return null;
+      const chosen=folders.links().find(link=>link.id===next.workspaceId&&link.serverWorkspaceId===task.workspaceId),place=await otherPlace(task.provider,task.workspaceId,chosen?.path??"");
+      if(place.other.hostId!==next.hostId)return null;
+      return runs.create({kind:"move",provider:task.provider,title:task.title,prompt,body:null,linkId:place.link.id,from,to:place.other,sourceTaskId:task.id,threadId:task.threadId,queueId});
+    },
+    /** What a deleted session leaves behind: the text file, and the hidden sessions it came from. */
+    async forget(provider:string,rows:readonly DeckTask[]){
+      for(const row of rows){const id=(row.metadata?.movedFrom as any)?.conversationId;if(typeof id==="string")conversations.remove(id);}
+      const ids=new Set(rows.map(row=>row.id));
+      return runs.moves().filter(move=>move.provider===provider&&ids.has(move.toTaskId)).map(move=>({provider:move.provider as ProviderId,threadId:move.threadId,taskId:move.fromTaskId}));
+    },
+    async carryQueues(){
+      await runs.carry(async(move:SessionMove)=>{
+        const left=(await db.listSessionMessages(move.provider,move.threadId)).filter(item=>["queued","failed"].includes(item.status));
+        if(!left.length)return true;
+        const task=await db.getTask(move.toTaskId);if(!task)return true;
+        if(!task.threadId)return false;
+        for(const item of left){
+          // The same new ID every time, so a repeat after a crash adds nothing.
+          const digest=crypto.createHash("sha256").update(`${item.id}:${task.id}`).digest("hex"),id=`${digest.slice(0,8)}-${digest.slice(8,12)}-4${digest.slice(13,16)}-8${digest.slice(17,20)}-${digest.slice(20,32)}`;
+          if(!await db.getSessionMessage(id))await db.enqueueSessionMessage({id,provider:task.provider,threadId:task.threadId,sourceTaskId:task.id,prompt:item.prompt,createdAt:item.createdAt,updatedAt:now(),...(typeof item.error==="string"&&item.error.startsWith("paid-credit-approved:")?{error:item.error}:{})});
+          await db.deleteSessionMessage(item.id);
+        }
+        return true;
+      }).catch(error=>deps.warn(error,"Queued messages of a moved session will follow later."));
+    }
+  };
+
+  function register(app:FastifyInstance,tools:{
+    taskFromParams(params:unknown):Promise<{task:DeckTask}>;
+    idempotent(request:FastifyRequest,action:string,body:unknown,run:()=>Promise<unknown>):Promise<unknown>;
+    parseCreate(body:unknown):Record<string,unknown>&{provider:ProviderId;prompt:string;workspaceId:string};
+    consent(request:FastifyRequest,provider:ProviderId):Promise<unknown>;
+  }){
+    app.get("/api/run-on-pc",()=>view());
+    const linkParams=(request:FastifyRequest)=>z.object({linkId:z.string().uuid()}).parse(request.params).linkId,side=z.enum(["server","device"]);
+    const audit=(request:FastifyRequest,action:string,detail:string)=>db.appendAudit({createdAt:now(),actor:String((request as any).actor??"unknown"),action,provider:null,taskId:null,projectId:null,outcome:"success",detail});
+    /** Counts files and size before anything is copied. */
+    app.post("/api/run-on-pc/preview",{config:{rateLimit:{max:60,timeWindow:"1 minute"}}},async request=>{
+      const body=z.object({workspaceId:z.string().min(1).max(100),folder:folderSchema}).strict().parse(request.body);return folders.preview(body.workspaceId,body.folder);
+    });
+    app.post("/api/run-on-pc/general",async request=>{
+      const body=z.object({name:z.string().trim().min(1).max(60)}).strict().parse(request.body);
+      return tools.idempotent(request,"run-on-pc-general",body,async()=>{const workspace=await folders.general(body.name);await audit(request,"pc-workspace-create",`workspace=${workspace.id}`);return{workspace};});
+    });
+    app.post("/api/run-on-pc/folders/:linkId/resolve",{bodyLimit:4*1024*1024},async request=>{
+      const linkId=linkParams(request),body=z.object({choices:z.array(z.object({path:z.string().min(1).max(4_000),use:side}).strict()).max(5_000).default([]),rest:side.nullable().optional(),deleted:z.enum(["apply","restore"]).nullable().optional()}).strict().parse(request.body);
+      return tools.idempotent(request,`run-on-pc-resolve:${linkId}`,body,async()=>{
+        const link=await folders.resolve(linkId,body);await audit(request,"pc-folder-resolve",`link=${linkId};choices=${link.choices.length};deleted=${body.deleted??"-"}`);
+        // A waiting run goes on with the answer; without one the files are compared right away.
+        if(!runs.list().some(run=>run.linkId===linkId&&run.state==="asking")&&!link.onDevice)await folders.syncNow(linkId).catch(()=>{});
+        void giveBack();return{folders:folders.view()};
+      });
+    });
+    app.post("/api/run-on-pc/folders/:linkId/:action",async request=>{
+      const linkId=linkParams(request),{action}=z.object({action:z.enum(["release","sync","undo","forget"])}).parse(request.params),body=z.object({runId:z.string().max(40).optional()}).strict().parse(request.body??{});
+      return tools.idempotent(request,`run-on-pc-${action}:${linkId}`,body,async()=>{
+        const busy=runs.moving(linkId);if(busy)throw Object.assign(new Error("A session is being moved in this folder."),{statusCode:409,code:"FOLDER_BUSY"});
+        const result=action==="undo"?await folders.undo(linkId,z.string().parse(body.runId)):null;
+        if(action==="release")await folders.release(linkId);else if(action==="sync")await folders.syncNow(linkId);else if(action==="forget")await folders.forget(linkId);
+        await audit(request,`pc-folder-${action}`,`link=${linkId}${result?`;restored=${result.restored};left=${result.left.length}`:""}`);
+        return{folders:folders.view(),...(result?{undo:result}:{})};
+      });
+    });
+    app.post("/api/run-on-pc/tasks",{config:{rateLimit:{max:6,timeWindow:"1 minute"}}},async request=>{
+      const{folder:chosen,...rest}=(request.body??{}) as Record<string,unknown>,folder=folderSchema.parse(chosen),body=tools.parseCreate(rest);await tools.consent(request,body.provider);
+      return tools.idempotent(request,"run-on-pc-create",{...body,folder},async()=>({run:deviceRunView(await service.startCreate(body,folder))}));
+    });
+    app.post("/api/run-on-pc/runs/:runId/answer",async request=>{
+      const{runId}=z.object({runId:z.string().uuid()}).parse(request.params),body=z.object({answer:z.enum(["stay","retry","cancel"])}).strict().parse(request.body);
+      return tools.idempotent(request,`run-on-pc-answer:${runId}`,body,async()=>({run:deviceRunView(await runs.answer(runId,body.answer))}));
+    });
+    app.get("/api/tasks/:provider/:taskId/device",async request=>{const{task}=await tools.taskFromParams(request.params);return deviceOf(task);});
+    app.put("/api/tasks/:provider/:taskId/device",async request=>{
+      const{task}=await tools.taskFromParams(request.params),body=z.object({onDevice:z.boolean(),folder:folderSchema}).strict().parse(request.body);
+      return tools.idempotent(request,`task-device:${task.id}`,body,async()=>{
+        service.assertHere(task);
+        if(!task.owned||task.ownership==="external"||!task.threadId)throw Object.assign(new Error("Only a confirmed session owned by Claudex Workhouse can change its computer."),{statusCode:409,code:"RUN_ON_PC_SESSION"});
+        const place=body.onDevice||folders.onDevice(task.workspaceId)?await otherPlace(task.provider,task.workspaceId,body.folder):null;
+        // The link stands for the folder on the PC, which may not exist yet.
+        await runs.reserve(task.provider,task.threadId,!place||place.onDevice===body.onDevice?null:place.onDevice?place.other:{hostId:place.other.hostId,workspaceId:place.link.id});
+        await folders.tidy(id=>runs.reserved(id)||runs.list().some(run=>run.linkId===id));
+        return deviceOf(task);
+      });
+    });
+    app.get("/api/tasks/:provider/:taskId/earlier",async request=>{
+      const{task}=await tools.taskFromParams(request.params),conversation=await earlierOf(task);
+      return{parts:conversation?.parts??[],truncated:conversation?.truncated??false};
+    });
+  }
+  async function deviceOf(task:DeckTask){
+    const current=await status(),owned=task.owned&&task.ownership!=="external"&&Boolean(task.threadId),link=folders.onDevice(task.workspaceId),next=runs.next(task.provider,task.threadId);
+    const here=Boolean(current.device&&(task.executionHostId??LOCAL_HOST_ID)===current.device.hostId);
+    return{device:current.device,reason:!owned?"session" as const:here&&!link?"onDevice" as const:runOnPcReason(current,task.provider),here,onDevice:next?next.hostId===current.device?.hostId:here,folder:link?.path??folders.links().find(item=>item.id===next?.workspaceId)?.path??"",workspaceId:task.workspaceId??null,movedTo:await movedTask(task)};
+  }
+  const giveBack=()=>folders.tick(linkId=>runs.moving(linkId)).catch(error=>deps.warn(error,"Files could not be brought back from the PC."));
+  const timer=setInterval(()=>void giveBack(),RETURN_EVERY_MS);timer.unref?.();
+  return{...service,folders,register,close:()=>clearInterval(timer)};
+}
+export type RunOnPc=Awaited<ReturnType<typeof createRunOnPc>>;
+export type{DeviceRun};

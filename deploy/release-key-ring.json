@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "keys": [
+    {
+      "keyId": "release-2026-08-public",
+      "algorithm": "rsa-sha256",
+      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEA9qENjk+V0EeAhpJQ7DhA\nUiqxoqZZ/FvB5Nt7gEfaI2FSw7PYJIZyoknYLAyYQIGNRcmKChg2XmfF9PkBpdCJ\n/Y9+C4Frjq/FyOGdxGVTa04BP3O4J+0ikUbhhqUrTsypUrMzywUe4sRYuI2VyDNy\n2a2+mKnBrGJzKi0ezYTyxVo+e6SK8QUoqN6WqUY5Ks/PpUTo2PM/2xY5APz4Gqdr\nwZk+2ZjY5wJCIl+CswpBML/pk2GGmz3bcd4rLFAtN7FwODbwWfTDyhqjcYgOLhIK\n0QRW7CBBoMeYdRZfygl7j4h6yH01JEa5hpwAewXUMCZ4XcjH5iWfzE5TOMYKmD5T\nNu9KEbUZhVy17LhMKCg97K4c8U9aLbNx68aAAMXvhW9tZaOKtwFV+fNMP911iD04\n2Di1DJLCFyvkc71Uled34F7Ezgq3fJ3ynIB3bXsQPdGJ29xkXT+hiYL6Yq2qb/Kz\nRp8mqLEiWkcwKWcOHfzzBIz5NpuXKxA+yO6xfhinV+t1Wv+nDiN9jgUqyQZwXzeA\n2c2xuaA9RDj9PqyvURYTfTqhOFHm16DEYFcNxa2U7iLOVgfyD9Az4sP1PbPPFv1d\n/U5SzCy3Ze1donBrjMh6mlZLq1tzG+XuQKf20bzJkTXSuRA5o8oPZNHTtQcNAiMb\n86njiM5Ih+T11DRTyErxFTUCAwEAAQ==\n-----END PUBLIC KEY-----\n",
+      "notBefore": "2026-08-01T00:00:00.000Z",
+      "expiresAt": "2028-08-01T00:00:00.000Z",
+      "revoked": false
+    }
+  ]
+}
