@@ -3,12 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import type{RelayGrant}from"./managed-relay.js";
 import type{WindowsProviderBinaryRecord,WindowsProviderId}from"../windows/provider-discovery.js";
 
 export type WorkerRoot={id:string;displayName:string;canonicalPath:string;allowCreate:boolean;allowRegister:boolean;allowClone:boolean;allowDelete:boolean;/** The one folder for work that came from the server. */space?:boolean};
 export type WorkerWorkspace={id:string;projectId:string;hostId:string;rootId:string;relativePath:string;canonicalPath:string;displayName:string;workspaceType:"existing"|"empty"|"git-init"|"git-clone"|"git-worktree";createdAt:string;updatedAt:string};
-export type WorkerTask={id:string;provider:"claude"|"codex";workspaceId:string;stateFile:string;pid:number|null;marker:string;processStart?:string|null;executablePath?:string|null;createdAt:string;updatedAt:string;status:string;threadId:string|null;lastForwardedSequence:number;interruptionCause?:string|null;interruptionDetectedAt?:string|null};
-export type WorkerConfig={schemaVersion:1;serverUrl:string|null;hostId:string|null;credential:string|null;credentialVersion:number;previousCredential?:string|null;previousCredentialExpiresAt?:string|null;entryKey:string;roots:WorkerRoot[];workspaces:WorkerWorkspace[];tasks:WorkerTask[];claudeBinary:string;codexBinary:string;providerBinaries?:Partial<Record<WindowsProviderId,WindowsProviderBinaryRecord>>;managedLocal?:boolean;installationId?:string|null;runtimeHome?:string|null};
+export type WorkerTask={id:string;provider:"claude"|"codex";workspaceId:string;stateFile:string;pid:number|null;marker:string;processStart?:string|null;executablePath?:string|null;createdAt:string;updatedAt:string;status:string;threadId:string|null;lastForwardedSequence:number;/** Access to the managed-session tools for the running turn; holds no usable secret. */relay?:RelayGrant|null;interruptionCause?:string|null;interruptionDetectedAt?:string|null};
+export type WorkerConfig={schemaVersion:1;serverUrl:string|null;hostId:string|null;credential:string|null;credentialVersion:number;previousCredential?:string|null;previousCredentialExpiresAt?:string|null;entryKey:string;roots:WorkerRoot[];workspaces:WorkerWorkspace[];tasks:WorkerTask[];claudeBinary:string;codexBinary:string;providerBinaries?:Partial<Record<WindowsProviderId,WindowsProviderBinaryRecord>>;managedLocal?:boolean;installationId?:string|null;runtimeHome?:string|null;/** Loopback port of the managed-session relay, kept so running tasks find it after a restart. */relayPort?:number|null};
 
 export function workerHome(){
   const configured=process.env.CLAUDEX_WORKHOUSE_WORKER_HOME;

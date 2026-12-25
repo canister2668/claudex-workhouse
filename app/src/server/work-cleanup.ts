@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WORK_CONTAINER } from "./leftover-names.js";
-import { checkOpenFiles, inspectItem, type CleanerDecision, type CleanerItem, type CleanerRequest } from "./storage-cleaner.js";
+import { checkOpenFiles, inspectItem, startedAsChild, type CleanerDecision, type CleanerItem, type CleanerRequest } from "./storage-cleaner.js";
 import { keptVersions, listWorkEntries, releaseRoot, scanExistingFiles, workRoot, type ExistingFiles, type WorkEntry } from "./work-folders.js";
 
 // Checks the work and release folders of one workspace on the machine that has
@@ -76,11 +76,12 @@ export function checkWorkItems(request:CleanerRequest,mode:WorkCheckMode,mountIn
   });
 }
 
+const WORK_CHECK_FLAG="--work-folder-check-child";
 type ChildInput={workspace:string;items:CleanerItem[];mode:WorkCheckMode};
 /** The compiled file runs itself as a low-priority process, so a large folder never blocks the server. */
 function runCheck(input:ChildInput,command=[process.execPath,fileURLToPath(import.meta.url)]):Promise<WorkDecision[]>{
   return new Promise((resolve,reject)=>{
-    const child=spawn(command[0]!,command.slice(1),{stdio:["pipe","pipe","ignore"],windowsHide:true,env:{PATH:process.env.PATH,HOME:process.env.HOME}}),output:Buffer[]=[];
+    const child=spawn(command[0]!,[...command.slice(1),WORK_CHECK_FLAG],{stdio:["pipe","pipe","ignore"],windowsHide:true,env:{PATH:process.env.PATH,HOME:process.env.HOME}}),output:Buffer[]=[];
     const timer=setTimeout(()=>child.kill("SIGKILL"),BUDGET_MS+30_000);timer.unref?.();
     child.stdout.on("data",(chunk:Buffer)=>output.push(chunk));
     child.once("error",error=>{clearTimeout(timer);reject(error);});
@@ -99,8 +100,10 @@ export async function workFoldersCommand(workspace:string,payload:any,command?:s
   return{decisions:items.length?await runCheck({workspace:real,items,mode:payload.mode==="clean"?"clean":"report"},command):[]};
 }
 
-if(process.argv[1]&&fs.existsSync(process.argv[1])&&fs.realpathSync(process.argv[1])===fs.realpathSync(fileURLToPath(import.meta.url))){
+if(startedAsChild(import.meta.url,WORK_CHECK_FLAG)){
   try{os.setPriority(0,19);}catch{/* keep the normal priority */}
   const input=JSON.parse(fs.readFileSync(0,"utf8")) as ChildInput;
-  process.stdout.write(JSON.stringify(checkWorkItems(workRequest(input.workspace,input.items),input.mode)));
+  // Inside a bundled Worker the command line or window would start next, so end here.
+  process.stdout.write(JSON.stringify(checkWorkItems(workRequest(input.workspace,input.items),input.mode)),()=>process.exit(0));
+  await new Promise(()=>{/* until the answer is written */});
 }

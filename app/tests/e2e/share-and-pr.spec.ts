@@ -91,3 +91,13 @@ test("PR draft shows preflight and requires an explicit final confirmation",asyn
   await expect(dialog.getByRole("button",{name:"PR 열기"})).toBeVisible();
   expect(state.prBody()).toMatchObject({title:"Fix mobile sharing",base:"main",confirm:true,draft:false});
 });
+
+test("PR draft keeps an unbroken branch name inside the window",async({page})=>{
+  await fixture(page,{pr:true});const branch=`feature_${"x".repeat(150)}`;
+  await page.route("**/pull-request/preview",route=>route.fulfill({json:{preview:{repository:"owner/repo",remote:"origin",branch,base:"main",upstream:`origin/${branch}`,pushed:true,ahead:0,behind:0,dirty:false,changedFiles:[],existingUrl:null,eligible:true},pullRequestUrl:null}}));
+  await page.goto("/");
+  await page.getByText("Fix mobile sharing").and(page.locator(":not(.session-panel *)")).click();
+  await (await sessionAction(page,"PR 만들기")).click();
+  const dialog=page.getByRole("dialog",{name:"Pull Request 만들기"});await expect(dialog).toContainText(branch);
+  expect(await dialog.evaluate(node=>node.scrollWidth<=node.clientWidth)).toBe(true);
+});

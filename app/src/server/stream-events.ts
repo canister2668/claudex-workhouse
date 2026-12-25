@@ -10,6 +10,11 @@ export const STREAM_TTL_MS = 24 * 60 * 60 * 1000;
 const STREAM_CACHE_TTL_MS = 10 * 60 * 1000;
 const STREAM_CACHE_MAX_FILES = 64;
 const STREAM_CACHE_MAX_SOURCE_BYTES = 64 * 1024 * 1024;
+// Files read every second or so stay cached above the limits. Dropping one
+// makes its next read parse all of it again; once the files in use together
+// were larger than the limit, that kept the server busy with nothing else.
+const STREAM_CACHE_IN_USE_MS = 10 * 1000;
+const STREAM_CACHE_HARD_FACTOR = 4;
 
 type CachedStreamFile = {
   dev:number;
@@ -150,10 +155,12 @@ function parseLines(buffer:Buffer,taskId:string){
 function pruneStreamFileCache(now:number){
   let sourceBytes=0;
   for(const [file,value]of streamFileCache){if(now-value.lastUsed>STREAM_CACHE_TTL_MS)streamFileCache.delete(file);else sourceBytes+=value.offset;}
-  if(streamFileCache.size<=STREAM_CACHE_MAX_FILES&&sourceBytes<=STREAM_CACHE_MAX_SOURCE_BYTES)return;
+  const within=(factor:number)=>streamFileCache.size<=STREAM_CACHE_MAX_FILES*factor&&sourceBytes<=STREAM_CACHE_MAX_SOURCE_BYTES*factor;
+  if(within(1))return;
   for(const [file,value]of [...streamFileCache.entries()].sort((a,b)=>a[1].lastUsed-b[1].lastUsed)){
+    if(now-value.lastUsed<STREAM_CACHE_IN_USE_MS&&within(STREAM_CACHE_HARD_FACTOR))break;
     streamFileCache.delete(file);sourceBytes-=value.offset;
-    if(streamFileCache.size<=STREAM_CACHE_MAX_FILES&&sourceBytes<=STREAM_CACHE_MAX_SOURCE_BYTES)break;
+    if(within(1))break;
   }
 }
 
@@ -211,6 +218,31 @@ export function createStreamEndCheck(initialStatus:string,readStatus:()=>Promise
       }).catch(()=>{deadline=0;}).finally(()=>{checking=false;nextCheck=Date.now()+5000;});
     }
   };
+}
+
+/** Changes with every append and rotation. Costs two stat calls instead of a read. */
+export function streamStamp(root:string,taskId:string){
+  const file=streamFile(root,taskId);
+  return [file,`${file}.1`].map(item=>{const info=fs.statSync(item,{throwIfNoEntry:false});return info?`${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}`:"-";}).join("|");
+}
+
+/**
+ * The next events after a position, read from the files themselves. The shared
+ * reader keeps only the newest STREAM_REPLAY_LIMIT events and calls everything
+ * older missed, although the files still hold it. `gap` tells that events right
+ * after the position are really gone.
+ */
+export function readStreamBacklog(root:string,taskId:string,afterSequence:number,limit=STREAM_REPLAY_LIMIT){
+  const file=streamFile(root,taskId),events:StreamEvent[]=[];
+  for(const candidate of [`${file}.1`,file]){
+    let text:string;try{text=fs.readFileSync(candidate,"utf8");}catch{continue;}
+    for(let start=0,end:number;events.length<limit&&(end=text.indexOf("\n",start))>=0;start=end+1){
+      let event:StreamEvent;try{event=JSON.parse(text.slice(start,end)) as StreamEvent;}catch{continue;}
+      if(event.taskId===taskId&&event.sequence>(events.at(-1)?.sequence??afterSequence))events.push(event);
+    }
+    if(events.length>=limit)break;
+  }
+  return{events,gap:events.length>0&&events[0]!.sequence>afterSequence+1};
 }
 
 export function readStreamEvents(root: string, taskId: string, afterSequence = 0, limit = STREAM_REPLAY_LIMIT) {

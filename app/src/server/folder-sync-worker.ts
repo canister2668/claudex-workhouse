@@ -29,6 +29,7 @@ export class FolderSyncHost{
     if(command==="workspace.sync.read")return{items:(await files.read(payload.items as ReadItem[])).map(item=>"code" in item?item:{...item,data:item.data.toString("base64")})};
     if(command==="workspace.sync.write")return{items:await files.write(String(payload.runId),(payload.items as Array<Omit<WriteItem,"data">&{data:string}>).map(item=>({...item,data:Buffer.from(String(item.data??""),"base64")})))};
     if(command==="workspace.sync.change")return{items:await files.change(String(payload.runId),payload.items as ChangeItem[])};
+    if(command==="workspace.sync.reference")return files.reference({path:String(payload.path),size:Number(payload.size),mtimeMs:Number(payload.mtimeMs),offset:Number(payload.offset),data:Buffer.from(String(payload.data??""),"base64"),hash:typeof payload.hash==="string"?payload.hash:null});
     if(command==="workspace.sync.settle"){await files.settle(String(payload.linkId));return{settled:true};}
     if(command==="workspace.sync.undo")return files.undo(String(payload.runId),String(payload.undoId));
     throw new Error("Unsupported worker command.");

@@ -3,6 +3,7 @@
   import { TriangleAlert, RotateCcw, X } from "@lucide/svelte";
   import type { ApiRequestOptions } from "./api-client";
   import { t } from "./i18n";
+  import { turnBreak } from "./remote-turn";
   import { permissionLabel } from "./session-ui";
 
   export let api:(path:string,init?:RequestInit,options?:ApiRequestOptions)=>Promise<any>;
@@ -12,6 +13,7 @@
   export let showFailure=true;
   export let onstarted:(task:any)=>void|Promise<void>;
 
+  $: remote=Boolean(turnBreak(task));
   let recovery:any=null,loading=false,open=false,prompt="",submitting=false,lastKey="",notice="";
   $:{
     const key=`${task?.id??""}:${task?.status??""}:${task?.updatedAt??""}`;
@@ -49,8 +51,8 @@
   </section>
 {:else if recovery?.eligible||visibleBlocked(recovery)}
   <section class="task-recovery-card" aria-label={$t("recovery.title")}>
-    <span><RotateCcw size={20}/><span><strong>{$t("recovery.title")}</strong><small>
-      {#if recovery.eligible}{$t("recovery.body")}
+    <span><RotateCcw size={20}/><span><strong>{$t(remote?"turnBreak.interrupted":"recovery.title")}</strong><small>
+      {#if recovery.eligible}{$t(remote?"recovery.continueBody":"recovery.body")}
       {:else if recovery.reason==="recovery-in-progress"}{$t("recovery.inProgress")}
       {:else if recovery.reason==="recovery-failed"}{$t("recovery.failed")}
       {:else if recovery.reason==="thread-advanced"}{$t("recovery.threadAdvanced")}
@@ -59,7 +61,7 @@
       {:else}{$t("recovery.workspaceUnavailable")}{/if}
       {#if !recovery.eligible&&recovery.attempt?.error}<em>{recovery.attempt.error}</em>{/if}
     </small></span></span>
-    {#if recovery.eligible}<button type="button" class="primary" onclick={show}>{$t("recovery.action")}</button>{/if}
+    {#if recovery.eligible}<button type="button" class="primary" onclick={show}>{$t(remote?"recovery.continue":"recovery.action")}</button>{/if}
   </section>
 {/if}
 

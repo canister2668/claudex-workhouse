@@ -56,7 +56,8 @@ import {MCP_REGISTRY_SETTING_KEY,externalMcpProviderSupport,mcpRegistryPutSchema
 import {McpSecretStore} from "./mcp-secrets.js";
 import {registerExternalMcpProxy} from "./external-mcp-proxy.js";
 import { expireStreamCache, followStream, createStreamEndCheck, cleanupStreamEvents, mergeStreamAgentLifecycle, readStreamAgentLifecycle, readStreamConversation, readStreamEvents, readStreamFileChanges, sseResumeSequence, staleClaudeTerminalSequences, STREAM_REPLAY_LIMIT } from "./stream-events.js";
-import {recordRemoteTurn,remoteTurnEvents,staleRemoteReport,withLatestRemoteTurn} from "./remote-turns.js";
+import { streamClientGone } from "./stream-client.js";
+import {recordRemoteTurn,remoteTurnEvents,settleRemoteOutput,staleRemoteReport,withLatestRemoteTurn} from "./remote-turns.js";
 import { abnormalWorkerExit, isActiveTaskStatus, latestActivityAt, workerProcessAlive, workerStateFileMtime, workspaceChangeAt, type TaskActivitySnapshot } from "./task-activity.js";
 import {mergePersistedImageOutputs,persistedImageOutputEvents,persistedImageOutputsFromEvents} from "./image-outputs.js";
 import { observedTokenUsage, codexQuotaForModel, mapAntigravityQuotaError, mapClaudeQuota, mapCodexQuota, mapDeepseekBalance, mapGrokQuota, mapOllamaPlan, mapOllamaQuota, quotaCacheDuration, readFreshCodexRateLimits, restorableClaudeQuota, CLAUDE_QUOTA_RESTORE_MAX_AGE_MS, QUOTA_CACHE_OK_MS, type ProviderBalance, type ProviderQuota } from "./quota.js";
@@ -98,7 +99,10 @@ import{buildWindowsBootstrapStatus}from"./windows/bootstrap-status.js";
 import{refreshWindowsDirectProviders}from"./windows/direct-providers.js";
 import{codexRuntimeSelection}from"./codex/app-server.js";
 import{localHostDisplayName}from"./platform.js";
-import {ManagedProviderBridge,registerManagedProviderMcp} from "./managed-provider-mcp.js";
+import {workerHostProviders} from "./host-providers.js";
+import {assertRemoteProviderReady} from "./managed-provider-remote.js";
+import {registerPcFileTools} from "./pc-file-tools.js";
+import {ManagedProviderBridge,managedProviderRemoteHandler,registerManagedProviderMcp} from "./managed-provider-mcp.js";
 import {ClaudeModelCatalog} from "./claude-model-catalog.js";
 import {globalModelIdSchema,globalModelSettingsSchema,modelCandidates,normalizeGlobalModelSettings,requireEnabledModels,validateGlobalModelSettings,type GlobalModelSettings} from "./global-model-settings.js";
 import {createSharedLoader} from "./shared-loader.js";
@@ -131,7 +135,7 @@ import { addBrowserUploadBytes } from "./upload-limits.js";
 import {captureTaskImageOutput,resolveTaskImageOutput} from "./task-image-output.js";
 import { renameSessionTitle } from "./session-title.js";
 import {createThreadTurnGate} from "./session-turn.js";
-import {createWorkspaceInstructionSnapshot,MAX_WORKSPACE_INSTRUCTION_FILE_BYTES,normalizeWorkspaceInstructionProfile,ownerEditedWorkspaceInstructionProfile,promptWithWorkspaceInstructions,repositoryWorkspaceInstructions,workspaceInstructionCompactionMetadata,workspaceInstructionFollowUpMetadata,workspaceInstructionRecoveryMetadata,workspaceInstructionSettingKey,workspaceInstructionSnapshotFromMetadata,workspaceInstructionTaskTitle} from "./workspace-instructions.js";
+import {createWorkspaceInstructionSnapshot,MAX_WORKSPACE_INSTRUCTION_FILE_BYTES,normalizeWorkspaceInstructionProfile,ownerEditedWorkspaceInstructionProfile,promptWithPcNotice,promptWithWorkspaceInstructions,repositoryWorkspaceInstructions,workspaceInstructionCompactionMetadata,workspaceInstructionFollowUpMetadata,workspaceInstructionRecoveryMetadata,workspaceInstructionSettingKey,workspaceInstructionSnapshotFromMetadata,workspaceInstructionTaskTitle} from "./workspace-instructions.js";
 import {claudeExecutionSettingsSchema,DEFAULT_CLAUDE_EXECUTION_SETTINGS,normalizeClaudeExecutionSettings} from "./claude-execution-settings.js";
 import {claudeBillingPublicSettings,claudeBillingUpdateSchema,claudeCreditStatus,claudeUsesApiCredits,saveClaudeBillingSettings,type ClaudeCreditStatus} from "./claude-billing.js";
 import {codexBillingPublicSettings,codexBillingUpdateSchema,codexCreditStatus,codexUsesApiCredits,saveCodexBillingSettings} from "./codex-billing.js";
@@ -558,13 +562,25 @@ providers.set("deepseek",deepseekProvider);
 providers.set("ollama",ollamaProvider);
 providers.set("grok",grokProvider);
 let pcFolders:PcFolders|undefined;
-// Every way to start or continue work on this server ends in these two calls,
+/** Guards the folder, and tells the session which folders inside it are on the PC. */
+async function besidePc<T>(folder:string|null|undefined,readOnly:boolean,prompt:string,start:(prompt:string)=>Promise<T>):Promise<T>{
+  const folders=pcFolders;if(!folders)return start(prompt);
+  return folders.serverTurn(folder,readOnly,()=>start(readOnly?prompt:promptWithPcNotice(prompt,folders.notice(folder))));
+}
+const nextBesidePc=async<T>(task:DeckTask,prompt:string,start:(prompt:string)=>Promise<T>)=>besidePc(task.cwd??(task.workspaceId?(await db.getWorkspace(task.workspaceId))?.canonicalPath:null),task.permissionProfile===":read-only"||task.metadata?.workMode==="plan",prompt,start);
+// Every way to start or continue work on this server ends in these calls,
 // so a folder that is being worked on on the PC is guarded in one place.
 for(const item of providers.values()){
   const create=item.createTask.bind(item),send=item.sendMessage.bind(item);
-  item.createTask=input=>pcFolders?pcFolders.serverTurn(input.project.realPath??input.project.path,input.permissionProfile===":read-only"||input.automationLevel==="read"||input.workMode==="plan",()=>create(input)):create(input);
-  item.sendMessage=async(task,prompt)=>pcFolders?pcFolders.serverTurn(task.cwd??(task.workspaceId?(await db.getWorkspace(task.workspaceId))?.canonicalPath:null),task.permissionProfile===":read-only"||task.metadata?.workMode==="plan",()=>send(task,prompt)):send(task,prompt);
+  item.createTask=input=>besidePc(input.project.realPath??input.project.path,input.permissionProfile===":read-only"||input.automationLevel==="read"||input.workMode==="plan",input.prompt,prompt=>create({...input,prompt}));
+  item.sendMessage=(task,prompt)=>nextBesidePc(task,prompt,noted=>send(task,noted));
 }
+for(const item of [codexProvider,claudeProvider]){
+  const rewind=item.rewindThread.bind(item) as (task:DeckTask,prompt:string,point:any)=>any;
+  (item as {rewindThread:typeof rewind}).rewindThread=(task,prompt,point)=>nextBesidePc(task,prompt,noted=>rewind(task,noted,point));
+}
+const sendThread=codexProvider.sendThreadMessage.bind(codexProvider);
+codexProvider.sendThreadMessage=async(threadId,prompt,settings={})=>{const thread=await db.getCodexThread(threadId);return besidePc(thread?.cwd,(settings.permissionProfile??thread?.permissionProfile)===":read-only"||(settings.workMode??thread?.metadata?.workMode)==="plan",prompt,noted=>sendThread(threadId,noted,settings));};
 // Claude's first paint is seeded from startupTasks. Give persisted Codex
 // threads the same lifecycle so a cold native app-server never gates the
 // browser's initial session list.
@@ -807,6 +823,7 @@ pcFolders=await PcFolders.open({
   refresh:async task=>task.executionHostId&&executionHostUsesWorker(task.executionHostId)?remoteTaskCommand(task,"provider.task.status"):db.upsertTask(await provider(task.provider).getTask(task)),
   mounts:()=>containerMounts(),
   live:[...["app",".git","config","runtime"].map(name=>path.join(config.appRoot,name)),config.dataDir,config.snapshotDir,config.logDir,config.runDir,config.tempDir,config.cacheDir,path.dirname(config.dbPath),...(config.dataRoot===config.appRoot?[]:[config.dataRoot])],
+  canFetch:async hostId=>{const commands=(await db.getHost(hostId))?.capabilities?.commands;return Array.isArray(commands)&&commands.includes("workspace.sync.reference");},
   directory:path.join(config.dataDir,"pc-folders"),changed:()=>liveTopics.changed(topic=>topic==="runs"),warn:(error,message)=>app.log.warn({err:sanitizeSensitiveObject(error)},message)
 });
 const devicePowerSettings=normalizeDevicePowerSettings((await db.getSystemSetting(DEVICE_POWER_SETTING_KEY).catch(()=>null))?.value);
@@ -1832,7 +1849,7 @@ app.post("/api/application-updates/apply",{config:{rateLimit:{max:3,timeWindow:"
 });
 app.get("/api/application-updates/events",{config:{rateLimit:{max:20,timeWindow:"5 minutes"}}},async(request,reply)=>{
   if(applicationUpdateStreams>=8)throw Object.assign(new Error("Too many application update streams."),{statusCode:429});
-  applicationUpdateStreams++;reply.hijack();const response=reply.raw;response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 5000\n\n");
+  if(streamClientGone(request,reply))return;applicationUpdateStreams++;reply.hijack();const response=reply.raw;response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 5000\n\n");
   let closed=false;const send=(event:any)=>{if(closed||response.destroyed||response.writableLength>128*1024)return;response.write(`id: ${event.sequence}\nevent: application-update\ndata: ${JSON.stringify(sanitizeSensitiveValue(event))}\n\n`);};
   const listener=(event:any)=>send(event);applicationUpdateEvents.on("status",listener);void applicationUpdateStatus().then(status=>send({sequence:++applicationUpdateSequence,occurredAt:new Date().toISOString(),status})).catch(()=>{});
   const heartbeat=setInterval(()=>{if(!closed&&!response.destroyed&&!response.writableEnded&&!response.writableNeedDrain)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();
@@ -2199,7 +2216,7 @@ app.get("/api/provider-connections/:provider/attempts/:attemptId/events",{config
   if(typeof request.headers.origin==="string"&&!allowedOrigins.has(request.headers.origin))throw Object.assign(new Error("Origin is not allowed for authentication streams."),{statusCode:403});
   providerAuth.view(params.provider,params.attemptId);const perAttempt=authAttemptStreams.get(params.attemptId)??0;
   if(authStreamConnections>=4||perAttempt>=2)throw Object.assign(new Error("Too many authentication stream connections."),{statusCode:429});
-  authStreamConnections++;authAttemptStreams.set(params.attemptId,perAttempt+1);reply.hijack();const response=reply.raw;
+  if(streamClientGone(request,reply))return;authStreamConnections++;authAttemptStreams.set(params.attemptId,perAttempt+1);reply.hijack();const response=reply.raw;
   response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 5000\n\n");
   let closed=false,unsubscribe=()=>{};const close=()=>{if(closed)return;closed=true;unsubscribe();clearInterval(heartbeat);authStreamConnections=Math.max(0,authStreamConnections-1);const next=Math.max(0,(authAttemptStreams.get(params.attemptId)??1)-1);if(next)authAttemptStreams.set(params.attemptId,next);else authAttemptStreams.delete(params.attemptId);};
   const terminal=new Set(["completed","failed","cancelled","timeout"]);unsubscribe=providerAuth.subscribe(params.provider,params.attemptId,event=>{if(closed||response.destroyed||response.writableLength>128*1024)return;response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);if(terminal.has(event.state))setTimeout(()=>{if(!response.destroyed)response.end();close();},50).unref?.();});
@@ -2243,7 +2260,7 @@ app.put("/api/runtime-updates/settings",async(request)=>{
 let runtimeUpdateStreams=0;
 app.get("/api/runtime-updates/events",{config:{rateLimit:{max:20,timeWindow:"5 minutes"}}},async(request,reply)=>{
   if(runtimeUpdateStreams>=8)throw Object.assign(new Error("Too many runtime update streams."),{statusCode:429});
-  runtimeUpdateStreams++;reply.hijack();const response=reply.raw;
+  if(streamClientGone(request,reply))return;runtimeUpdateStreams++;reply.hijack();const response=reply.raw;
   response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 5000\n\n");
   let closed=false;const rawLast=request.headers["last-event-id"],after=typeof rawLast==="string"&&/^\d+$/.test(rawLast)?Number(rawLast):0;
   const send=(event:any)=>{if(closed||response.destroyed||response.writableLength>128*1024)return;response.write(`id: ${event.sequence}\nevent: runtime-update\ndata: ${JSON.stringify(sanitizeSensitiveValue(event))}\n\n`);};
@@ -2254,7 +2271,7 @@ app.get("/api/runtime-updates/events",{config:{rateLimit:{max:20,timeWindow:"5 m
 let modelCatalogStreams=0;
 app.get("/api/model-catalog/events",{config:{rateLimit:{max:20,timeWindow:"5 minutes"}}},async(request,reply)=>{
   if(modelCatalogStreams>=8)throw Object.assign(new Error("Too many model catalog streams."),{statusCode:429});
-  modelCatalogStreams++;reply.hijack();const response=reply.raw;
+  if(streamClientGone(request,reply))return;modelCatalogStreams++;reply.hijack();const response=reply.raw;
   response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 5000\n\n");
   let closed=false;const rawLast=request.headers["last-event-id"],after=typeof rawLast==="string"&&/^\d+$/.test(rawLast)?Number(rawLast):0;
   const send=(event:any)=>{if(closed||response.destroyed||response.writableLength>128*1024)return;response.write(`id: ${event.sequence}\nevent: model-catalog\ndata: ${JSON.stringify(sanitizeSensitiveValue(event))}\n\n`);};
@@ -2757,7 +2774,12 @@ registerExternalMcpProxy(app,{db,secrets:mcpSecretStore});
 const managedProviderBridge=new ManagedProviderBridge(db,collaboration,async task=>task.executionHostId&&executionHostUsesWorker(task.executionHostId)?remoteTaskCommand(task,"provider.task.status"):db.upsertTask(await provider(task.provider).getTask(task)),async(task,prompt)=>withThreadTurn(task.provider,task.threadId,async()=>{if(task.executionHostId&&executionHostUsesWorker(task.executionHostId))return remoteTaskCommand(task,"provider.session.resume",{prompt});const next=await sendTaskMessage(task,prompt);return db.upsertTask({...next,...(next.id!==task.id?{prompt}:{}),metadata:workspaceInstructionFollowUpMetadata(task.metadata,next.metadata)});}),async(providerId,model)=>{await assertPaidCreditConsent([providerId]);await requireGlobalModel(providerId,model);},async()=>{
   const stored=await db.getSystemSetting("models.global-catalog"),parsed=globalModelSettingsSchema.safeParse(stored?.value);
   return{settings:parsed.success?parsed.data:(await globalModelSettings()).settings,updatedAt:stored?.updatedAt??null};
+},async(source,providerId)=>{
+  const hostId=source.executionHostId;if(!hostId||hostId===LOCAL_HOST_ID)return;
+  await assertRemoteProviderReady({db,hub:workerHub,hostId,provider:providerId,assertRunsElsewhere});
 });
+collaboration.aroundRemoteStart((workspaceId,start)=>pcFolders?pcFolders.deviceTurn(workspaceId,start):start());
+workerHub.onManagedRequest(managedProviderRemoteHandler(managedProviderBridge,config.dataRoot,(server,source)=>{if(pcFolders)registerPcFileTools(server,pcFolders,source);}));
 let managedProviderMcpExtension:unknown;
 registerManagedProviderMcp(app,managedProviderBridge,managedProviderMcpExtension,config.dataRoot);
 let emotionStreams = 0;
@@ -2775,6 +2797,7 @@ app.get("/api/emotion/stream", { config:{ rateLimit:{ max:60, timeWindow:"1 minu
   const allowedOrigins = new Set([config.externalOrigin, ...(config.authMode === "test" ? ["http://127.0.0.1:3410"] : [])]);
   if (typeof request.headers.origin === "string" && !allowedOrigins.has(request.headers.origin)) throw Object.assign(new Error("Origin is not allowed for event streams."), { statusCode:403 });
   if (emotionStreams >= 8) throw Object.assign(new Error("Too many emotion stream connections."), { statusCode:429 });
+  if(streamClientGone(request,reply))return;
   emotionStreams++;
   reply.hijack();
   const response = reply.raw;
@@ -2800,7 +2823,7 @@ app.get("/api/emotion/stream", { config:{ rateLimit:{ max:60, timeWindow:"1 minu
   request.raw.once("close", close); response.once("close", close); response.once("error", close);
 });
 app.get("/api/providers/codex/capabilities", async () => ({ capabilities:{ list:true,search:true,transcriptTurns:true,archive:true,unarchive:true,delete:true,settings:true,items:false,serviceTier:true,externalResume:true,externalFork:true,ownedLiveStreaming:true,externalLiveStreaming:false,approvals:true,supportsMcpEvents:true,supportsEmotionRendering:true } }));
-app.get("/api/hosts",async()=>{const hosts=await db.listHosts(),providerIds:ProviderId[]=["codex","claude","deepseek","ollama","antigravity","grok"];return{hosts:hosts.map(host=>{const configured=Array.isArray(host.capabilities?.providers)?host.capabilities.providers.map(String):host.id===LOCAL_HOST_ID?providerIds:["codex","claude",...(Array.isArray(host.capabilities?.providerCapabilities)&&host.capabilities.providerCapabilities.some((item:any)=>item?.provider==="antigravity"&&item.runnable)?["antigravity"]:[])],managed=Array.isArray(host.capabilities?.managedSourceProviders)?host.capabilities.managedSourceProviders.map(String):host.id===LOCAL_HOST_ID?providerIds:["codex","claude"];return{...host,capabilities:{...host.capabilities,providers:configured,managedSourceProviders:managed,providerExecution:providerIds.map(providerId=>({provider:providerId,create:configured.includes(providerId),resume:configured.includes(providerId),managedSource:managed.includes(providerId),reason:configured.includes(providerId)?null:host.id===LOCAL_HOST_ID?"provider-unavailable":"worker-provider-unsupported"}))}};}),localMigration};});
+app.get("/api/hosts",async()=>{const hosts=await db.listHosts(),providerIds:ProviderId[]=["codex","claude","deepseek","ollama","antigravity","grok"];return{hosts:hosts.map(host=>{const configured=Array.isArray(host.capabilities?.providers)?host.capabilities.providers.map(String):host.id===LOCAL_HOST_ID?providerIds:workerHostProviders(host.capabilities),managed=Array.isArray(host.capabilities?.managedSourceProviders)?host.capabilities.managedSourceProviders.map(String):host.id===LOCAL_HOST_ID?providerIds:["codex","claude"];return{...host,capabilities:{...host.capabilities,providers:configured,managedSourceProviders:managed,providerExecution:providerIds.map(providerId=>({provider:providerId,create:configured.includes(providerId),resume:configured.includes(providerId),managedSource:managed.includes(providerId),reason:configured.includes(providerId)?null:host.id===LOCAL_HOST_ID?"provider-unavailable":"worker-provider-unsupported"}))}};}),localMigration};});
 app.get("/api/hosts/:hostId/execution-backend",async(request)=>{const {hostId}=z.object({hostId:z.string().min(1).max(100)}).parse(request.params),host=await db.getHost(hostId);if(!host)throw Object.assign(new Error("Host not found."),{statusCode:404});const trusted=(await db.getSystemSetting(trustedHostSettingKey(hostId,"codex")))?.value??null;return{hostId,nativeSandbox:host.capabilities?.nativeSandbox??null,isolatedWorker:{available:host.capabilities?.isolatedExecution===true},trustedHost:{enabled:trusted?.enabled===true&&trusted?.osIdentity===osExecutionIdentity(),provider:trusted?.provider??null,version:trusted?.version??null,enabledAt:trusted?.enabledAt??null,identityCurrent:trusted?.osIdentity===osExecutionIdentity(),warning:"Workspace boundaries are not OS-enforced; commands run as the service OS user."}};});
 app.put("/api/hosts/:hostId/trusted-auto",{config:{rateLimit:{max:5,timeWindow:"10 minutes"}}},async(request)=>{const {hostId}=z.object({hostId:z.string().min(1).max(100)}).parse(request.params),body=z.object({enabled:z.boolean(),provider:z.literal("codex"),confirmNoSandbox:z.literal(true),version:z.literal(1)}).parse(request.body),host=await db.getHost(hostId);if(!host)throw Object.assign(new Error("Host not found."),{statusCode:404});if(hostId!==LOCAL_HOST_ID)throw Object.assign(new Error("Remote trusted-host policy must be configured on that Worker."),{statusCode:409});const timestamp=new Date().toISOString(),value={enabled:body.enabled,hostId,provider:body.provider,osIdentity:osExecutionIdentity(),version:body.version,enabledAt:body.enabled?timestamp:null,updatedAt:timestamp};await db.putSystemSetting(trustedHostSettingKey(hostId,body.provider),value,timestamp);await db.appendAudit({createdAt:timestamp,actor:(request as any).actor,action:body.enabled?"trusted-host-auto-enabled":"trusted-host-auto-revoked",provider:"codex",taskId:null,projectId:null,outcome:"success",detail:`host=${hostId};provider=${body.provider};version=1;sandbox=false`,hostId});return{trustedHost:value};});
 app.get("/api/worker-package/windows",{config:{rateLimit:{max:2,timeWindow:"10 minutes"}}},async(_request,reply)=>{
@@ -3093,7 +3116,7 @@ app.get("/api/collaborations/:collaborationId/events",{config:{rateLimit:{max:20
   const {collaborationId}=collaborationParams.parse(request.params);await collaboration.detail(collaborationId);
   const allowedOrigins=new Set([config.externalOrigin,...(config.authMode==="test"?["http://127.0.0.1:3410"]:[])]);if(typeof request.headers.origin==="string"&&!allowedOrigins.has(request.headers.origin))throw Object.assign(new Error("Origin is not allowed for event streams."),{statusCode:403});if(collaborationStreams>=MAX_COLLABORATION_STREAMS)throw Object.assign(new Error("Too many collaboration streams."),{statusCode:429});
   const after=sseResumeSequence(request.headers["last-event-id"],(request.query as any)?.after);
-  collaborationStreams++;reply.hijack();const response=reply.raw;response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 3000\n\n");let closed=false;
+  if(streamClientGone(request,reply))return;collaborationStreams++;reply.hijack();const response=reply.raw;response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 3000\n\n");let closed=false;
   let deliveredSequence=after;const send=(event:any)=>{const sequence=Number(event?.sequence)||0;if(sequence&&sequence<=deliveredSequence)return;if(sequence)deliveredSequence=sequence;if(!closed&&!response.destroyed)response.write(`id: ${event.eventId}\nevent: collaboration-event\ndata: ${JSON.stringify(sanitizeSensitiveValue(event,{preserveSourceIdentifiers:true}))}\n\n`);};
   const replay=collaborationEvents.replay(collaborationId,after);if(replay.replayMissed)response.write(`event: resync\ndata: ${JSON.stringify({reason:"replay-window-exceeded",latestSequence:replay.latestSequence})}\n\n`);else for(const event of replay.events)send(event);
   const unsubscribe=collaborationEvents.subscribe(collaborationId,send),heartbeat=setInterval(()=>{if(!closed&&!response.destroyed&&!response.writableEnded&&!response.writableNeedDrain)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();const close=()=>{if(closed)return;closed=true;unsubscribe();clearInterval(heartbeat);collaborationStreams=Math.max(0,collaborationStreams-1);};request.raw.once("close",close);response.once("close",close);response.once("error",close);
@@ -3212,7 +3235,7 @@ async function createTaskFromBody(body:CreateTaskBody,requestedNativeId?:string,
     const instructionProfile=await workspaceInstructionProfile(selection.workspace.id),workspaceInstructionSnapshot=await workspaceInstructionSnapshotFor(selection.workspace,instructionProfile);
     let character=await isolatedCharacterPrompt(body.provider,false),taskRuntimeProfile:"default"|"browser"="default";
     let characterDirective=character.directive,characterSnapshot:Record<string,unknown>=character.snapshot,taskMetadataExtension:Record<string,unknown>={};
-    const earlier=opening?.earlier?.(Buffer.byteLength(`${workspaceInstructionSnapshot?.text??""}${characterDirective??""}`));
+    const earlier=opening?opening.earlier?.(Buffer.byteLength(`${workspaceInstructionSnapshot?.text??""}${characterDirective??""}`)):selection.hostId!==LOCAL_HOST_ID&&selection.hostId===deviceStatusSettings.hostId&&taskRuntimeProfile==="default"?await runOnPc?.openingNote(selection.workspace.id):null;
     const providerPrompt=promptWithWorkspaceInstructions(body.prompt,workspaceInstructionSnapshot,{characterDirective,earlier,workFolders:taskRuntimeProfile==="default"&&await guideWorkFolders(selection.hostId,level,body.workMode)}),taskTitle=workspaceInstructionTaskTitle(body.prompt,body.title);
     // Antigravity and Grok workers depend on a POSIX pseudo-terminal and a
     // Unix socket; the Windows server cannot run them locally.
@@ -3510,6 +3533,10 @@ app.get("/api/tasks/:provider/:taskId/events", async (request) => {
   return taskConversation(await taskFromParams(request.params),eventQuery);
 });
 async function taskConversation(item:Awaited<ReturnType<typeof taskFromParams>>,eventQuery:{transcriptTurns?:number}){
+  const conversation=await storedConversation(item,eventQuery);
+  return item.task.executionHostId&&executionHostUsesWorker(item.task.executionHostId)?{...conversation,...settleRemoteOutput(item.task,conversation.events as AgentEvent[])}:conversation;
+}
+async function storedConversation(item:Awaited<ReturnType<typeof taskFromParams>>,eventQuery:{transcriptTurns?:number}){
   const task = item.task.executionHostId&&executionHostUsesWorker(item.task.executionHostId)?item.task:await item.provider.getTask(item.task);
   const stream=task.owned?readStreamEvents(config.dataRoot,task.id,0,STREAM_REPLAY_LIMIT):null;
   let durableImageOutputs=mergePersistedImageOutputs(task.metadata?.imageOutputs);
@@ -3616,6 +3643,7 @@ app.get("/api/tasks/:provider/:taskId/events/stream", { config:{ rateLimit:{ max
   // Same-origin GETs (EventSource included) may omit the Origin header entirely;
   // only reject when a foreign origin is explicitly present. Auth is the JWT gate.
   if (typeof request.headers.origin === "string" && !allowedOrigins.has(request.headers.origin)) throw Object.assign(new Error("Origin is not allowed for event streams."), { statusCode:403 });
+  if(streamClientGone(request,reply))return;
   const perTask=taskStreamConnections.get(item.task.id) ?? 0;
   if (streamConnections >= MAX_TASK_STREAMS || perTask >= 3) throw Object.assign(new Error("Too many live event connections."), { statusCode:429 });
   const tail=String((request.query as any)?.tail??"")==="1";
@@ -3712,7 +3740,10 @@ app.post("/api/tasks/:provider/:taskId/recovery",{config:{rateLimit:{max:6,timeW
       assertRecoveryThread(source.threadId!,next.threadId);
       next=await db.upsertTask({...next,...(next.id!==source.id?{prompt:body.prompt}:{}),metadata:{...workspaceInstructionRecoveryMetadata(source.metadata,next.metadata),recoveredFromTaskId:sourceTask.id,recoveryCause:preview.cause,recoveryAttemptId:attemptId,permissionDowngraded:preview.permissionDowngraded}});
       if(next.id!==sourceTask.id)await db.upsertTask({...sourceTask,metadata:{...sourceTask.metadata,recoveryState:"resumed",recoveryTaskId:next.id,recoveryAttemptId:attemptId}});
-      await db.finishTaskRecovery({sourceTaskId:sourceTask.id,attemptId,status:"started",now:new Date().toISOString(),resumedTaskId:next.id,error:null});
+      // A session on another computer goes on in the same row, which can be
+      // interrupted again. A kept record would refuse to continue it then.
+      if(next.id===sourceTask.id)await db.releaseTaskRecoveryClaim({sourceTaskId:sourceTask.id,attemptId});
+      else await db.finishTaskRecovery({sourceTaskId:sourceTask.id,attemptId,status:"started",now:new Date().toISOString(),resumedTaskId:next.id,error:null});
       await audit(request,"task-recovery-resume","success",next,`source=${sourceTask.id};cause=${preview.cause};workspace=${sourceTask.workspaceId};permissionDowngraded=${preview.permissionDowngraded}`);
       return{task:next,replayed:false};
     }catch(error){
@@ -3812,6 +3843,7 @@ runOnPc=await createRunOnPc({
     return publishTaskSnapshot(await db.upsertTask({...next,...(next.id!==task.id?{prompt}:{}),metadata:{...withoutLegacyWorkspaceApprovalMetadata(task.metadata),...withoutLegacyWorkspaceApprovalMetadata(next.metadata)}}));
   }),
   conversation:async task=>{const answer=await taskConversation({task,provider:provider(task.provider),params:{provider:task.provider,taskId:task.id}},{transcriptTurns:24});return{events:answer.events as AgentEvent[],truncated:"truncated" in answer&&Boolean(answer.truncated)};},
+  changedFiles:task=>mergeLiveTaskGitAttribution(readStreamFileChanges(config.dataRoot,task.id),task.metadata?.gitAttribution,task.updatedAt)?.observedFiles??[],
   refresh:async task=>task.executionHostId&&executionHostUsesWorker(task.executionHostId)?remoteTaskCommand(task,"provider.task.status"):db.upsertTask(await provider(task.provider).getTask(task)),
   spoke:task=>{const types=new Set<string>(readStreamEvents(config.dataRoot,task.id,0,STREAM_REPLAY_LIMIT).events.map(event=>event.type));return{words:["message_delta","message_completed","message"].some(type=>types.has(type)),tools:["tool_started","command_started","file_change_started"].some(type=>types.has(type))};},
   discard:async task=>{

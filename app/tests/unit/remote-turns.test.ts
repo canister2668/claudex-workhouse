@@ -3,12 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { taskEvents } from "../../src/server/events.js";
-import { recordRemoteTurn, remoteTurnEvents, staleRemoteReport, withLatestRemoteTurn } from "../../src/server/remote-turns.js";
+import { recordRemoteTurn, remoteTurnEvents, settleRemoteOutput, staleRemoteReport, withLatestRemoteTurn } from "../../src/server/remote-turns.js";
 import { mergeStreamAgentLifecycle, readStreamConversation, readStreamEvents, StreamSpool } from "../../src/server/stream-events.js";
 import { projectTaskListItem } from "../../src/server/task-list-projection.js";
 import { organizeConversation } from "../../src/web/conversation.js";
 import { mergeTerminalSnapshot } from "../../src/web/live-events.js";
-import { conversationBusy, olderTurn, turnAdvanced, turnCursor, turnOutputComplete, turnStartedAt } from "../../src/web/remote-turn.js";
+import { conversationBusy, olderTurn, turnAdvanced, turnBreak, turnCursor, turnOutputComplete, turnStartedAt, withoutReplacedPieces } from "../../src/web/remote-turn.js";
 import { activeTurnStartedAt } from "../../src/web/task-progress.js";
 
 const FIRST="2026-12-22T10:23:00.000Z",SECOND="2026-12-23T00:10:00.000Z",THIRD="2026-12-23T00:18:00.000Z";
@@ -136,5 +136,45 @@ describe("state reported around a turn change",()=>{
     expect(turnAdvanced(local,{...local,status:"running"})).toBe(false);
     expect(conversationBusy({...local,status:"running"},"History")).toBe(false);
     expect(remoteTurnEvents(local,taskEvents(local))).toBeNull();
+  });
+});
+
+describe("a turn whose output did not arrive whole",()=>{
+  const answer="첫 문장입니다. 가운데 문장이 여기 있습니다. 끝입니다.",at="2026-12-23T00:20:00.000Z",soon=Date.parse(at)+5_000;
+  const delta=(sequence:number,content:string,itemId="b")=>({type:"message_delta",content,sequence,itemId,provider:"claude"} as any);
+  const row=(overrides:Record<string,unknown>={})=>makeTask({status:"completed",result:answer,updatedAt:at,...overrides}) as any;
+  const texts=(events:any[])=>events.filter(event=>event.type.startsWith("message")).map(event=>event.content);
+  const earlier=[{type:"task_started",content:"",sequence:1},{type:"message_completed",content:"이전 답",itemId:"a",sequence:2},{type:"task_completed",content:"",sequence:3},{type:"task_started",content:"",sequence:4}] as any[];
+
+  it("shows the reported answer instead of a single piece from its middle, and waits for the rest",()=>{
+    const settled=settleRemoteOutput(row(),[...earlier,delta(5,"문장이 여기 ")],soon);
+    expect(texts(settled.events)).toEqual(["이전 답",answer]);expect(settled.outputPending).toBe(true);
+    const shown=organizeConversation(mergeTerminalSnapshot(settled.events as any,withoutReplacedPieces([delta(5,"문장이 여기 ")],settled.events as any)),"",false);
+    expect(JSON.stringify(shown)).not.toContain('"문장이 여기 "');expect(JSON.stringify(shown)).toContain(answer);
+    // Stored by an older Worker, whose lost pieces never come.
+    expect(settleRemoteOutput(row(),[...earlier,delta(5,"문장이 여기 ")],soon+3_600_000).outputPending).toBe(false);
+  });
+  it("leaves a whole answer alone, streamed or complete",()=>{
+    const end={type:"task_completed",content:"",sequence:9} as any;
+    const streamed=[...earlier,delta(5,answer.slice(0,9)),delta(6,answer.slice(9)),end],complete=[...earlier,{type:"message_completed",content:`서두. ${answer}`,itemId:"b",sequence:5},end] as any[];
+    expect(settleRemoteOutput(row(),streamed,soon)).toEqual({events:streamed,outputPending:false});
+    expect(settleRemoteOutput(row(),complete,soon)).toEqual({events:complete,outputPending:false});
+    const other=[...earlier,{type:"message_completed",content:"다른 말",itemId:"b",sequence:5},end] as any[];
+    expect(settleRemoteOutput(row(),other,soon).events).toEqual(other);
+  });
+  it("puts the answer before the closing event when only that one came",()=>{
+    const settled=settleRemoteOutput(row(),[...earlier,delta(5,"."),{type:"task_completed",content:"",sequence:9} as any],soon);
+    expect(settled.events.map(event=>event.type).slice(-2)).toEqual(["message","task_completed"]);expect(settled.outputPending).toBe(false);
+  });
+  it("never calls a running, unreachable or interrupted turn finished",()=>{
+    const events=[...earlier,delta(5,"말하던 중")];
+    expect(settleRemoteOutput(row({status:"running",result:null}),events,soon)).toEqual({events,outputPending:false});
+    const cause={metadata:{interruptionCause:"worker-host-restarted"}};
+    expect(settleRemoteOutput(row({status:"stopped",result:null,...cause}),events,soon).outputPending).toBe(false);
+    expect(turnBreak(row({status:"stopped",...cause}))).toBe("interrupted");
+    expect(turnBreak(row({status:"unknown"}))).toBe("disconnected");
+    expect(turnBreak(row(),true)).toBe("receiving");expect(turnBreak(row())).toBe("");
+    expect(turnBreak(row({status:"stopped"}))).toBe("");
+    expect(turnBreak({...row({status:"stopped",...cause}),executionHostId:"local"})).toBe("");
   });
 });

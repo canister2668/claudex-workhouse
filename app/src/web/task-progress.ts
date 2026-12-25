@@ -109,11 +109,13 @@ export function taskProgressHeartbeat(input:{
 // provider publishes the request as a user message, so the newest one marks the
 // active turn; the task's own timestamp remains the fallback.
 export function activeTurnStartedAt(events:AgentEvent[],fallback?:unknown,now=Date.now()){
+  const started=normalizeTimestamp(fallback,now);
   for(let index=events.length-1;index>=0;index--){
     const event=events[index];
     if(!event||event.type!=="message"||event.metadata?.role!=="user")continue;
     const at=normalizeTimestamp(event.timestamp,now);
-    if(at!==undefined)return at;
+    // The task can already be in its next turn while the newest request shown is still that of the turn before.
+    if(at!==undefined)return started!==undefined&&started>at?started:at;
   }
-  return normalizeTimestamp(fallback,now);
+  return started;
 }

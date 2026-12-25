@@ -4,7 +4,7 @@
   import PcFolderProgress from "./PcFolderProgress.svelte";
   import PcFolderQuestion from "./PcFolderQuestion.svelte";
   import Button from "./ui/Button.svelte";
-  import {answerRun,followed,runOnPc,type DeviceRunView} from "./run-on-pc";
+  import {answerRun,closeRun,followed,ownRun,runOnPc,waits,type DeviceRunView} from "./run-on-pc";
   import {t} from "./i18n";
   type Props={api:(path:string,init?:RequestInit)=>Promise<any>;hostName:(id:string)=>string;onopen:(run:DeviceRunView)=>void;onrestore:(run:DeviceRunView)=>void};
   let {api,hostName,onopen,onrestore}:Props=$props();
@@ -14,7 +14,7 @@
   $effect(()=>{if(!old&&$runOnPc)old=new Set($runOnPc.runs.filter(run=>["done","stayed","cancelled"].includes(run.state)).map(run=>run.id));});
   let hidden=$state<Record<string,string>>({}),sending=$state<string|null>(null),failure=$state("");
   // A closed dialog returns when its run needs an answer or ends.
-  const shown=$derived([...$runOnPc?.runs??[]].reverse().find(run=>(run.state==="asking"||run.state==="uncertain"||$followed.runs.includes(run.id)||!old?.has(run.id)&&Boolean(run.sourceTaskId)&&Object.values($followed.open).includes(run.sourceTaskId))&&!["stayed","cancelled"].includes(run.state)&&hidden[run.id]!==run.state)??null);
+  const shown=$derived([...$runOnPc?.runs??[]].reverse().find(run=>ownRun($followed,run)&&(waits(run)||!old?.has(run.id))&&!["stayed","cancelled"].includes(run.state)&&$followed.closed[run.id]!==run.state)??null);
   const asks=(link:{problem:{code:string}|null}|undefined)=>link?.problem?.code==="CONFLICT"||link?.problem?.code==="MANY_DELETED";
   const link=$derived($runOnPc?.folders.find(item=>item.id===shown?.linkId)),question=$derived(shown?.state==="asking"&&asks(link)?link:undefined);
   // Work that came back from the PC can meet a change on the server without any move.
@@ -26,7 +26,7 @@
   const names=(files:string[])=>files.slice(0,8).join(", ")+(files.length>8?` ${$t("runOnPc.more",{count:files.length-8})}`:"");
   // A question stays until it is answered: the session waits for it.
   const closable=$derived(shown?.state!=="asking");
-  const close=()=>{if(!closable)return;if(shown)hidden={...hidden,[shown.id]:shown.state};failure="";};
+  const close=()=>{if(!closable)return;if(shown)closeRun(shown);failure="";};
   const later=()=>{if(returned)hidden={...hidden,[returned.id]:returned.problem!.at};};
   async function answer(choice:"stay"|"retry"|"cancel"){
     if(!shown||sending)return;const run=shown;sending=choice;failure="";
@@ -81,10 +81,11 @@
 {/if}
 
 <style>
-  .device-run{display:grid;gap:var(--space-3);width:min(460px,calc(100vw - 2rem))}.device-run header span{min-width:0}.device-run header small{display:block;overflow:hidden;color:var(--muted);text-overflow:ellipsis;white-space:nowrap}
+  /* The column may not grow with the one-line request, or it pushes the buttons out of the window. */
+  .device-run{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-3);width:min(460px,calc(100vw - 2rem));overflow-wrap:anywhere}.device-run header .icon-button,.device-run-way :global(svg),li :global(svg),li i,.device-run-reason>:global(svg){flex:none}.device-run header span{min-width:0}.device-run header small{display:block;overflow:hidden;color:var(--muted);text-overflow:ellipsis;white-space:nowrap}
   .device-run-way{display:flex;align-items:center;gap:var(--space-2);margin:0;color:var(--muted);font-size:var(--text-sm)}.device-run-way strong{color:var(--text);font-weight:600}
   ol{display:grid;gap:var(--space-2);margin:0;padding:0;list-style:none}li{display:flex;align-items:center;gap:var(--space-2);color:var(--muted);font-size:var(--text-sm)}li.now{color:var(--text);font-weight:600}li.past{color:var(--ok)}li i{width:15px;height:15px;border:1px solid var(--line-strong);border-radius:50%}
   .device-run-reason{display:flex;gap:var(--space-2);color:var(--warn)}.device-run-reason>div{display:grid;gap:var(--space-1);min-width:0}.device-run-reason p{margin:0;color:var(--text);font-size:var(--text-sm)}
   small{color:var(--muted);font-size:var(--text-xs);overflow-wrap:anywhere}.device-run-note{display:grid;gap:var(--space-1);margin:0;font-size:var(--text-sm)}.device-run-note strong{font-weight:600}.device-run-failed{margin:0;color:var(--err);font-size:var(--text-sm)}
-  .device-run>p{margin:0;font-size:var(--text-sm)}footer{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:var(--space-2)}footer :global(.ui-btn){min-height:40px}
+  .device-run>p{margin:0;font-size:var(--text-sm)}footer{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:var(--space-2)}footer :global(.ui-btn){max-width:100%;min-height:40px;padding-block:var(--space-1);white-space:normal}
 </style>

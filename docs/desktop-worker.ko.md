@@ -70,6 +70,12 @@ Claudex Workhouse는 공식 상태 출력과 App Server 계정 상태만 읽으�
 
 현재 Worker 패키지는 호스트별 인증 상태를 보고하지만, 로그인은 데스크톱의 공식 CLI에서 직접 시작합니다. NAS의 Provider 로그인 PTY/기기 코드 브리지는 원격 Worker로 일반화되지 않았으므로, 공개 패키지는 NAS 연결 버튼이 원격 호스트에 로그인해 준다고 안내해서는 안 됩니다.
 
+## PC 작업에서 관리 세션 사용
+
+이 컴퓨터에서 도는 Claude, Codex, Gemini, DeepSeek, Ollama 작업은 서버 작업과 같은 관리 세션 도구를 씁니다. 서버와 Worker가 모두 이 기능이 있는 버전이어야 합니다. 새 세션은 같은 컴퓨터의 같은 Workspace에서 돌고 Workhouse 화면에 보입니다. PC에서 열 수 있는 대상은 Claude, Codex, Gemini입니다. 설치되지 않았거나 로그인되지 않은 Provider는 이유와 함께 거부하며 다른 Provider나 모델로 바꾸지 않습니다. Grok 작업에는 아직 도구가 없습니다.
+
+Worker는 `127.0.0.1`에만 중계를 열고 기존 서버 연결로 요청을 전달합니다. 접근 토큰은 작업 차례마다 새로 만들고, Worker 설정에는 해시만 저장합니다. 차례가 끝나면 토큰은 무효가 됩니다. Gemini는 도구 설정을 파일로만 읽으므로 토큰이 든 작업 전용 파일을 Worker 폴더에 만들고, 차례가 끝나면 지웁니다. Worker 자격 증명은 작업에 넘기지 않습니다. 새 세션은 원래 작업보다 높은 권한을 가질 수 없습니다.
+
 ## 실행 및 서비스 설치
 
 포그라운드에서는 `claudex-workhouse-worker run`, 현재 사용자 자동 시작에는 `claudex-workhouse-worker install-service`를 사용합니다. Windows는 현재 사용자 로그온 작업, Linux는 `systemd --user`, macOS는 사용자 LaunchAgent를 사용합니다. Unix의 root 서비스 설치는 거부됩니다.

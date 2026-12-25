@@ -11,7 +11,9 @@ export type PcFolderView={
   onDevice:boolean;released:boolean;lastSyncedAt:string|null;lastReturnedAt:string|null;
   problem:FolderProblem|null;progress:FolderProgress|null;left:{files:number;bytes:number}|null;secrets:string[];
   /** Could not be looked at the last time; left alone on both sides. */
-  unread:{server:string[];device:string[]};history:FolderHistory[];
+  unread:{server:string[];device:string[]};
+  /** Large files that are only on the server until the task asks for them. */
+  held?:{files:number;bytes:number}|null;history:FolderHistory[];
 };
 export type RunOnPcStatus={device:RunOnPcDevice|null;folders:PcFolderView[]};
 export const RUN_ON_PC_PROVIDERS=["claude","codex","antigravity"];

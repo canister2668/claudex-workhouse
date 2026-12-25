@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Stands for claude, codex and agy, chosen by the name it is called with. A
 // request "WRITE <name>" makes that file in the working folder; "WAIT" lasts
-// until a file called "go" lies beside this one. Every turn is noted there too.
+// until a file called "go" lies beside this one; "TOOL <name> <json> END" uses a
+// tool of the server and notes the answer (claude only). Every turn is noted there too.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -13,6 +14,13 @@ async function turn(prompt,session,resumed,cwd=process.cwd()){
   fs.appendFileSync(path.join(here,"calls.jsonl"),`${JSON.stringify({name,cwd,resumed,session,prompt})}\n`);
   const last=prompt.slice(prompt.lastIndexOf("[CURRENT USER REQUEST]")+1);
   if(last.includes("WAIT"))while(!fs.existsSync(path.join(here,"go")))await new Promise(resolve=>setTimeout(resolve,50));
+  const answers=[],config=args.includes("--mcp-config")?JSON.parse(after("--mcp-config").replace(/\$\{(\w+)\}/g,(_,key)=>process.env[key]??"")).mcpServers["claudex-workhouse"]:null;
+  for(const [,tool,input] of last.matchAll(/TOOL (\S+) (\{.*?\}) END/g)){
+    if(!config){answers.push({error:"no tools"});continue;}
+    const value=await(await fetch(config.url,{method:"POST",headers:{"content-type":"application/json",accept:"application/json, text/event-stream",...config.headers},body:JSON.stringify({jsonrpc:"2.0",id:answers.length+1,method:"tools/call",params:{name:tool,arguments:JSON.parse(input)}})})).json(),text=value.result?.content?.[0]?.text??"";
+    answers.push(value.error||value.result?.isError?{error:value.error?.message??text}:JSON.parse(text));
+  }
+  if(answers.length)fs.writeFileSync(path.join(here,"answers.json"),JSON.stringify(answers));
   const file=/WRITE (\S+)/.exec(last)?.[1];if(file)fs.writeFileSync(path.join(cwd,file),`${name} wrote ${file}`);
   return`${name} answered ${file??"nothing"}`;
 }

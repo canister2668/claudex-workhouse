@@ -102,6 +102,11 @@ export const foldersOverlap=(left:string,right:string)=>insideFolder(left,right)
 
 /** A folder can be reached by a second path without any link in it, so the folders on the way are compared as well. */
 function identities(target:string){const ids:string[]=[];for(let at=target;path.dirname(at)!==at;at=path.dirname(at))try{const stat=fs.statSync(at,{bigint:true});ids.push(`${stat.dev}:${stat.ino}`);}catch{ids.push("");}return ids;}
+/** True for the folder itself and everything in it, also when it is reached by another path. */
+export function liesIn(folder:string,target:string){
+  const real=realPlace(folder),at=realPlace(target);if(insideFolder(real,at))return true;
+  const own=identities(real)[0];return Boolean(own)&&identities(at).includes(own!);
+}
 /** Mounts that hold this folder, lie in it, or are the folder itself. */
 export function mountsAt(folder:string,mounts:readonly ContainerMount[]){
   const real=realPlace(folder),own=identities(real);

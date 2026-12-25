@@ -1,7 +1,7 @@
 <script lang="ts">
   // The folders that have a copy on the PC: where they stand, what came back, and the ways to undo it.
   import {Plus} from "@lucide/svelte";
-  import {currentLocale,formatDateTime,t} from "../i18n";
+  import {currentLocale,formatDateTime,formatFileSize,t} from "../i18n";
   import Button from "../ui/Button.svelte";
   import PcFolderProgress from "../PcFolderProgress.svelte";
   import PcFolderQuestion from "../PcFolderQuestion.svelte";
@@ -36,12 +36,14 @@
       {#if asks(link)}<PcFolderQuestion {api} {link}/>
       {:else if link.problem&&!link.progress}<p class="failed">{$t(`runOnPc.code.${link.problem.code}`,{target:"PC",source:"PC"})}{link.problem.files.length?` ${link.problem.files.slice(0,5).join(", ")}`:""}</p>{/if}
       {#if link.secrets.length}<small>{$t("runOnPc.previewSecrets",{names:short(link.secrets)})}</small>{/if}
+      {#if link.held?.files}<small>{$t("runOnPc.heldNow",{count:link.held.files,size:formatFileSize(link.held.bytes,currentLocale())})}</small>{/if}
       {#if link.unread?.device.length}<small class="failed">{$t("runOnPc.unreadPc",{names:short(link.unread.device)})}</small>{/if}
       {#if link.unread?.server.length}<small class="failed">{$t("runOnPc.unreadServer",{names:short(link.unread.server)})}</small>{/if}
       <div class="actions">
         {#if link.onDevice&&!link.released}<Button size="sm" disabled={Boolean(busy)} loading={busy===`release:${link.id}`} onclick={()=>act(`release:${link.id}`,()=>folderAction(api,link.id,"release"))}>{$t("runOnPc.release")}</Button>
         {:else}<Button size="sm" disabled={Boolean(busy)||!device?.online||Boolean(link.progress)||asks(link)} loading={busy===`sync:${link.id}`} onclick={()=>act(`sync:${link.id}`,()=>folderAction(api,link.id,"sync"))}>{$t("runOnPc.syncNow")}</Button>
           <Button size="sm" variant="ghost" disabled={Boolean(busy)||Boolean(link.progress)} loading={busy===`forget:${link.id}`} onclick={()=>confirm($t("runOnPc.forgetBody"))&&act(`forget:${link.id}`,()=>folderAction(api,link.id,"forget"))}>{$t("runOnPc.forget")}</Button>{/if}
+        {#if link.held?.files}<Button size="sm" variant="ghost" disabled={Boolean(busy)||Boolean(link.progress)} loading={busy===`whole:${link.id}`} onclick={()=>act(`whole:${link.id}`,()=>folderAction(api,link.id,"whole"))}>{$t("runOnPc.sendWhole")}</Button>{/if}
       </div>
       {#if link.onDevice&&!link.released}<small>{$t("runOnPc.releaseBody")}</small>{/if}
       {#if link.history.length}<details><summary>{$t("runOnPc.history")}</summary><ul>{#each link.history as item (item.runId)}<li><span>{time(item.at)}<small>{item.toServer.copied+item.toServer.removed?`${$t("runOnPc.sideServer")}: ${amount(item.toServer)} `:""}{item.toDevice.copied+item.toDevice.removed?`${$t("runOnPc.sidePc")}: ${amount(item.toDevice)}`:""}</small></span>

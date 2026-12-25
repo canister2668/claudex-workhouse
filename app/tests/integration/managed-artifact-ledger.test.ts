@@ -1,15 +1,14 @@
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { DeckDatabase } from "../../src/server/db/client.js";
+import {sqliteExec,sqliteValue} from "../fixtures/sqlite.js";
 
 const roots:string[]=[],open:DeckDatabase[]=[];
 afterEach(async()=>{for(const db of open.splice(0))await db.close();for(const root of roots.splice(0))fs.rmSync(root,{recursive:true,force:true});});
 const temporary=()=>{const root=fs.mkdtempSync(path.join(os.tmpdir(),"artifact-ledger-"));roots.push(root);return path.join(root,"deck.sqlite");};
 const start=(file:string)=>{const db=new DeckDatabase(path.resolve("src/server/db/sqlite-worker.py"),file);open.push(db);return db;};
-const sql=(file:string,text:string)=>execFileSync("sqlite3",[file],{input:text,encoding:"utf8"}).trim();
 const row=(id:string,extra:Record<string,unknown>={})=>({id,hostId:"local",workspaceId:"ws",taskId:`task-${id}`,provider:"codex",kind:"task-temp",path:`/x/${id}`,deviceId:"1",inodeId:"2",sizeBytes:1,status:"present",createdAt:"2026-01-01T00:00:00.000Z",verifiedAt:null,removedAt:null,...extra});
 const now="2026-02-01T00:00:00.000Z",old="2026-01-05T00:00:00.000Z";
 
@@ -34,7 +33,7 @@ describe("managed artifact ledger",()=>{
   it("reports activity of the whole session, not just the task that made the folder",async()=>{
     const file=temporary(),db=start(file);
     await db.upsertManagedArtifacts([row("a"),row("b"),row("c",{taskId:"other",sessionKey:"codex:thread"}),row("d",{workspaceId:"busy"})]);
-    sql(file,`PRAGMA foreign_keys=OFF;
+    sqliteExec(file,`PRAGMA foreign_keys=OFF;
 INSERT INTO tasks(id,provider,native_id,thread_id,project_id,title,prompt,status,created_at,updated_at,log,owned) VALUES
 ('task-a','codex','a','thread','p','','','completed','2026-01-01','2026-01-02','',1),
 ('later','codex','l','thread','p','','','waiting','2026-01-03','2026-01-04','',1),
@@ -52,13 +51,14 @@ INSERT INTO session_message_queue(id,provider,thread_id,source_task_id,prompt,st
     const file=temporary();
     await start(file).ping(60_000);await open.pop()!.close();
     const added=["state","session_key","project_key","label","expires_at","pinned","real_path","trash_path","trashed_at","purge_after","last_error"];
-    sql(file,`DROP INDEX managed_artifacts_expiry_idx;DROP INDEX managed_artifacts_live_idx;${added.map(name=>`ALTER TABLE managed_artifacts DROP COLUMN ${name};`).join("")}DELETE FROM schema_migrations WHERE version=23;
+    sqliteExec(file,`DROP INDEX managed_artifacts_expiry_idx;DROP INDEX managed_artifacts_live_idx;${added.map(name=>`ALTER TABLE managed_artifacts DROP COLUMN ${name};`).join("")}DELETE FROM schema_migrations WHERE version=23;
 INSERT INTO managed_artifacts(id,host_id,workspace_id,task_id,provider,kind,path,size_bytes,status,created_at) VALUES('old','local','ws','t','codex','task-temp','/x/old',1,'present','2026-01-01');`);
     const db=start(file);
     expect(await db.listManagedArtifacts()).toEqual([expect.objectContaining({id:"old",state:null,expiresAt:null,pinned:null})]);
     expect(await db.listExpiredManagedArtifacts(now)).toEqual([]);
     // The previous version writes every column it finds and passes NULL for unknown ones.
-    expect(sql(file,`UPDATE managed_artifacts SET ${added.map(name=>`${name}=NULL`).join(",")} WHERE id='old';SELECT COUNT(*) FROM pragma_table_info('managed_artifacts') WHERE name IN (${added.map(name=>`'${name}'`).join(",")}) AND "notnull"=0;`)).toBe("11");
-    expect(sql(file,"SELECT COUNT(*) FROM schema_migrations WHERE version=23;")).toBe("1");
+    sqliteExec(file,`UPDATE managed_artifacts SET ${added.map(name=>`${name}=NULL`).join(",")} WHERE id='old';`);
+    expect(sqliteValue(file,`SELECT COUNT(*) FROM pragma_table_info('managed_artifacts') WHERE name IN (${added.map(name=>`'${name}'`).join(",")}) AND "notnull"=0;`)).toBe(11);
+    expect(sqliteValue(file,"SELECT COUNT(*) FROM schema_migrations WHERE version=23;")).toBe(1);
   });
 });

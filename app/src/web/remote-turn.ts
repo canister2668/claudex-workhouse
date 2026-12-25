@@ -39,3 +39,18 @@ export function turnOutputComplete(events:AgentEvent[]){
 }
 /** Waits before each re-read while a finished turn's last output is missing. */
 export const LATE_OUTPUT_DELAYS_MS=[3_000,5_000,10_000,20_000,40_000];
+
+export type TurnBreak=""|"interrupted"|"disconnected"|"receiving";
+/** Why the last turn on another computer must not be read as finished. */
+export function turnBreak(task:TurnTask|null|undefined,outputPending=false):TurnBreak{
+  if(!task||!keepsTaskAcrossTurns(task))return"";
+  if(task.status==="unknown")return"disconnected";
+  if(task.status==="stopped"&&["worker-process-lost","worker-host-restarted"].includes(task.metadata?.interruptionCause))return"interrupted";
+  return TERMINAL.has(task.status)&&outputPending?"receiving":"";
+}
+
+/** Live pieces of an answer the server already replaced with the complete one. */
+export function withoutReplacedPieces(live:AgentEvent[],snapshot:AgentEvent[]){
+  const items=new Set(snapshot.flatMap(event=>Array.isArray(event.metadata?.replacesItems)?event.metadata.replacesItems as string[]:[]));
+  return items.size?live.filter(event=>event.type!=="message_delta"||!items.has(String(event.itemId??event.metadata?.itemId??""))):live;
+}

@@ -12,6 +12,9 @@ export function workspaceFileDownloadHref(workspaceId:string,relativePath:string
   return `/api/workspaces/${encodeURIComponent(workspaceId)}/files/download?${new URLSearchParams({path})}`;
 }
 
+export const previewableImageExtensions=new Set(["avif","gif","jpeg","jpg","png","webp"]);
+export function previewableImage(path:string){return previewableImageExtensions.has(path.split(".").at(-1)!.toLowerCase());}
+
 export function workspaceFilePreviewHref(workspaceId:string,path:string,pathBase:"workspace"|"task-cwd",sourceTaskId?:string|null){
   const target=path.trim();
   if(!workspaceId||!target||pathBase==="task-cwd"&&!sourceTaskId)return null;

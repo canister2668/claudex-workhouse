@@ -26,13 +26,13 @@ afterEach(()=>{vi.restoreAllMocks();fs.rmSync(root,{recursive:true,force:true});
 
 describe("copying",()=>{
   it("copies everything once and only changes later, in both directions",async()=>{
-    put(nas,"읽어 보세요.txt","안녕");put(nas,"봇/캐릭터 1/설명.md","one");put(nas,"run.sh","#!/bin/sh",0o755);put(nas,"empty","");
+    put(nas,"읽어 보세요.txt","안녕");put(nas,"앱/캐릭터 1/설명.md","one");put(nas,"run.sh","#!/bin/sh",0o755);put(nas,"empty","");
     expect((await sync()).toDevice).toMatchObject({copied:4});
-    expect(list(pc)).toEqual(list(nas));expect(text(pc,"봇/캐릭터 1/설명.md")).toBe("one");expect(fs.statSync(path.join(pc,"run.sh")).mode&0o777).toBe(0o755);
+    expect(list(pc)).toEqual(list(nas));expect(text(pc,"앱/캐릭터 1/설명.md")).toBe("one");expect(fs.statSync(path.join(pc,"run.sh")).mode&0o777).toBe(0o755);
     expect(Math.trunc(fs.statSync(path.join(pc,"run.sh")).mtimeMs)).toBe(Math.trunc(fs.statSync(path.join(nas,"run.sh")).mtimeMs));
     sent=[];expect(await sync()).toMatchObject({toServer:{copied:0},toDevice:{copied:0}});expect(new Set(sent)).toEqual(new Set(["workspace.sync.scan"]));
-    put(pc,"봇/캐릭터 1/설명.md","two!");put(pc,"new.txt","new");put(nas,"server.txt","s");
-    expect(await sync()).toMatchObject({toServer:{copied:2},toDevice:{copied:1}});expect(text(nas,"봇/캐릭터 1/설명.md")).toBe("two!");expect(text(pc,"server.txt")).toBe("s");
+    put(pc,"앱/캐릭터 1/설명.md","two!");put(pc,"new.txt","new");put(nas,"server.txt","s");
+    expect(await sync()).toMatchObject({toServer:{copied:2},toDevice:{copied:1}});expect(text(nas,"앱/캐릭터 1/설명.md")).toBe("two!");expect(text(pc,"server.txt")).toBe("s");
   });
   it("carries a new mode without copying, and does not copy a file that was only touched on the PC",async()=>{
     put(nas,"a.sh","echo");await sync();fs.chmodSync(path.join(pc,"a.sh"),0o755);await sync();expect(fs.statSync(path.join(nas,"a.sh")).mode&0o777).toBe(0o755);
@@ -159,9 +159,9 @@ describe("what cannot be read is not deleted",()=>{
     all();await sync();unreadable(nas,FEW);const result=await sync();expect(list(pc)).toHaveLength(40);expect([...result.unread.server].sort()).toEqual([...FEW].sort());expect(result.toDevice.removed).toBe(0);
   });
   it.each([["the PC","pc"],["the server","nas"]] as const)("keeps everything under a folder of %s that cannot be listed",async(_name,which)=>{
-    put(nas,"봇/깊은/a.txt");put(nas,"봇/b.txt");put(nas,"c.txt");await sync();const side=which==="pc"?pc:nas,real=fs.promises.readdir;
-    vi.spyOn(fs.promises,"readdir").mockImplementation((async(folder:any,...rest:any[])=>{if(String(folder)===path.join(side,"봇"))throw failing("EIO");return(real as any)(folder,...rest);}) as any);
-    const result=await sync();expect(list(nas)).toHaveLength(3);expect(list(pc)).toHaveLength(3);expect(result.unread[which==="pc"?"device":"server"]).toEqual(["봇"]);
+    put(nas,"앱/깊은/a.txt");put(nas,"앱/b.txt");put(nas,"c.txt");await sync();const side=which==="pc"?pc:nas,real=fs.promises.readdir;
+    vi.spyOn(fs.promises,"readdir").mockImplementation((async(folder:any,...rest:any[])=>{if(String(folder)===path.join(side,"앱"))throw failing("EIO");return(real as any)(folder,...rest);}) as any);
+    const result=await sync();expect(list(nas)).toHaveLength(3);expect(list(pc)).toHaveLength(3);expect(result.unread[which==="pc"?"device":"server"]).toEqual(["앱"]);
   });
   it("stops when the folder itself cannot be listed, or its list arrives incomplete",async()=>{
     all();await sync();const real=fs.promises.readdir,spy=vi.spyOn(fs.promises,"readdir").mockImplementation((async(folder:any,...rest:any[])=>{if(String(folder)===pc)throw failing("EIO");return(real as any)(folder,...rest);}) as any);

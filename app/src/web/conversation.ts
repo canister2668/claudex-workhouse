@@ -617,7 +617,7 @@ export function firstConversationOutput(...values: Array<string | null | undefin
 type TurnCache={root:string|null;busy:boolean;entries:{events:DisplayEvent[];turn:ConversationTurn}[]};
 export function createTurnCache():TurnCache{return {root:null,busy:false,entries:[]};}
 
-export function organizeConversation(raw: AgentEvent[], request = "", busy = false, rootThreadId:string|null=null, requestTimestamp:string|null=null,cache?:TurnCache): ConversationTurn[] {
+export function organizeConversation(raw: AgentEvent[], request = "", busy = false, rootThreadId:string|null=null, requestTimestamp:string|null=null,cache?:TurnCache,unfinished=false): ConversationTurn[] {
   const rows = displayEvents(raw, request, busy, rootThreadId, requestTimestamp);
   const buckets: DisplayEvent[][] = [];
   let current: DisplayEvent[] = [];
@@ -661,7 +661,10 @@ export function organizeConversation(raw: AgentEvent[], request = "", busy = fal
       cache.entries[turnIndex]=prior;
       return prior.turn;
     }
-    const isFinal=finalAssistantOutputResolver(events,rootThreadId,!busy);
+    // The last turn was cut off, or its answer is not here yet. What it said
+    // stays readable, but is not presented as its final answer.
+    const cut=unfinished&&turnIndex===buckets.length-1;
+    const isFinal=finalAssistantOutputResolver(events,rootThreadId,!busy&&!cut);
     const rootFinalArrived=events.some(isFinal);
     const active = busy && turnIndex === buckets.length - 1 && !rootFinalArrived;
     // Child-agent messages and root commentary stay in the process collection.
@@ -702,7 +705,7 @@ export function organizeConversation(raw: AgentEvent[], request = "", busy = fal
       // neither phase nor nativeType metadata. Once turn organization has
       // selected an assistant message as the result, persist that semantic
       // decision on the display row so every provider uses the same card UI.
-      return event===finalAssistant?.event&&event.type==="message_completed"
+      return event===finalAssistant?.event&&event.type==="message_completed"&&(!cut||event===explicitFinal?.event)
         ?{...event,metadata:{...event.metadata,role:"agent",section:"result"}}
         :event;
     };

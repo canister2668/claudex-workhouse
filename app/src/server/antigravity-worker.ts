@@ -9,6 +9,7 @@ import {antigravityConversationId,antigravityStepEvent,antigravityStepKind,antig
 import {relativePathInfo,unifiedLineDiff} from "./diff.js";
 import {addAntigravityUsage,antigravityContextUsage,antigravityOutputUsage,antigravityStepUsage,antigravityUsageTotals,type AntigravityUsageTotals} from "./antigravity-usage.js";
 import {automationLevel} from "./automation-level.js";
+import {ANTIGRAVITY_MCP_DIRECTORY_ENV,antigravityManagedArguments} from "./antigravity-managed-access.js";
 import {antigravityTurnPrompt} from "./antigravity-prompt.js";
 import {delegationDeveloperInstructions,normalizeDelegationSettings} from "./delegation-settings.js";
 
@@ -35,11 +36,15 @@ const args=["--print",providerPrompt,"--output-format","stream-json"];
 // every other provider.
 let printTimeout="0";
 args.push("--print-timeout",printTimeout,"--log-file",process.platform==="win32"?"NUL":"/dev/null");
-if(model)args.push("--model",model);
+// "default" is Workhouse's word for no choice, not a model agy knows.
+if(model&&model!=="default")args.push("--model",model);
 if(effort&&effort!=="default")args.push("--effort",effort);
+// On a worker device the managed-session tools come from a folder made for this task.
+let mcpDirectory=runtimeProfile==="default"?String(process.env[ANTIGRAVITY_MCP_DIRECTORY_ENV]??""):"";
 if(mode==="resume"||mode==="fork")args.push("--conversation",sessionId);
 if(mode==="fork")args[1]=`/fork\n${providerPrompt}`;
 let allowDangerous=permissionProfile===":danger-full-access";
+args.push(...antigravityManagedArguments({directory:mcpDirectory,binary,home:String((process.platform==="win32"?process.env.USERPROFILE:process.env.HOME)??""),fullAccess:allowDangerous}));
 if(allowDangerous)args.push("--dangerously-skip-permissions");
 else args.push("--sandbox");
 

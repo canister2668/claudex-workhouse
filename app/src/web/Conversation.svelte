@@ -10,6 +10,7 @@
   import { activeBuilds, BUILD_HISTORY_VISIBLE, buildDurationLabel, buildEventSet, buildHistory, buildProgressRows } from "./build-progress";
   import HeartbeatBar from "./HeartbeatBar.svelte";
   import { presentEvent, type AgentEvent } from "./events";
+  import type { TurnBreak } from "./remote-turn";
   import { fileEventPath, finalAssistantOutputResolver, groupProcessEvents, isParallelAgentEvent, isRootThreadEvent, createTurnCache, organizeConversation, processEventSummary, restoreLatestTurnOutputUsage, type DisplayEvent, type ProcessEventGroup } from "./conversation";
   import { parallelAgentCards, parallelAgentTally, parallelAgentsActive, sortAgentsByAttention, type ParallelAgentCard } from "./parallel-agents";
   import { isMarkdownEvent, workspaceViewTarget } from "./markdown";
@@ -67,7 +68,12 @@
   // Activity the event list cannot see: worker output and workspace changes
   // reported by the server, or the task's own updatedAt (ms).
   export let lastActivityAt:number|undefined=undefined;
+  /** When the next request was sent, until the server has answered it. Everything else shown is still the turn before. */
+  export let startingAt:number|undefined=undefined;
   export let abnormalExit=false;
+  /** Set when the last turn on another computer has not really finished. */
+  export let turnBreak:TurnBreak="";
+  $: broken=busy?"":turnBreak;
   export let onstop:(()=>void)|null=null;
   export let onloadoutput:((outputRef:string)=>Promise<string|null>)|null=null;
   export let onopenfile:((file:{path:string;pathBase:"workspace"|"task-cwd";sourceTaskId?:string;workspaceId?:string;line?:number;initialEdit?:boolean;review?:boolean})=>void)|null=null;
@@ -189,7 +195,7 @@
   const eventIdentity=(event:AgentEvent|undefined)=>event?`${(event as any).eventId??""}:${(event as any).sequence??""}:${event.timestamp??""}:${event.type}:${event.content.length}:${event.content.slice(-32)}`:"";
   const eventAnchorIdentity=(event:AgentEvent|undefined)=>event?`${event.threadId??event.metadata?.threadId??""}:${event.turnId??event.metadata?.turnId??""}:${event.itemId??event.metadata?.itemId??event.eventId??event.sequence??""}:${event.type}:${event.metadata?.role??""}:${event.content.slice(0,32)}`:"";
   // One linear pass per update; every card and the reveal tracker share it.
-  $: finalOutputResolver=finalAssistantOutputResolver(events as DisplayEvent[],rootThreadId,!busy);
+  $: finalOutputResolver=finalAssistantOutputResolver(events as DisplayEvent[],rootThreadId,!busy&&!broken);
   const latestLiveWritingKey=(rows:AgentEvent[],isFinal:(event:DisplayEvent)=>boolean)=>{
     if(!busy)return"";
     const latest=[...rows].reverse().find(event=>isRootThreadEvent(event,rootThreadId)&&(event.type==="message_delta"||event.type==="message_completed")&&event.metadata?.role!=="user");
@@ -366,7 +372,7 @@
   $: markdownLinks={workspaceId,workspacePath,executionHostId,workspaces:workspaceTargets};
   $: agentMarkdownLinks={...markdownLinks,inlineImages:true};
   const turnCache=createTurnCache();
-  $: turns = restoreLatestTurnOutputUsage(organizeConversation(events, request, busy, rootThreadId, requestTimestamp,turnCache),persistedOutputUsage);
+  $: turns = restoreLatestTurnOutputUsage(organizeConversation(events, request, busy, rootThreadId, requestTimestamp,turnCache,Boolean(broken)),persistedOutputUsage);
   $: rows = turns.flatMap((turn) => [...turn.request,...turn.timeline.flatMap((block)=>block.kind==="process"?block.events:[block.event])]);
   $: processRows = turns.flatMap((turn)=>turn.process).filter((event)=>!isParallelAgentEvent(event)&&isRootThreadEvent(event,rootThreadId));
   $: builds=buildProgressRows(processRows);
@@ -399,8 +405,8 @@
   $: agentName = providerDisplayName(events.find((event) => event.provider)?.provider ?? provider);
   // Compute the indicator label once per update (not per render); bottom-stick
   // is already handled by afterUpdate below, so no extra rAF loop here.
-  $: busyText = busy ? busyLabel(rows) : "";
-  $: progressStartedAt=activeTurnStartedAt(events,requestTimestamp);
+  $: busyText = startingAt ? $t("followup.sendingShort") : busy ? busyLabel(rows) : "";
+  $: progressStartedAt=startingAt??activeTurnStartedAt(events,requestTimestamp);
   let quiet=false;
   // Long silences get an explicit notice instead of a vague delay badge. The
   // reader decides: keep waiting (snoozes one threshold) or stop. Nothing is
@@ -409,8 +415,10 @@
   $: activityClock=busy?clock:stoppedClock;
   $: activityNow=busy?$activityClock:0;
   $: combinedActivityAt=latestActivityMs(lastEventMs(events),lastActivityAt);
-  $: stalled=stallNoticeVisible({busy,now:activityNow,lastActivityMs:combinedActivityAt,thresholdMs:stallMinutes*60_000,snoozedUntil:stallSnoozedUntil});
-  $: stallAge=stalled&&combinedActivityAt?activityAgeLabel(activityNow-combinedActivityAt):null;
+  // A turn without any activity yet is as old as its start, not as the turn before it.
+  $: silentSince=startingAt?undefined:latestActivityMs(combinedActivityAt,progressStartedAt);
+  $: stalled=stallNoticeVisible({busy,now:activityNow,lastActivityMs:silentSince,thresholdMs:stallMinutes*60_000,snoozedUntil:stallSnoozedUntil});
+  $: stallAge=stalled&&silentSince?activityAgeLabel(activityNow-silentSince):null;
   function keepWaiting(){stallSnoozedUntil=Date.now()+stallMinutes*60_000;}
   function changeStallMinutes(event:Event){stallMinutes=saveStallMinutes(Number((event.currentTarget as HTMLSelectElement).value));stallSnoozedUntil=0;}
   $: completionEvidence=[
@@ -912,13 +920,13 @@
   </div>
 {/if}
 </div>
-{#if processRows.length||busy||abnormalExit}
-  <section class="work-status-drawer" bind:this={statusDrawer} class:open={statusPanelOpen} class:delayed={busy&&(liveMode==="Delayed"||stalled)} class:abnormal={abnormalExit&&!busy}>
+{#if processRows.length||busy||abnormalExit||broken}
+  <section class="work-status-drawer" bind:this={statusDrawer} class:open={statusPanelOpen} class:delayed={busy&&!startingAt&&(liveMode==="Delayed"||stalled)} class:abnormal={(abnormalExit||broken==="interrupted")&&!busy}>
     <div class="work-status-head">
     <button type="button" class="work-status-badge" aria-expanded={statusPanelOpen} onclick={()=>{restoreStatusPanelAtBottom=false;statusPanelOpen=!statusPanelOpen}}>
-      <span class="process-state" class:running={busy}>{#if busy}<i class="process-pulse"></i>{:else if taskFailed||abnormalExit}<CircleAlert size={14}/>{:else}<Check size={14}/>{/if}</span>
-      <span class="work-status-copy"><strong>{busy?busyText:abnormalExit?$t("activity.abnormalExit"):taskFailed?$t("task.status.failed"):$t("conversation.workFinished")}</strong>{#if !busy&&abnormalExit}<small>{$t("activity.abnormalExitDetail")}</small>{:else if !busy&&completionEvidence}<small>{completionEvidence}</small>{/if}</span>
-      <ProgressClock {busy} {statusVisibility} {progressStartedAt} {liveMode} {quotaTone} {quotaBadge} lastActivityAt={combinedActivityAt} bind:quiet/>
+      <span class="process-state" class:running={busy}>{#if busy}<i class="process-pulse"></i>{:else if taskFailed||abnormalExit||broken}<CircleAlert size={14}/>{:else}<Check size={14}/>{/if}</span>
+      <span class="work-status-copy"><strong>{busy?busyText:broken?$t(`turnBreak.${broken}`):abnormalExit?$t("activity.abnormalExit"):taskFailed?$t("task.status.failed"):$t("conversation.workFinished")}</strong>{#if broken}<small>{$t(`turnBreak.${broken}Detail`)}</small>{:else if !busy&&abnormalExit}<small>{$t("activity.abnormalExitDetail")}</small>{:else if !busy&&completionEvidence}<small>{completionEvidence}</small>{/if}</span>
+      <ProgressClock {busy} {statusVisibility} {progressStartedAt} {liveMode} {quotaTone} {quotaBadge} lastActivityAt={combinedActivityAt} starting={Boolean(startingAt)} bind:quiet/>
       {#if busy&&quotaPercent!==null}<span class="live-quota {quotaTone}" title={quotaBadge}>{$t("polishDetail.quota",{value:Math.round(quotaPercent)})}</span>{/if}
       <span class="live-details">{$t("polishDetail.details")}</span><ChevronDown size={14}/>
     </button>
@@ -934,7 +942,7 @@
     {/if}
     {#if statusPanelOpen}
       <div class="work-status-panel">
-        <code>{busy?(statusVisibility.summary||busyText):taskFailed?$t("task.status.failed"):$t("conversation.workComplete")}</code>
+        <code>{busy?(startingAt?busyText:statusVisibility.summary||busyText):broken?$t(`turnBreak.${broken}`):taskFailed?$t("task.status.failed"):$t("conversation.workComplete")}</code>
         {#each runningBuilds as build (build.id)}<BuildProgressCard {build}/>{/each}
         {#if finishedBuilds.length}
           <ul class="build-history">

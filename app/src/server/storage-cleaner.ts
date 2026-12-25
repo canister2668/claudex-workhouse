@@ -248,7 +248,17 @@ export function runCleaner(request:CleanerRequest):CleanerReport{
   }finally{release();}
 }
 
-if(process.argv[1]&&fs.existsSync(process.argv[1])&&fs.realpathSync(process.argv[1])===fs.realpathSync(fileURLToPath(import.meta.url))){
+/**
+ * True when this file was started as its own child process. A packaged Worker is
+ * bundled into one file, where every module sees the path of the bundle as its
+ * own, so the path alone would also match an ordinary Worker command.
+ */
+export function startedAsChild(moduleUrl:string,flag:string):boolean{
+  return process.argv[2]===flag&&Boolean(process.argv[1])&&fs.existsSync(process.argv[1]!)&&fs.realpathSync(process.argv[1]!)===fs.realpathSync(fileURLToPath(moduleUrl));
+}
+
+export const STORAGE_CLEANER_FLAG="--storage-cleaner-child";
+if(startedAsChild(import.meta.url,STORAGE_CLEANER_FLAG)){
   try{os.setPriority(0,19);}catch{/* keep the normal priority */}
   process.stdout.write(JSON.stringify(runCleaner(JSON.parse(fs.readFileSync(0,"utf8")) as CleanerRequest)));
 }

@@ -184,12 +184,16 @@ async function settleUncertainWrite(key:string,cause:unknown){
     if(outcome.response!==undefined&&outcome.response!==null)return outcome.response;
     throw Object.assign(new Error(translated("error.REQUEST_DELIVERED")),{code:"REQUEST_DELIVERED",...context});
   }
+  throw Object.assign(outcomeFailure(outcome),context);
+}
+/** The error of a write that is known, or has to be assumed, not to have worked. */
+export function outcomeFailure(outcome:Exclude<RequestOutcome,{state:"completed"}>){
   if(outcome.state==="failed"){
     const details=outcome.error,fallback=typeof details.error==="string"?details.error:`HTTP ${outcome.statusCode}`;
-    throw Object.assign(new Error(translatedFailure(details.code,fallback,details.errorParams)),{...context,code:typeof details.code==="string"?details.code:"REQUEST_FAILED",status:outcome.statusCode,details});
+    return Object.assign(new Error(translatedFailure(details.code,fallback,details.errorParams)),{code:typeof details.code==="string"?details.code:"REQUEST_FAILED",status:outcome.statusCode,details});
   }
   const code=outcome.state==="missing"?"REQUEST_NOT_DELIVERED":"REQUEST_OUTCOME_UNKNOWN";
-  throw Object.assign(new Error(translated(`error.${code}`)),{code,status:0,...context});
+  return Object.assign(new Error(translated(`error.${code}`)),{code,status:0});
 }
 
 const LIMIT_RETRIES=2,LIMIT_RETRY_MAX_MS=10_000;

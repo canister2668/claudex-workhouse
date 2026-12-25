@@ -15,6 +15,7 @@ import { resolveManagedModel, type ManagedModelCatalog } from "./managed-provide
 import type { CollaborationOrchestrator } from "./collaboration/orchestrator.js";
 import type { ActiveSourceSnapshot } from "./collaboration/orchestrator.js";
 import { ProviderResultAdapter } from "./collaboration/provider-result.js";
+import { answerManagedRequest, remoteManagedSource } from "./managed-provider-remote.js";
 import { isLoopbackAddress } from "./security/auth.js";
 import type { CollaborationParticipant, CollaborationRun, CollaborationSession, DeckTask, ProviderId } from "./types.js";
 import {ManagedScheduleStore,parseScheduleReference,scheduleReference,validateStartAt,type ManagedSchedule,type ManagedScheduleInput} from "./managed-provider-schedule.js";
@@ -43,6 +44,9 @@ type RefreshTask=(task:DeckTask)=>Promise<DeckTask>;
 type ResumeTask=(task:DeckTask,prompt:string)=>Promise<DeckTask>;
 type ProviderExecutionGate=(provider:ProviderId,model?:string|null)=>Promise<void>;
 
+/** Refuses, with the reason, a provider the source task's own computer cannot run. */
+type HostProviderGate=(source:DeckTask,provider:ProviderId)=>Promise<void>;
+
 export class ManagedProviderBridge{
   private owner=crypto.randomUUID();
   private results=new ProviderResultAdapter();
@@ -50,7 +54,9 @@ export class ManagedProviderBridge{
   private scheduleTimer:NodeJS.Timeout|null=null;
   private scheduleTick:Promise<void>|null=null;
   private get schedules(){return this.scheduleStore??=new ManagedScheduleStore(this.db);}
-  constructor(private db:DeckDatabase,private collaboration:CollaborationOrchestrator,private refreshTask:RefreshTask,private resumeTask:ResumeTask,private beforeProviderExecution:ProviderExecutionGate=async()=>{},private modelCatalog?:()=>Promise<ManagedModelCatalog>){}
+  constructor(private db:DeckDatabase,private collaboration:CollaborationOrchestrator,private refreshTask:RefreshTask,private resumeTask:ResumeTask,private beforeProviderExecution:ProviderExecutionGate=async()=>{},private modelCatalog?:()=>Promise<ManagedModelCatalog>,private hostGate:HostProviderGate=async()=>{}){}
+
+  remoteSource(hostId:string,taskId:string,level:AutomationLevel){return remoteManagedSource(this.db,hostId,taskId,level);}
 
   async models(input:{provider:ProviderId;model?:string}){
     if(!this.modelCatalog)throw new Error("Managed model catalog is unavailable; no model was selected.");
@@ -173,6 +179,7 @@ export class ManagedProviderBridge{
     if(catalog&&!input.model)requireEnabledModels(catalog.settings,[{provider:input.provider,model:requested}]);
     const model=requested&&requested!=="default"&&catalog?resolveManagedModel(catalog.settings,input.provider,requested):requested;
     await this.beforeProviderExecution(input.provider,model);
+    await this.hostGate(source,input.provider);
     if(input.startAt!==undefined)return this.schedule(source,input,settings,model);
     return this.idempotent(source,"create",input.idempotencyKey,input,async()=>{
       if(settings[input.provider].launchMode!=="managed")throw Object.assign(new Error(`${input.provider} delegation is configured for direct execution, not Claudex Workhouse managed execution.`),{statusCode:409,code:"MANAGED_DELEGATION_DISABLED"});
@@ -186,11 +193,17 @@ export class ManagedProviderBridge{
       const sourceSnapshot=this.resolveSourceSnapshot(source,input),detail=await this.collaboration.createAssist({sourceTask:source,targetProvider:input.provider,executionHostId:source.executionHostId!,workspaceId:source.workspaceId!,title:input.title?.trim()||`${source.title} · ${input.provider} managed task`,prompt:input.prompt,sourceSnapshot,targetAutomationLevel,preserveRequestPaths:true,timeoutMs:2*60*60_000,model,reasoningEffort:input.reasoningEffort===undefined?selected.reasoningEffort:input.reasoningEffort,serviceTier:input.serviceTier===undefined?("serviceTier" in selected?selected.serviceTier:null):input.serviceTier});
       const collaborationId=(detail.session as CollaborationSession).id,deadline=Date.now()+20_000;
       let snapshot:ManagedProviderSnapshot|null=null;
-      do{snapshot=await this.collaborationSnapshot(source,collaborationId);if(snapshot&&(snapshot.threadId||TERMINAL.has(snapshot.status)))break;await delay(250);}while(Date.now()<deadline);
+      do{snapshot=await this.collaborationSnapshot(source,collaborationId);if(snapshot&&(snapshot.threadId||TERMINAL.has(snapshot.status)))break;if(!snapshot)await this.assertStarting(collaborationId);await delay(250);}while(Date.now()<deadline);
       if(!snapshot)throw Object.assign(new Error("Claudex Workhouse created the managed Assist but the provider task has not been assigned yet."),{statusCode:503,code:"PROVIDER_START_PENDING",collaborationId});
       await this.db.appendAudit({createdAt:new Date().toISOString(),actor:`agent-task:${source.id}`,action:"managed-provider-create",provider:snapshot.provider,taskId:snapshot.taskId,projectId:source.projectId,hostId:source.executionHostId,workspaceId:source.workspaceId,outcome:"success",detail:`source=${source.id};collaboration=${collaborationId};automation=${targetAutomationLevel};permission=${permissionForAutomation(snapshot.provider,targetAutomationLevel)}`});
       return snapshot;
     });
+  }
+
+  /** A start the host refused leaves no task to look at, so its reason is passed on instead of a pending answer. */
+  private async assertStarting(collaborationId:string){
+    const failed=(await this.db.listCollaborationRuns(collaborationId) as CollaborationRun[]).find(item=>item.status==="failed"&&!item.providerTaskId);
+    if(failed)throw Object.assign(new Error(`The managed session could not start on this host (${failed.errorCategory??"provider-failed"}). No other provider or model was used.`),{statusCode:409,code:failed.errorCategory??"PROVIDER_START_FAILED",collaborationId});
   }
 
   // Deferred start: validated now, persisted, and launched by the scheduler at
@@ -303,6 +316,7 @@ export class ManagedProviderBridge{
   async resume(source:DeckTask,input:{taskId:string;prompt:string;idempotencyKey:string}){
     const gatedTask=await this.linkedTask(source,input.taskId,false);
     await this.beforeProviderExecution(gatedTask.provider,gatedTask.requestedModel);
+    await this.hostGate(source,gatedTask.provider);
     return this.idempotent(source,`resume:${input.taskId}`,input.idempotencyKey,input,async()=>{
       const linkedPrevious=await this.linkedTask(source,input.taskId),level=automationLevel(source.metadata?.automationLevel,source.permissionProfile);
       assertAutomationSupported(linkedPrevious.provider,level);
@@ -353,8 +367,34 @@ function textResult(value:unknown){return{content:[{type:"text" as const,text:JS
 
 export const workspaceInstructionsUpdateToolSchema={markdown:z.string().max(32_768),expectedRevision:z.number().int().min(0),idempotencyKey:z.string().uuid()};
 
-export function registerManagedProviderMcp(app:FastifyInstance,bridge:ManagedProviderBridge,extension?:unknown,dataRoot?:string){
+/** The managed-session tools for one source task. The HTTP endpoint and the PC relay offer the same set. */
+function registerManagedTools(server:McpServer,bridge:ManagedProviderBridge,source:DeckTask,dataRoot?:string){
   const createSchema={provider:providerSchema.describe("Managed target provider. A new task is created even when it matches the source provider."),prompt:z.string().trim().min(1).max(20_000),title:z.string().trim().min(1).max(100).optional(),sourceContent:z.string().trim().min(1).max(20_000).optional(),automationLevel:z.enum(["full","auto","confirm","read"]).optional().describe("Access mode for the managed target. Omit to inherit this source task's effective mode. Any level at or below the source's authority may be selected; a higher one is refused."),model:z.string().trim().min(1).max(120).nullable().optional(),reasoningEffort:z.string().trim().min(1).max(30).nullable().optional(),serviceTier:z.enum(["priority"]).nullable().optional(),startAt:z.string().datetime({offset:true}).optional().describe("Optional deferred start (ISO 8601 with offset, 1 minute to 7 days ahead), e.g. just after a provider quota window resets. The schedule is persistent across restarts and returns a schedule:<id> reference usable with get/wait/cancel; at startAt Claudex Workhouse launches it as an ordinary managed task. Omit to start now."),idempotencyKey:z.string().uuid()};
+  server.tool("managed_provider_models","Read the owner's enabled model catalog and configured delegation default for a provider. Call before specifying a model; optionally resolve an exact ID, display name, or unambiguous Claude family/version without guessing. This does not probe provider authentication, change settings, or create a task.",{provider:providerSchema,model:z.string().trim().min(1).max(120).optional()},{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.models(input)));
+  if(dataRoot)server.tool("request_user_input_async","Show the user a choice card or a free-text question in this session. Available for every provider. Continue independent work after calling; the submitted answer is queued as the next user message. Do not wait indefinitely inside the current turn for a queued answer. A selected option is not automatically submitted. Reuse the idempotency key if retrying the same question.",{questions:z.array(z.object({title:z.string().trim().min(1).max(1000),options:z.array(z.string().trim().min(1).max(120)).max(12).optional()})).min(1).max(3),idempotencyKey:z.string().uuid()},{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>{
+    const card=persistAsyncUserInput(dataRoot,source,{id:input.idempotencyKey,questions:input.questions});
+    return textResult({accepted:true,requestId:card.id,delivery:"next-user-message"});
+  });
+  server.tool("managed_provider_task_create","Create a separately visible, persistent Claudex Workhouse-managed session for the explicitly named target provider and model. Set automationLevel to choose the target's access mode: read for analysis or review, full/auto for implementation. Omit it and the target inherits this source task's effective mode, including full-auto when active here; a level above this source task's own authority is refused. Several managed sessions may run against the same workspace at once, including several writers, so an existing writer never blocks creation. Its execution deadline is managed independently by Claudex Workhouse; use get/wait to observe it without shortening that deadline.",createSchema,{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.create(source,input)));
+  server.tool("managed_provider_task_get","Get a Claudex Workhouse-owned provider task in the current execution host and Workspace. The reference may be a Workhouse task ID, provider job ID, provider thread ID, or a schedule:<id> reference from a scheduled create.",{taskId:z.string().min(3).max(200)},{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.get(source,input)));
+  server.tool("managed_provider_task_wait","Observe a Claudex Workhouse-owned provider task in the current execution host and Workspace for up to two minutes. A running result only means this observation ended; it does not stop, fail, or shorten the persistent task.",{taskId:z.string().min(3).max(200),timeoutMs:z.number().int().min(1000).max(120_000).optional()},{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.wait(source,input)));
+  server.tool("managed_provider_task_schedule_list","List managed tasks scheduled with startAt in the current execution host and Workspace, soonest first. Each entry shows the schedule reference, startAt, schedule status, and the launched task once started.",{includeFinished:z.boolean().optional()},{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.listSchedules(source,input)));
+  server.tool("managed_provider_task_schedule_cancel","Cancel a managed task that was scheduled with startAt and has not started yet. Started tasks are unaffected.",{scheduleId:z.string().min(3).max(200)},{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.cancelSchedule(source,input)));
+  server.tool("managed_provider_task_resume","Send a follow-up in the confirmed managed provider thread and keep the new turn under Claudex Workhouse ownership.",{taskId:z.string().min(3).max(200),prompt:z.string().trim().min(1).max(20_000),idempotencyKey:z.string().uuid()},{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.resume(source,input)));
+  server.tool("workspace_instructions_read","Read the managed Markdown settings for the workspace assigned to the current task; the target workspace is fixed and cannot be selected. Activation, sources, and completion policy remain owner-only. Updates apply to the next task, while the current session snapshot remains unchanged.",{}, {readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},async()=>textResult(await bridge.readInstructions(source)));
+  server.tool("workspace_instructions_update","Update only the managed Markdown for the workspace assigned to the current task; the target workspace is fixed and cannot be selected. Activation, sources, completion policy, and agent edit permission remain owner-only. The change applies to the next task, while the current session snapshot remains unchanged.",workspaceInstructionsUpdateToolSchema,{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.updateInstructions(source,input)));
+}
+
+/** Handles a request a Worker passed on for a task on its computer. */
+export function managedProviderRemoteHandler(bridge:ManagedProviderBridge,dataRoot?:string,more?:(server:McpServer,source:DeckTask)=>void){
+  return async(hostId:string,taskId:string,level:AutomationLevel,body:Record<string,unknown>)=>{
+    const source=await bridge.remoteSource(hostId,taskId,level),server=new McpServer({name:"claudex-workhouse-managed-provider",version:"1.0.0"});
+    registerManagedTools(server,bridge,source,dataRoot);more?.(server,source);
+    return answerManagedRequest(server,body);
+  };
+}
+
+export function registerManagedProviderMcp(app:FastifyInstance,bridge:ManagedProviderBridge,extension?:unknown,dataRoot?:string){
   // Test doubles may stand in for the bridge without a scheduler.
   if(typeof bridge.startScheduler==="function"){bridge.startScheduler();app.addHook("onClose",async()=>{await bridge.stopScheduler();});registerManagedScheduleRoutes(app,bridge);}
   const assertLocal=(ip:string|undefined,headers:Record<string,unknown>)=>{if(headers["cf-ray"]||!isLoopbackAddress(ip))throw Object.assign(new Error("The managed provider MCP endpoint is local-only."),{statusCode:403});};
@@ -365,21 +405,7 @@ export function registerManagedProviderMcp(app:FastifyInstance,bridge:ManagedPro
     const source=await bridge.authenticate(typeof taskHeader==="string"?taskHeader:undefined,token);
     const server=new McpServer({name:"claudex-workhouse-managed-provider",version:"1.0.0"});
     let extensionOnly=false;
-    if(!extensionOnly){
-    server.tool("managed_provider_models","Read the owner's enabled model catalog and configured delegation default for a provider. Call before specifying a model; optionally resolve an exact ID, display name, or unambiguous Claude family/version without guessing. This does not probe provider authentication, change settings, or create a task.",{provider:providerSchema,model:z.string().trim().min(1).max(120).optional()},{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.models(input)));
-    if(dataRoot)server.tool("request_user_input_async","Show the user a choice card or a free-text question in this session. Available for every provider. Continue independent work after calling; the submitted answer is queued as the next user message. Do not wait indefinitely inside the current turn for a queued answer. A selected option is not automatically submitted. Reuse the idempotency key if retrying the same question.",{questions:z.array(z.object({title:z.string().trim().min(1).max(1000),options:z.array(z.string().trim().min(1).max(120)).max(12).optional()})).min(1).max(3),idempotencyKey:z.string().uuid()},{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>{
-      const card=persistAsyncUserInput(dataRoot,source,{id:input.idempotencyKey,questions:input.questions});
-      return textResult({accepted:true,requestId:card.id,delivery:"next-user-message"});
-    });
-    server.tool("managed_provider_task_create","Create a separately visible, persistent Claudex Workhouse-managed session for the explicitly named target provider and model. Set automationLevel to choose the target's access mode: read for analysis or review, full/auto for implementation. Omit it and the target inherits this source task's effective mode, including full-auto when active here; a level above this source task's own authority is refused. Several managed sessions may run against the same workspace at once, including several writers, so an existing writer never blocks creation. Its execution deadline is managed independently by Claudex Workhouse; use get/wait to observe it without shortening that deadline.",createSchema,{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.create(source,input)));
-    server.tool("managed_provider_task_get","Get a Claudex Workhouse-owned provider task in the current execution host and Workspace. The reference may be a Workhouse task ID, provider job ID, provider thread ID, or a schedule:<id> reference from a scheduled create.",{taskId:z.string().min(3).max(200)},{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.get(source,input)));
-    server.tool("managed_provider_task_wait","Observe a Claudex Workhouse-owned provider task in the current execution host and Workspace for up to two minutes. A running result only means this observation ended; it does not stop, fail, or shorten the persistent task.",{taskId:z.string().min(3).max(200),timeoutMs:z.number().int().min(1000).max(120_000).optional()},{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.wait(source,input)));
-    server.tool("managed_provider_task_schedule_list","List managed tasks scheduled with startAt in the current execution host and Workspace, soonest first. Each entry shows the schedule reference, startAt, schedule status, and the launched task once started.",{includeFinished:z.boolean().optional()},{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.listSchedules(source,input)));
-    server.tool("managed_provider_task_schedule_cancel","Cancel a managed task that was scheduled with startAt and has not started yet. Started tasks are unaffected.",{scheduleId:z.string().min(3).max(200)},{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.cancelSchedule(source,input)));
-    server.tool("managed_provider_task_resume","Send a follow-up in the confirmed managed provider thread and keep the new turn under Claudex Workhouse ownership.",{taskId:z.string().min(3).max(200),prompt:z.string().trim().min(1).max(20_000),idempotencyKey:z.string().uuid()},{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.resume(source,input)));
-    server.tool("workspace_instructions_read","Read the managed Markdown settings for the workspace assigned to the current task; the target workspace is fixed and cannot be selected. Activation, sources, and completion policy remain owner-only. Updates apply to the next task, while the current session snapshot remains unchanged.",{}, {readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},async()=>textResult(await bridge.readInstructions(source)));
-    server.tool("workspace_instructions_update","Update only the managed Markdown for the workspace assigned to the current task; the target workspace is fixed and cannot be selected. Activation, sources, completion policy, and agent edit permission remain owner-only. The change applies to the next task, while the current session snapshot remains unchanged.",workspaceInstructionsUpdateToolSchema,{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},async input=>textResult(await bridge.updateInstructions(source,input)));
-    }
+    if(!extensionOnly)registerManagedTools(server,bridge,source,dataRoot);
     const transport=new StreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});await server.connect(transport);reply.hijack();await transport.handleRequest(request.raw,reply.raw,request.body);reply.raw.on("close",()=>{void transport.close();void server.close();});
   };
   const routeOptions={config:{rateLimit:{max:30,timeWindow:"1 minute"}}};

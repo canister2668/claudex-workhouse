@@ -1,11 +1,15 @@
 import crypto from "node:crypto";
+import path from "node:path";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
+import { realPlace } from "./container-mounts.js";
 import type { DeckDatabase } from "./db/client.js";
 import { DeviceRuns, deviceRunView, normalizeDeviceRunState, RunError, type DeviceRun, type RunCode, type RunPlace, type SessionMove, type StartProbe } from "./device-runs.js";
 import { LOCAL_HOST_ID } from "./host-workspaces.js";
 import { EARLIER_CLOSE, EARLIER_OPEN } from "./moved-prompt.js";
 import { earlierContext, earlierLines, EarlierConversations, joinConversation, WINDOWS_PROMPT_BYTES, type EarlierConversation } from "./moved-conversation.js";
+import { heldPlaces } from "./folder-hold.js";
+import { suggestFolder } from "./folder-suggest.js";
 import { PcFolders, type PcLink } from "./pc-folders.js";
 import { runOnPcReason, type RunOnPcStatus } from "./run-on-pc-rules.js";
 import type { AgentEvent, DeckTask, ProviderId } from "./types.js";
@@ -17,7 +21,19 @@ const START_TIMEOUT_MS=60_000,COME_UP_MS=45_000;
 
 /** Refusals of the folder service, as the reason a run stops with. */
 const RUN_CODES:Record<string,RunCode>={FOLDER_SERVER_BUSY:"SOURCE_BUSY",FOLDER_ON_PC:"SOURCE_BUSY",SPACE_TAKEN:"SPACE_TAKEN",FOLDER_GONE:"FOLDER_GONE",FOLDER_LIVE:"FOLDER_LIVE",FOLDER_CONTAINER:"FOLDER_CONTAINER",FOLDER_DOCKER_DENIED:"FOLDER_DOCKER_DENIED",FOLDER_DOCKER_UNKNOWN:"FOLDER_DOCKER_UNKNOWN",FOLDER_NOT_ALLOWED:"FOLDER_NOT_ALLOWED"};
+const megabytes=(bytes:number)=>bytes<1024*1024?`${Math.max(1,Math.round(bytes/1024))} KB`:`${Math.round(bytes/1024/1024).toLocaleString("en")} MB`;
 const copyNote=(left:string[])=>`The working folder on this computer is a copy of a folder on the server; changed files go back to the server after every turn. The copy has no .git folder, no build results and no secret files${left.length?` (left out: ${left.slice(0,20).join(", ")})`:""}. Do not create a repository or replacements for the secret files here; commits are made on the server.`;
+/** Names, sizes and tools, so a missing file is not taken for one that does not exist. */
+export function heldNote(held:Array<{path:string;size:number}>){
+  if(!held.length)return"";
+  const{places,more}=heldPlaces(held),bytes=held.reduce((sum,item)=>sum+item.size,0);
+  return`Large files stayed on the server for now: ${held.length} files, ${megabytes(bytes)}. They lie in: ${places.map(item=>`${JSON.stringify(item.folder)} (${item.files}, ${megabytes(item.bytes)})`).join(", ")}${more?` and ${more} more folders`:""}. They exist, so do not recreate or replace them. The tools pc_left_out_files_list and pc_left_out_files_fetch show them and bring the ones you need.`;
+}
+export function programsNote(value:unknown){
+  const names=(list:unknown)=>Array.isArray(list)?list.filter((item):item is string=>typeof item==="string").map(item=>item.slice(0,40)).slice(0,40):[],programs=value as{present?:unknown;missing?:unknown}|null,missing=names(programs?.missing),present=names(programs?.present);
+  if(!missing.length&&!present.length)return"";
+  return`Programs on this computer: ${present.join(", ")||"none of the usual ones"}.${missing.length?` Not found: ${missing.join(", ")}.`:""} Never install anything with sudo or as administrator by yourself; if the work needs that, name the program and the command, and leave it to the user.`;
+}
 /** Joins the text of the earlier conversation to the opening of the new session. */
 export type SessionOpening={earlier?:(otherBytes:number)=>string;metadata:Record<string,unknown>;adopt?:unknown};
 
@@ -45,6 +61,8 @@ export type RunOnPcDependencies={
   pumpQueue():void;
   changed():void;
   conversationDirectory:string;
+  /** Files a session has changed so far, relative to the folder it works in. */
+  changedFiles?(task:DeckTask):string[];
   warn(error:unknown,message:string):void;
 };
 
@@ -81,8 +99,8 @@ export async function createRunOnPc(deps:RunOnPcDependencies){
     start:async(run,adopt)=>{
       let truncated=false;
       const workspace=await db.getWorkspace(run.to.workspaceId);if(!workspace||workspace.archivedAt)throw new RunError("FOLDER_GONE");
-      const link=linkOf(run),toDevice=run.to.hostId===link.hostId,note=toDevice?copyNote(run.excluded):null,source=run.sourceTaskId?await db.getTask(run.sourceTaskId):null;
-      const opening:SessionOpening={metadata:{},adopt,...(note?{earlier:()=>`${EARLIER_OPEN} — none, this is a new session]\n${note}\n${EARLIER_CLOSE}`}:{})};
+      const link=linkOf(run),toDevice=run.to.hostId===link.hostId,note=toDevice?await placeNote(link,run.excluded):null,source=run.sourceTaskId?await db.getTask(run.sourceTaskId):null;
+      const opening:SessionOpening={metadata:{},adopt,...(note?{earlier:()=>newSession(note)}:{})};
       let body:Record<string,unknown>={...run.body};
       if(run.kind==="move"){
         if(!source)throw new RunError("START_FAILED");
@@ -158,6 +176,13 @@ export async function createRunOnPc(deps:RunOnPcDependencies){
     }
   },state);
 
+  /** What a task on the PC has to know before it begins. */
+  async function placeNote(link:PcLink|null,excluded:string[]=link?.secrets??[]){
+    const hostId=link?.hostId??deps.deviceHostId(),capabilities=hostId?await workerHub.request(hostId,"host.capabilities.read",{},undefined,10_000).catch(()=>null) as any:null;
+    const reads=link&&Array.isArray(capabilities?.commands)&&capabilities.commands.includes("workspace.sync.reference")?"Files elsewhere in the same workspace can be read with pc_workspace_files_list and pc_workspace_file_get.":"";
+    return[link?copyNote(excluded):"",link?heldNote(folders.held(link)):"",reads,programsNote(capabilities?.programs)].filter(Boolean).join("\n");
+  }
+  const newSession=(note:string)=>`${EARLIER_OPEN} — none, this is a new session]\n${note}\n${EARLIER_CLOSE}`;
   async function status():Promise<RunOnPcStatus>{
     const hostId=deps.deviceHostId(),host=hostId?await db.getHost(hostId):null;
     if(!hostId||!host||(host as any).disabledAt||(host as any).revokedAt)return{device:null,folders:[]};
@@ -184,8 +209,21 @@ export async function createRunOnPc(deps:RunOnPcDependencies){
   }
   async function movedTask(task:DeckTask){return runs.movedTo(task.provider,task.threadId);}
 
+  /** Which folder the switch should offer. Nothing is chosen when that is not clear. */
+  async function suggest(workspaceId:string,prompt:string,task:DeckTask|null){
+    const workspace=await db.getWorkspace(workspaceId);if(!workspace||workspace.archivedAt||workspace.hostId!==LOCAL_HOST_ID)throw Object.assign(new Error("Choose the workspace on the server first."),{statusCode:409,code:"RUN_ON_PC_ONDEVICE"});
+    const{real:root}=await folders.workspaceRoot(workspaceId),links=folders.links().filter(item=>item.serverWorkspaceId===workspaceId&&item.lastSyncedAt).sort((left,right)=>right.lastSyncedAt!.localeCompare(left.lastSyncedAt!));
+    const turns=task?.threadId?await db.listThreadTasks(task.provider,task.threadId).catch(()=>[task]):task?[task]:[],files=[...new Set(turns.filter(item=>item.workspaceId===workspaceId).flatMap(item=>(deps.changedFiles?.(item)??[]).map(file=>path.relative(root,path.resolve(item.cwd?realPlace(item.cwd):root,file)).split(path.sep).join("/"))))];
+    const value=await suggestFolder({root,files,prompt,chosen:links.map(item=>item.path),recent:links.map(item=>item.path)}),allowed:typeof value.candidates=[];
+    for(const item of value.candidates)if(await folders.serverFolder(workspaceId,item.folder).then(()=>true,()=>false))allowed.push(item);
+    // The folder that fits but may not travel is no reason to take another one.
+    return{folder:value.folder!==null&&allowed.some(item=>item.folder===value.folder)?value.folder:null,candidates:allowed};
+  }
+
   const service={
-    runs,view,status,
+    runs,view,status,suggest,
+    /** For a session that is started in a folder of the PC directly. */
+    async openingNote(workspaceId:string){const note=await placeNote(folders.onDevice(workspaceId));return note?newSession(note):null;},
     holds:(task:Pick<DeckTask,"provider"|"threadId">)=>runs.holds(task.provider,task.threadId),
     hidden:(task:{provider:string;threadId?:string|null})=>runs.movedTo(task.provider,task.threadId)!==null,
     movedTo:(task:Pick<DeckTask,"provider"|"threadId">)=>runs.movedTo(task.provider,task.threadId),
@@ -245,6 +283,10 @@ export async function createRunOnPc(deps:RunOnPcDependencies){
     app.post("/api/run-on-pc/preview",{config:{rateLimit:{max:60,timeWindow:"1 minute"}}},async request=>{
       const body=z.object({workspaceId:z.string().min(1).max(100),folder:folderSchema}).strict().parse(request.body);return folders.preview(body.workspaceId,body.folder);
     });
+    app.post("/api/run-on-pc/suggest",{config:{rateLimit:{max:120,timeWindow:"1 minute"}}},async request=>{
+      const body=z.object({workspaceId:z.string().min(1).max(100),prompt:z.string().max(20_000).default(""),task:z.object({provider:z.string().min(1).max(40),taskId:z.string().min(1).max(200)}).strict().nullable().default(null)}).strict().parse(request.body);
+      return suggest(body.workspaceId,body.prompt,body.task?(await tools.taskFromParams(body.task)).task:null);
+    });
     app.post("/api/run-on-pc/general",async request=>{
       const body=z.object({name:z.string().trim().min(1).max(60)}).strict().parse(request.body);
       return tools.idempotent(request,"run-on-pc-general",body,async()=>{const workspace=await folders.general(body.name);await audit(request,"pc-workspace-create",`workspace=${workspace.id}`);return{workspace};});
@@ -259,11 +301,11 @@ export async function createRunOnPc(deps:RunOnPcDependencies){
       });
     });
     app.post("/api/run-on-pc/folders/:linkId/:action",async request=>{
-      const linkId=linkParams(request),{action}=z.object({action:z.enum(["release","sync","undo","forget"])}).parse(request.params),body=z.object({runId:z.string().max(40).optional()}).strict().parse(request.body??{});
+      const linkId=linkParams(request),{action}=z.object({action:z.enum(["release","sync","undo","forget","whole"])}).parse(request.params),body=z.object({runId:z.string().max(40).optional()}).strict().parse(request.body??{});
       return tools.idempotent(request,`run-on-pc-${action}:${linkId}`,body,async()=>{
         const busy=runs.moving(linkId);if(busy)throw Object.assign(new Error("A session is being moved in this folder."),{statusCode:409,code:"FOLDER_BUSY"});
         const result=action==="undo"?await folders.undo(linkId,z.string().parse(body.runId)):null;
-        if(action==="release")await folders.release(linkId);else if(action==="sync")await folders.syncNow(linkId);else if(action==="forget")await folders.forget(linkId);
+        if(action==="release")await folders.release(linkId);else if(action==="sync")await folders.syncNow(linkId);else if(action==="forget")await folders.forget(linkId);else if(action==="whole")await folders.sendWhole(linkId);
         await audit(request,`pc-folder-${action}`,`link=${linkId}${result?`;restored=${result.restored};left=${result.left.length}`:""}`);
         return{folders:folders.view(),...(result?{undo:result}:{})};
       });

@@ -20,6 +20,7 @@
   import DeviceStatusSection from "./settings/DeviceStatusSection.svelte";
   import PcFoldersSection from "./settings/PcFoldersSection.svelte";
   import DeviceRunDialog from "./DeviceRunDialog.svelte";
+  import WaitingRuns from "./WaitingRuns.svelte";
   import RunOnPcField from "./RunOnPcField.svelte";
   import PcFolderChooser from "./PcFolderChooser.svelte";
   import Switch from "./ui/Switch.svelte";
@@ -82,13 +83,15 @@
   import ConversationDocumentManager from "./ConversationDocumentManager.svelte";
   import SharedComposer from "./SharedComposer.svelte";
   import MessageQueue from "./MessageQueue.svelte";
-  import { conversationBusy, keepsTaskAcrossTurns, LATE_OUTPUT_DELAYS_MS, olderTurn, turnAdvanced, turnCursor, turnOutputComplete, turnStartedAt } from "./remote-turn";
+  import { conversationBusy, keepsTaskAcrossTurns, LATE_OUTPUT_DELAYS_MS, olderTurn, turnAdvanced, turnCursor, turnBreak, turnOutputComplete, turnStartedAt, withoutReplacedPieces } from "./remote-turn";
   import { newestSessionItems } from "./session-browser";
   import { sessionSearchMatch, type SessionSearchMatch } from "./session-search";
   import { DEFAULT_CHARACTERS, TONE_PRESETS, type CharacterSettings, type TonePreset } from "./character-settings";
   import { avatarDisplayMode } from "./provider-name-mark";
   import { isRateLimited, requestJson, responseFailure, type ApiRequestOptions } from "./api-client";
   import { isReadFailureMessage, RECONNECTED_EVENT } from "./connection";
+  import ComposerNote from "./ComposerNote.svelte";
+  import { beginFollowup, clearFollowupFailure, endFollowup, failFollowup, followupSends, isFollowupSending, moveFollowup } from "./followup-send";
   import { draftAlreadySent, draftSendFailed, loadDraft, markDraftSending, moveDraft, onDraftDelivered, saveDraft, settleDraftSending, withReturnedText, withoutSentText } from "./drafts";
   import BillingToggle from "./BillingToggle.svelte";
   import { claudeFastModeModel } from "./claude-fast-mode";
@@ -748,7 +751,7 @@
     taskSettingsOpen=true;
   }
   async function saveTaskSettings(){
-    if(!selected||sending)return;sending=true;taskSettingsNotice="";error="";
+    if(!selected||sessionLocked())return;sending=true;taskSettingsNotice="";error="";
     try{
       if(selected.provider==="claude"){
         editPermission=permissionForWorkMode("claude",editWorkMode,editPermission);
@@ -798,8 +801,8 @@
   // Selecting a writable permission also exits the plan-only workflow.
   function chooseEditAutomation(level:AutomationLevel){if(!selected||selected.provider!=="codex"&&level==="confirm")return;if(level!=="read")editWorkMode="default";editAutomation=level;editPermission=permissionForAutomation(selected.provider,level);editDanger=level==="full"&&dangerAcknowledged;}
   async function sendWithWorkMode(mode:WorkMode){
-    if(!selected||sending||active.has(selected.status)||(!followup.trim()&&!msgAttachments.length))return;
-    const current=selected;
+    if(!selected||sessionLocked()||active.has(selected.status)||(!followup.trim()&&!msgAttachments.length))return;
+    const current=selected,draftKey=followupDraftKey;
     if(workModeOf(current.provider,current.permissionProfile,current.metadata)!==mode){
       const automation=mode==="plan"?"read":automationLevelOf(current.permissionProfile,current.metadata);
       const permission=mode==="plan"?permissionForAutomation(current.provider,"read"):permissionForWorkMode(current.provider,mode,current.permissionProfile??":workspace");
@@ -814,14 +817,14 @@
           reasoningEffort:current.requestedReasoningEffort,serviceTier:current.requestedServiceTier
         }:{})
       };
-      sending=true;
+      if(followupChecking===draftKey||!beginFollowup(draftKey,"start"))return;
       try{
         const {task}=await api(`/api/tasks/${current.provider}/${encodeURIComponent(current.id)}/settings`,{method:"PATCH",headers:{"Idempotency-Key":uuid()},body:JSON.stringify(settings)});
         taskState.upsert(task);
         if(selected?.id!==current.id)return;
         selected=task;
-      }catch(e){error=e instanceof Error?e.message:String(e);return;}
-      finally{sending=false;}
+      }catch(e){noteSendFailure(draftKey,e);return;}
+      finally{endFollowup(draftKey);}
     }
     await sendFollowup();
   }
@@ -953,16 +956,16 @@
   function syncFollowupDraft(key:string,taskId:string){
     const previous=followupDraftKey,sameTask=Boolean(previous&&key)&&taskId===followupDraftTask;
     followupDraftTask=taskId;if(key===previous)return;
-    if(sameTask)moveDraft(previous,key);else if(previous)saveDraft(previous,followup);
+    if(sameTask){moveDraft(previous,key);moveFollowup(previous,key);}else if(previous)saveDraft(previous,followup);
     followupDraftKey=key;
     // The running task just learned its thread id; the text stays in place.
     if(sameTask)return;
     if(previous&&msgAttachments.length)parkedAttachments.set(previous,msgAttachments);
     msgAttachments=parkedAttachments.get(key)??[];parkedAttachments.delete(key);
     followup=loadDraft(key);
-    if(!followup)return;
+    if(!followup){if(!msgAttachments.length&&!isFollowupSending(key))clearFollowupFailure(key);return;}
     followupChecking=key;
-    void draftAlreadySent(key).finally(()=>{if(followupChecking===key)followupChecking="";});
+    void draftAlreadySent(key,error=>failFollowup(key,error)).finally(()=>{if(followupChecking===key)followupChecking="";});
   }
   onDestroy(onDraftDelivered((key,text)=>{
     if(key===followupDraftKey)followup=withoutSentText(followup,text);
@@ -978,7 +981,13 @@
     for(const [key,parked] of parkedAttachments)parkedAttachments.set(key,parked.filter(file=>!files.includes(file)));
   }
   let sending = false;
-  let followupStarting=false;
+  let stoppingTask="";
+  // A follow-up belongs to its session: another one stays usable while this one waits for a PC.
+  $: followupSend=$followupSends[followupDraftKey];
+  $: followupStarting=followupSend?.kind==="start";
+  $: sessionBusy=sending||followupStarting;
+  const sessionLocked=()=>sending||isFollowupSending(followupDraftKey);
+  const noteSendFailure=(key:string,reason:unknown)=>{failFollowup(key,reason);if(key!==followupDraftKey)error=reason instanceof Error?reason.message:String(reason);};
   let msgAttachments: Attachment[] = [];
   let createAttachments: Attachment[] = [];
   let msgAttachRef:any=null;
@@ -1287,7 +1296,8 @@
   $: createSelectedWorkspace=workspaces.find(item=>item.id===createWorkspace)??null;
   $: createLocationBlocked=locationBlock(createSelectedWorkspace,hosts);
   // Offered on the server's folder; a folder on the PC already runs there.
-  let createOnPc=false,createPcFolder="";
+  let createOnPc=false,createPcFolder="",createPcReady=false;
+  $: createPcUndecided=createOnPc&&createOnPcOffered&&!createPcReady;
   $: createOnPcOffered=createKind==="single"&&Boolean($runOnPc?.device)&&createSelectedWorkspace?.hostId==="local";
   $: createOnPcReason=createOnPcOffered?runOnPcReason($runOnPc,createProvider):null;
   $: if(createOnPcReason||!createOnPcOffered)createOnPc=false;
@@ -2038,11 +2048,15 @@
       if(generation!==taskOpenGeneration||selected?.id===task.id&&turnStartedAt(selected)>turn)return false;
       if(selected?.id===task.id){
         const snapshot=Array.isArray(data.events)?data.events:[];
-        const live=preserveLive?liveRowsForTask(events,task.id):[];
+        const live=preserveLive?withoutReplacedPieces(liveRowsForTask(events,task.id),snapshot):[];
         if(canApplyLiveSnapshot(lastLiveSequence,data.latestSequence))events=live.length?mergeTerminalSnapshot(snapshot,live):snapshot;
         else if(preserveLive&&snapshot.length)events=mergeTerminalSnapshot(snapshot,live);
         lastLiveSequence=Math.max(lastLiveSequence,liveSnapshotSequence(data.latestSequence));
         transcriptTruncated=task.provider==="claude"&&data.truncated?.before?data.truncated:null;
+      }
+      if(selected?.id===task.id){
+        outputPending=data.outputPending===true?task.id:"";
+        if(outputPending&&!lateOutputTimer)collectLateOutput(task.id,turnStartedAt(selected));
       }
       if(selected?.id===task.id&&canApplySnapshotStatus(selected.status,data.status)&&selected.status!==data.status)applySelectedSnapshot({...selected,status:data.status},false);
       return true;
@@ -2074,7 +2088,8 @@
   }
   function applySelectedSnapshot(next:Task,reloadTerminalEvents=true,terminalFromLive=false){
     if(!selected||selected.id!==next.id||olderTurn(next,selected))return;
-    const wasActive=active.has(selected.status);selected={...selected,...next};taskState.upsert(selected);
+    const wasActive=active.has(selected.status),wasAway=selected.status==="unknown";selected={...selected,...next};taskState.upsert(selected);
+    if(wasAway&&active.has(next.status)&&!liveUnsubscribe)startLive();
     if(!terminal.has(next.status))return;
     flushLive();liveStatus="History";
     // A terminal task snapshot can beat the SSE connection by a fraction of a
@@ -2087,18 +2102,19 @@
   }
   // Another computer sends its output separately from its status, so the last
   // answer can arrive after the turn is already marked finished.
+  let outputPending="";
   let lateOutputTimer:ReturnType<typeof setTimeout>|null=null;
   function collectLateOutput(taskId:string,turn:string,attempt=0){
     if(lateOutputTimer)clearTimeout(lateOutputTimer);
     lateOutputTimer=null;
-    if(attempt>=LATE_OUTPUT_DELAYS_MS.length)return;
+    if(attempt>=LATE_OUTPUT_DELAYS_MS.length&&outputPending!==taskId)return;
     lateOutputTimer=setTimeout(async()=>{
       lateOutputTimer=null;
       const current=()=>selected?.id===taskId&&turnStartedAt(selected)===turn&&terminal.has(selected.status);
-      if(!current()||turnOutputComplete(events))return;
+      if(!current()||turnOutputComplete(events)&&outputPending!==taskId)return;
       await loadThreadEvents(selected!,true,true);
       if(current())collectLateOutput(taskId,turn,attempt+1);
-    },LATE_OUTPUT_DELAYS_MS[attempt]);
+    },LATE_OUTPUT_DELAYS_MS[Math.min(attempt,LATE_OUTPUT_DELAYS_MS.length-1)]);
   }
   onDestroy(()=>{if(lateOutputTimer)clearTimeout(lateOutputTimer);});
   // The same task row started another turn: a queued message, another tab, or
@@ -2428,6 +2444,7 @@
   async function createTask() {
     if(!createPrompt.trim()||!createWorkspace||createOpening||sending||createDraftChecking||createConnectionBlocked)return;
     if(createKind!=="single")return createCollaboration();
+    if(createPcUndecided){createError=$t("runOnPc.folderFirst");return;}
     if(blockCreateOnConnection()||blockCreateOnLocation())return;
     sending=true;createError="";
     let sendKey="";const prompt=createPrompt,files=createAttachments;
@@ -2491,7 +2508,7 @@
     return (rows.join("\n\n")||String(selected?.log??selected?.prompt??"").trim()).slice(-20000);
   }
   function openAssist(){if(!selected)return;assistSourceContent=currentAssistSource();const provider=providerDisplayName(selected.provider),activeSession=active.has(selected.status);assistPrompt=$t(activeSession?"assist.defaultActivePrompt":"assist.defaultCompletedPrompt",{provider,content:assistSourceContent});assistTargetProvider=selected.provider==="codex"?"claude":"codex";assistTargetModel="";assistTargetEffort="default";assistTargetTier=null;assistOpen=true;}
-  async function createAssist(){if(!selected||!assistTargetModel||!assistPrompt.trim()||!assistSourceContent.trim()||sending)return;sending=true;try{const data=await api(`/api/tasks/${selected.provider}/${encodeURIComponent(selected.id)}/assist`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({targetProvider:assistTargetProvider,executionHostId:selected.executionHostId??"local",workspaceId:selected.workspaceId,title:$t("assist.sessionTitle",{title:selected.title}),prompt:assistPrompt,sourceContent:assistSourceContent,model:assistTargetModel,reasoningEffort:assistTargetEffort,serviceTier:assistTargetTier})});selectedAssistId=data.session.id;assists=[data.session,...assists.filter(item=>item.id!==data.session.id)];assistOpen=false;assistPrompt="";assistSourceContent="";}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
+  async function createAssist(){if(!selected||!assistTargetModel||!assistPrompt.trim()||!assistSourceContent.trim()||sessionLocked())return;sending=true;try{const data=await api(`/api/tasks/${selected.provider}/${encodeURIComponent(selected.id)}/assist`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({targetProvider:assistTargetProvider,executionHostId:selected.executionHostId??"local",workspaceId:selected.workspaceId,title:$t("assist.sessionTitle",{title:selected.title}),prompt:assistPrompt,sourceContent:assistSourceContent,model:assistTargetModel,reasoningEffort:assistTargetEffort,serviceTier:assistTargetTier})});selectedAssistId=data.session.id;assists=[data.session,...assists.filter(item=>item.id!==data.session.id)];assistOpen=false;assistPrompt="";assistSourceContent="";}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}}
   // A row always belongs to the panel's current tab, so openTask keeps it.
   async function openFromSessionPanel(entry:BrowserListItem){
     if(entry.kind==="collaboration"){await openCollaboration(entry.id);return;}
@@ -2504,14 +2521,16 @@
   function showTaskOutcome(){if(viewportWidth<=900){outcomeMobileExpanded=true;outcomeMobileDismissed=false;}else outcomeDesktopOpen=true;}
   $: selectedOutcomeAvailable=Boolean(selected&&!followupStarting&&["completed","failed"].includes(selected.status)&&hasTaskOutcomeDetails(taskOutcomeSummary(selected,visibleConversationEvents)));
   async function openCollaboration(id:string){codexRef?.closeDetail();codexDetailOpen=false;stopLive();discardLive();selected=null;events=[];selectedCollaboration=id;}
-  function submitFollowupKey(event:KeyboardEvent){if(!shouldSubmitOnEnter(event,enterToSend)||sending||(!followup.trim()&&!msgAttachments.length))return;event.preventDefault();void sendFollowup();}
+  function submitFollowupKey(event:KeyboardEvent){if(!shouldSubmitOnEnter(event,enterToSend)||sessionLocked()||(!followup.trim()&&!msgAttachments.length))return;event.preventDefault();void sendFollowup();}
   // ⌘Enter / Ctrl+Enter always starts; a bare Enter follows the "Enter to send" preference.
   function submitCreateKey(event:KeyboardEvent){const permission=createPermissionFor(createProvider),reviewDanger=(createKind==="parallel"||createKind==="review")&&reviewFullAutoSelected();const modifierEnter=event.key==="Enter"&&(event.metaKey||event.ctrlKey)&&!event.altKey&&!event.isComposing;if(!(modifierEnter||shouldSubmitOnEnter(event,enterToSend))||sending||!createPrompt.trim()||createConnectionBlocked||(createKind==="single"&&permission===":danger-full-access"&&!dangerConfirmed)||(reviewDanger&&!dangerConfirmed))return;event.preventDefault();void createTask();}
   async function action(kind:"message"|"fork"|"stop",retryPrompt?:string) {
-    if(!selected||sending)return;
+    // A message on its way to the queue does not keep the running turn from being stopped.
+    if(!selected||(kind==="stop"?sessionBusy:sessionLocked()))return;
     const taskId=selected.id,generation=taskOpenGeneration,draft=followup,files=msgAttachments;
     const draftKey=followupDraftKey,sendKey=uuid(),tracksDraft=kind==="message"&&retryPrompt===undefined;
-    sending=true;followupStarting=kind==="message";
+    if(kind==="message")beginFollowup(draftKey,"start");else sending=true;
+    if(kind==="stop")stoppingTask=taskId;
     try {
       const suffix=kind==="message"?"messages":kind;
       const sent=retryPrompt??withAttachments(followup,msgAttachments);
@@ -2542,16 +2561,16 @@
       }else if(kind==="fork"){taskState.upsert(data.task);selected=data.task;events=[];await loadThreadEvents(data.task,true);}
       else{applySelectedSnapshot(data.task);}
     } catch(e) {
-      error=e instanceof Error?e.message:String(e);
+      if(kind==="message")noteSendFailure(draftKey,e);else error=e instanceof Error?e.message:String(e);
       if(tracksDraft&&draftSendFailed(draftKey,sendKey,e))dropSentFiles(files);
     }
-    finally { sending=false;followupStarting=false; }
+    finally { if(kind==="message")endFollowup(draftKey);else sending=false;if(kind==="stop")stoppingTask=""; }
   }
   // Edits an earlier input. "replace" keeps this session and drops the edited
   // input with everything after it; "branch" opens the new forked session.
   async function rewindInput(anchor:InputRewindAnchor,prompt:string,mode:InputRewindMode){
-    if(!selected||sending||active.has(selected.status))return false;
-    const current=selected;sending=true;followupStarting=mode==="replace";
+    if(!selected||sessionLocked()||active.has(selected.status))return false;
+    const current=selected,draftKey=followupDraftKey;sending=true;if(mode==="replace")beginFollowup(draftKey,"start");
     try{
       const data=await api(`/api/tasks/${current.provider}/${encodeURIComponent(current.id)}/rewind`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({prompt,mode,anchor})});
       if(mode==="branch"){taskState.upsert(data.task);await openTask(data.task);return true;}
@@ -2563,20 +2582,22 @@
     }catch(e){
       error=e instanceof Error?e.message:String(e);
       return false;
-    }finally{sending=false;followupStarting=false;}
+    }finally{sending=false;endFollowup(draftKey);}
   }
   // Reads repeat by themselves; the connection indicator already covers them.
   $: if(error&&isReadFailureMessage(error))error="";
   $: inputEditAvailable=Boolean(selected&&(selected.provider==="codex"||selected.provider==="claude")&&selected.owned&&selected.ownership!=="external"&&selected.threadId&&(selected.executionHostId??"local")==="local");
   async function sendFollowup(){
-    if(!selected||sending||followupChecking===followupDraftKey||(!followup.trim()&&!msgAttachments.length))return;
+    if(!selected||sessionLocked()||followupChecking===followupDraftKey||(!followup.trim()&&!msgAttachments.length))return;
     if(!active.has(selected.status))return action("message");
     return queueFollowup();
   }
   async function queueFollowup(){
-    if(!selected?.threadId||sending||followupChecking===followupDraftKey||(!followup.trim()&&!msgAttachments.length))return;
-    const draft=followup,files=msgAttachments;
-    sending=true;try{const sent=withAttachments(draft,files);if(await messageQueueRef?.enqueue(sent,{key:followupDraftKey,text:draft}))dropSentFiles(files);}catch(e){error=e instanceof Error?e.message:String(e)}finally{sending=false;}
+    if(!selected||sessionLocked()||followupChecking===followupDraftKey||(!followup.trim()&&!msgAttachments.length))return;
+    const draft=followup,files=msgAttachments,key=followupDraftKey;
+    if(!selected.threadId||!messageQueueRef){failFollowup(key,$t("followup.notReady"));return;}
+    beginFollowup(key,"queue");
+    try{if(await messageQueueRef.enqueue(withAttachments(draft,files),{key,text:draft}))dropSentFiles(files);}catch(e){noteSendFailure(key,e);}finally{endFollowup(key);}
   }
   async function queuedTaskStarted(task:Task){
     if(!selected||task.threadId!==selected.threadId||task.provider!==selected.provider)return;
@@ -2884,6 +2905,7 @@
           </article>
         {/each}
       </div>
+    {#if !sessionPanelShown}<WaitingRuns/>{/if}
     {@render managedScheduleList()}
     {#if collaborationBoardOpen}
       <CollaborationBoardPage {api} {workspaces} executionConfig={boardExecutionConfig} sessionCandidates={collaborationBoardSessionCandidates()} initialCardId={collaborationBoardInitialCardId} onclose={openOverview} oncardschange={(ids)=>collaborationBoardCardIds=new Set(ids)} onaction={()=>refreshTaskSnapshot("App.collaborationBoardAction")} onopensession={(kind,id)=>kind==="task"?tasks.find(task=>task.id===id)&&openTask(tasks.find(task=>task.id===id)!):openCollaboration(id)}/>
@@ -3240,12 +3262,12 @@
     {#snippet children({close})}
       {#if compactShell}<ChangedFilesChip files={detailFileEntries} canOpen={detailFileCanOpen} onopen={(file)=>{close();openDetailFile(file);}}/>{#if task.provider==="claude"||task.provider==="codex"}{#key task.provider}<BillingToggle provider={task.provider}/>{/key}{/if}{/if}
       {#if selectedOutcomeAvailable}<button type="button" role="menuitem" onclick={()=>{close();showTaskOutcome();}}><FileText size={16}/>{$t("outcome.viewDetails")}</button>{/if}
-      {#if canContinue()}<button type="button" role="menuitem" title={$t("session.fork")} onclick={()=>{close();action("fork");}} disabled={sending}><GitBranch size={16}/>{$t("session.fork")}</button>{/if}
-      {#if task.owned}<button type="button" role="menuitem" title={$t("handoff.newSessionTitle")} onclick={()=>{close();handoffOpen=true;}} disabled={sending}><ArrowRightLeft size={16}/>{$t("handoff.title")}</button>{/if}
-      {#if task.owned}<button type="button" role="menuitem" title={$t(!task.workspaceId?"assist.noWorkspace":active.has(task.status)?"assist.otherRunningTitle":"assist.otherTitle")} onclick={()=>{close();openAssist();}} disabled={sending||!task.workspaceId}><Bot size={16}/>{$t("assist.chooseReviewer")}</button>{/if}
+      {#if canContinue()}<button type="button" role="menuitem" title={$t("session.fork")} onclick={()=>{close();action("fork");}} disabled={sessionBusy}><GitBranch size={16}/>{$t("session.fork")}</button>{/if}
+      {#if task.owned}<button type="button" role="menuitem" title={$t("handoff.newSessionTitle")} onclick={()=>{close();handoffOpen=true;}} disabled={sessionBusy}><ArrowRightLeft size={16}/>{$t("handoff.title")}</button>{/if}
+      {#if task.owned}<button type="button" role="menuitem" title={$t(!task.workspaceId?"assist.noWorkspace":active.has(task.status)?"assist.otherRunningTitle":"assist.otherTitle")} onclick={()=>{close();openAssist();}} disabled={sessionBusy||!task.workspaceId}><Bot size={16}/>{$t("assist.chooseReviewer")}</button>{/if}
       {#if task.workChainId}<button type="button" role="menuitem" title={$t("handoff.workChain")} onclick={()=>{close();chainOpen=!chainOpen;}}><Link2 size={16}/>{$t("handoff.workChain")}</button>{/if}
-      <button type="button" role="menuitem" title={$t(task.workChainId?"collaborationBoard.openLinkedCard":"collaborationBoard.promoteBody")} onclick={()=>{close();openOrPromoteSelectedBoard();}} disabled={sending}><KanbanSquare size={16}/>{$t(task.workChainId?"collaborationBoard.openLinkedCard":"collaborationBoard.addToBoard")}</button>
-      {#if task.status==="completed"&&task.workspaceId}<button type="button" role="menuitem" title={$t("pr.title")} onclick={()=>{close();pullRequestOpen=true;}} disabled={sending}><GitPullRequest size={16}/>{$t("pr.action")}</button>{/if}
+      <button type="button" role="menuitem" title={$t(task.workChainId?"collaborationBoard.openLinkedCard":"collaborationBoard.promoteBody")} onclick={()=>{close();openOrPromoteSelectedBoard();}} disabled={sessionBusy}><KanbanSquare size={16}/>{$t(task.workChainId?"collaborationBoard.openLinkedCard":"collaborationBoard.addToBoard")}</button>
+      {#if task.status==="completed"&&task.workspaceId}<button type="button" role="menuitem" title={$t("pr.title")} onclick={()=>{close();pullRequestOpen=true;}} disabled={sessionBusy}><GitPullRequest size={16}/>{$t("pr.action")}</button>{/if}
       {@render sessionMenuEnd(taskMenuTarget(task),close)}
     {/snippet}
   </Menu>
@@ -3310,6 +3332,7 @@
     {#if sidebarChips.length>1}
       <WorkspaceChips chips={sidebarChips} value={sidebarWorkspace} onselect={selectPanelWorkspace} onpin={togglePanelWorkspacePin}/>
     {/if}
+    <WaitingRuns/>
     <div class="session-panel-list" bind:this={sessionPanelList}>
       {#if !sidebarRows.length}<SessionListState {loading} onreset={resetSessionList}/>
       {:else}
@@ -3361,7 +3384,7 @@
            still earns a banner, because its origin is not reachable elsewhere. -->
       {#if selected.sourceSessionId}<div class="handoff-banner"><span><strong>{$t("handoff.received")}</strong><small>{$t("handoff.sourceSession",{id:shortId(selected.sourceSessionId)})}</small></span><button type="button" onclick={()=>openChainSession(selected!.sourceSessionId!)}>{$t("handoff.openSource")}</button></div>{/if}
       <ApprovalPanel {api} task={selected}/>
-      <TaskRecoveryCard {api} task={selected} onstarted={recoveredTaskStarted} {sending}
+      <TaskRecoveryCard {api} task={selected} onstarted={recoveredTaskStarted} sending={sessionBusy}
         showFailure={!taskNeedsProviderAuth(selected)}
         onretry={selected.owned&&selected.prompt&&selected.threadId?()=>action("message",selected!.prompt!):null}/>
       {#if taskNeedsProviderAuth(selected)}
@@ -3373,7 +3396,7 @@
       {/if}
       {#if !followupStarting}<TaskOutcomeSummary {api} task={selected} events={visibleConversationEvents} mobileCollapsible={canContinue()&&selected.owned} mobileExpanded={outcomeMobileExpanded} mobileDismissed={outcomeMobileDismissed} hideOnWide onclose={()=>{outcomeMobileExpanded=false;outcomeMobileDismissed=true;}}/>{/if}
       {#if outcomeDesktopOpen&&selectedOutcomeAvailable}<div class="outcome-in-place"><TaskOutcomeSummary {api} task={selected} events={visibleConversationEvents} onclose={()=>outcomeDesktopOpen=false}/></div>{/if}
-      {#key selected.threadId??selected.id}<Conversation taskFailed={selected?.status==="failed"} lastActivityAt={selectedActivityAt} abnormalExit={selectedAbnormalExit} onstop={selected.owned&&active.has(selected.status)?confirmStopSelected:null} provider={selected.provider} providerModel={selected.effectiveModel??selected.requestedModel??selected.metadata?.model??null} events={visibleConversationEvents} request={selected.prompt} requestTimestamp={turnStartedAt(selected)} responseTimestamp={selected.updatedAt} busy={followupStarting||conversationBusy(selected,liveStatus)} liveMode={followupStarting?"Delayed":liveStatus} rootThreadId={selected.provider==="codex"?selected.threadId??null:null} providerQuota={quota?.[selected.provider]??null} persistedOutputUsage={selected.metadata?.outputUsage} hostNameOf={hostName} {scrollAutoSwitch} onScrollDirection={handleConversationScroll} onRevealChrome={revealChrome} onScrollActivity={handleScrollActivity} runningHistoryVisible={Boolean(selected.provider==="claude"&&active.has(selected.status)&&selected.threadId)} runningHistoryExpanded={showRunningHistory} ontogglerunninghistory={()=>setShowRunningHistory(!showRunningHistory)} {transcriptTruncated} {transcriptHistoryLoading} transcriptCanLoadMore={transcriptTurns<24} onloadoutput={loadTranscriptOutput} onloadtranscripthistory={loadEarlierTranscript} workspaceId={selected.workspaceId??null} workspacePath={conversationWorkspacePath(selected)} executionHostId={selected.executionHostId??"local"} workspaceTargets={workspaces} sourceTaskId={selected.id} onopenfile={openConversationFile} onviewoutcome={selectedOutcomeAvailable?showTaskOutcome:null} oneditinput={inputEditAvailable?rewindInput:null}/>{/key}
+      {#key selected.threadId??selected.id}<Conversation startingAt={followupStarting?followupSend?.since:undefined} taskFailed={selected?.status==="failed"} lastActivityAt={selectedActivityAt} abnormalExit={selectedAbnormalExit} turnBreak={turnBreak(selected,outputPending===selected.id)} onstop={selected.owned&&active.has(selected.status)?confirmStopSelected:null} provider={selected.provider} providerModel={selected.effectiveModel??selected.requestedModel??selected.metadata?.model??null} events={visibleConversationEvents} request={selected.prompt} requestTimestamp={turnStartedAt(selected)} responseTimestamp={selected.updatedAt} busy={followupStarting||conversationBusy(selected,liveStatus)} liveMode={followupStarting?"Delayed":liveStatus} rootThreadId={selected.provider==="codex"?selected.threadId??null:null} providerQuota={quota?.[selected.provider]??null} persistedOutputUsage={selected.metadata?.outputUsage} hostNameOf={hostName} {scrollAutoSwitch} onScrollDirection={handleConversationScroll} onRevealChrome={revealChrome} onScrollActivity={handleScrollActivity} runningHistoryVisible={Boolean(selected.provider==="claude"&&active.has(selected.status)&&selected.threadId)} runningHistoryExpanded={showRunningHistory} ontogglerunninghistory={()=>setShowRunningHistory(!showRunningHistory)} {transcriptTruncated} {transcriptHistoryLoading} transcriptCanLoadMore={transcriptTurns<24} onloadoutput={loadTranscriptOutput} onloadtranscripthistory={loadEarlierTranscript} workspaceId={selected.workspaceId??null} workspacePath={conversationWorkspacePath(selected)} executionHostId={selected.executionHostId??"local"} workspaceTargets={workspaces} sourceTaskId={selected.id} onopenfile={openConversationFile} onviewoutcome={selectedOutcomeAvailable?showTaskOutcome:null} oneditinput={inputEditAvailable?rewindInput:null}/>{/key}
       {#if selectedAssistId}<CollaborationTimeline collaborationId={selectedAssistId} {api} {codexAvatar} quotaByProvider={quota} {enterToSend} embedded onopen={(task)=>openTask(task)} onclose={()=>selectedAssistId=null}/>{/if}
       <div class="bottom-chrome-drawer" inert={bottomChromeHidden} use:chromeSlide>
       {#if chainOpen&&selected.workChainId}<WorkChainTimeline {api} chainId={selected.workChainId} onopen={openChainSession}/>{/if}
@@ -3382,11 +3405,12 @@
       <BuildBar taskId={selected.id}/>
       {#if canContinue()&&selected.owned}
         {@const detailTask=selected}
+        <ComposerNote draftKey={followupDraftKey} workspaceId={selected.workspaceId} checking={followupChecking===followupDraftKey} busyElsewhere={sending} hasDraft={Boolean(followup.trim()||msgAttachments.length)}/>
         <SharedComposer id="task-followup" agent={selected.provider} agentStatus={selected.status} inert={bottomChromeHidden}
           model={compactModelLabel(selected.requestedModel,composerModelCatalog,$t("common.default"),selected.effectiveModel??selected.metadata?.model)}
           effort={selected.requestedReasoningEffort?effortLabel(selected.requestedReasoningEffort):$t("common.default")}
           permission={automationLevelOf(selected.permissionProfile,selected.metadata)} running={active.has(selected.status)}
-          hasDraft={Boolean(followup.trim()||msgAttachments.length)} busy={sending} canQueue={Boolean(selected.threadId)}
+          hasDraft={Boolean(followup.trim()||msgAttachments.length)} busy={sessionBusy} sendPending={Boolean(followupSend)} sendBlocked={followupChecking===followupDraftKey} stopping={stoppingTask===selected.id} canQueue={Boolean(selected.threadId)}
           canPlan={!active.has(selected.status)} settingsDisabled={!canEditSettings()} shortcut={enterToSend?"Enter":""}
           shortcutAction={active.has(selected.status)?"queue":workModeOf(selected.provider,selected.permissionProfile,selected.metadata)}
           onsettings={openTaskSettings} onsend={sendFollowup} onmode={sendWithWorkMode} onqueue={queueFollowup}
@@ -3404,7 +3428,7 @@
             </div>
           {/snippet}
           {#snippet attach()}
-            <AttachBar mobileMenuId="task-attach-menu" bind:this={msgAttachRef} bind:attachments={msgAttachments} disabled={sending}/>
+            <AttachBar mobileMenuId="task-attach-menu" bind:this={msgAttachRef} bind:attachments={msgAttachments} disabled={sending||Boolean(followupSend)}/>
           {/snippet}
         </SharedComposer>
       {:else if selected.threadId}
@@ -3840,7 +3864,7 @@
               <label class="create-settings-field" class:danger={createAutomationNow==="full"}><span>{$t("automation.level")}</span><span class="ui-select ui-select-sm"><select id="create-automation" aria-label={$t("automation.level")} value={createAutomationNow} onchange={(event)=>chooseCreateAutomation(createProvider,(event.currentTarget as HTMLSelectElement).value as AutomationLevel)}>{#each AUTOMATION_ORDER as level}<option value={level} disabled={createProvider==="claude"&&level==="confirm"}>{automationLabel(level)}</option>{/each}</select><ChevronDown class="ui-select-chevron" size={14}/></span></label>
             {/if}
           </div>
-          {#if createOnPcOffered}<div class="create-on-pc"><span><strong>{$t("runOnPc.title")}</strong><small>{createOnPcReason?$t(`runOnPc.reason.${createOnPcReason}`):$t("runOnPc.createBody")}</small></span><Switch bind:checked={createOnPc} disabled={Boolean(createOnPcReason)||createOpening||sending} label={$t("runOnPc.title")}/></div>{#if createOnPc}<PcFolderChooser {api} workspaceId={createWorkspace} bind:folder={createPcFolder} disabled={sending}/>{/if}{/if}
+          {#if createOnPcOffered}<div class="create-on-pc"><span><strong>{$t("runOnPc.title")}</strong><small>{createOnPcReason?$t(`runOnPc.reason.${createOnPcReason}`):$t("runOnPc.createBody")}</small></span><Switch bind:checked={createOnPc} disabled={Boolean(createOnPcReason)||createOpening||sending} label={$t("runOnPc.title")}/></div>{#if createOnPc}<PcFolderChooser {api} workspaceId={createWorkspace} bind:folder={createPcFolder} bind:ready={createPcReady} prompt={createPrompt} disabled={sending}/>{/if}{/if}
           {#if createRestartFrom}<small class="create-restart-from">{$t("session.restartFrom",{place:createRestartFrom})}</small>{/if}
           <small class="composer-path">{createSelectedWorkspace?.canonicalPath??""}{#if createKind==="single"} · {automationDescription(createAutomationNow)}{/if}</small>
           {#if createKind==="single"&&createAutomationNow==="full"}{@render createDangerBand()}{/if}
@@ -4031,7 +4055,7 @@
         <small class="create-target" class:unset={createLocationBlocked} title={createTarget} aria-live="polite">{createTarget||$t("create.chooseWorkspace")}{createLocationBlocked==="offline"?` · ${$t("status.offline")}`:""}</small>
         <div class="create-footer-actions">
           {#if providerConnectionPhase!=="none"}<Button size="sm" variant="ghost" onclick={()=>{createOpen=false;vscodeContext=null;}}>{$t("common.cancel")}</Button>{/if}
-          <Button size="sm" variant="primary" title={$t("create.submitShortcut")} aria-keyshortcuts="Meta+Enter Control+Enter" onclick={()=>createTask()} disabled={!createPrompt.trim()||Boolean(createLocationBlocked)||createOpening||sending||createConnectionBlocked||(createKind==="single"&&isConnectionAuthProvider(createProvider)&&Boolean(attemptIn(authAttempts,createProvider)))||(createKind==="single"&&createPermissionFor(createProvider)===":danger-full-access"&&!dangerConfirmed)||((createKind==="parallel"||createKind==="review")&&reviewFullAutoSelected()&&!dangerConfirmed)||(createKind==="conversation"&&(!conversationUserNickname.trim()||debateUnlimited&&!debateUnlimitedConfirmed||compatibleProviders.some(provider=>conversationEnabled[provider]&&!conversationCompatibleModels[provider])))||(createProvider==="grok"&&!createGrokModel)||(createProvider==="ollama"&&!createOllamaModel)||(createProvider==="antigravity"&&!createAntigravityModel)}><Plus size={14}/>{sending?$t("task.creating"):createKind==="single"?$t("create.start"):createKind==="conversation"?$t("conversation.start"):$t("collaboration.startReview")}</Button>
+          <Button size="sm" variant="primary" title={$t("create.submitShortcut")} aria-keyshortcuts="Meta+Enter Control+Enter" onclick={()=>createTask()} disabled={!createPrompt.trim()||createPcUndecided||Boolean(createLocationBlocked)||createOpening||sending||createConnectionBlocked||(createKind==="single"&&isConnectionAuthProvider(createProvider)&&Boolean(attemptIn(authAttempts,createProvider)))||(createKind==="single"&&createPermissionFor(createProvider)===":danger-full-access"&&!dangerConfirmed)||((createKind==="parallel"||createKind==="review")&&reviewFullAutoSelected()&&!dangerConfirmed)||(createKind==="conversation"&&(!conversationUserNickname.trim()||debateUnlimited&&!debateUnlimitedConfirmed||compatibleProviders.some(provider=>conversationEnabled[provider]&&!conversationCompatibleModels[provider])))||(createProvider==="grok"&&!createGrokModel)||(createProvider==="ollama"&&!createOllamaModel)||(createProvider==="antigravity"&&!createAntigravityModel)}><Plus size={14}/>{sending?$t("task.creating"):createKind==="single"?$t("create.start"):createKind==="conversation"?$t("conversation.start"):$t("collaboration.startReview")}</Button>
         </div>
       </footer>
     </div>
@@ -4108,7 +4132,7 @@
       <RunOnPcField {api} provider={selected.provider} taskId={selected.id}/>
       <div class="composer-settings-footer">
       {#if active.has(selected.status)}<small class="field-warning">{$t("workspace.activeRequestUnchanged")}</small>{:else}<small>{$t("workspace.resumeNextRequestWithHandoff")}</small>{/if}
-      <button class="primary" onclick={saveTaskSettings} disabled={sending||!editWorkspace||(editPermission===":danger-full-access"&&!editDanger)}>{sending?$t("common.saving"):$t("workspace.applyNextRequest")}</button>
+      <button class="primary" onclick={saveTaskSettings} disabled={sessionBusy||!editWorkspace||(editPermission===":danger-full-access"&&!editDanger)}>{sending?$t("common.saving"):$t("workspace.applyNextRequest")}</button>
       </div>
   </ComposerSettings>
 {/if}

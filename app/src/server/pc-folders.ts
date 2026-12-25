@@ -1,10 +1,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { foldersOverlap as overlap, mountsAt, realPlace, type ContainerMount } from "./container-mounts.js";
+import { foldersOverlap as overlap, liesIn, mountsAt, realPlace, type ContainerMount } from "./container-mounts.js";
 import type { DeckDatabase } from "./db/client.js";
-import { FolderFiles, newRunId } from "./folder-sync-files.js";
-import { dockerFolder, folderName, secretFolder, SYNC_CONTAINER } from "./folder-sync-rules.js";
+import { FolderFiles, newRunId, type FileStat, type Scan } from "./folder-sync-files.js";
+import { holdBack, heldSize, type HeldFile } from "./folder-hold.js";
+import { allowedPath, databaseFile, databaseFolder, dockerFolder, folderName, leftFolder, secretFile, secretFolder, SYNC_CONTAINER } from "./folder-sync-rules.js";
 import { workerFolder } from "./folder-sync-worker.js";
 import { baseFromJson, baseToJson, SyncStop, syncFolders, type Choice, type Conflict, type SideName, type SyncBase, type SyncCounts, type SyncProgress } from "./folder-sync.js";
 import { LOCAL_HOST_ID } from "./host-workspaces.js";
@@ -14,13 +15,18 @@ import type { WorkerHub } from "./worker-hub.js";
 
 // Which folder of the server has a copy on the PC, who may write in it now, and
 // when its files come back. A turn on the PC starts with equal folders and its
-// changes return when it ends; in between the server folder takes no new writes.
+// changes return when it ends; in between no session of the server starts in it.
+// A session in a folder that holds it, usually the whole workspace, may go on:
+// it is told to leave the folder alone, and the comparison at the return keeps
+// both versions when it did not.
 export const FOLDERS_SETTING_KEY="pc-folders.v1",OLD_PAIRS_SETTING_KEY="workspace-pairs.v1";
 export type PcLink={
   id:string;hostId:string;serverWorkspaceId:string;path:string;serverPath:string;deviceWorkspaceId:string|null;devicePath:string|null;name:string;createdAt:string;
   onDevice:boolean;released:boolean;lastSyncedAt:string|null;lastReturnedAt:string|null;
   problem:{code:string;files:string[];conflicts:Conflict[];deleted:{side:SideName;count:number}|null;at:string}|null;
   choices:Choice[];deleted:"apply"|"restore"|null;left:{files:number;bytes:number}|null;secrets:string[];unread:Record<SideName,string[]>;history:FolderHistory[];
+  /** Large files that stayed on the server; the list itself lies beside the record. `whole` sends them all. */
+  held?:{files:number;bytes:number}|null;whole?:boolean;
 };
 type State={version:1;links:PcLink[];generalWorkspaceId:string|null};
 export type PcFoldersDependencies={
@@ -33,11 +39,14 @@ export type PcFoldersDependencies={
   live:string[];
   /** Folders that containers use. Throws when that cannot be told, and then nothing may move. */
   mounts():Promise<ContainerMount[]>;
+  /** Whether tasks on that computer can ask for a file. Without it nothing is held back. */
+  canFetch?(hostId:string):Promise<boolean>;
   directory:string;changed():void;warn(error:unknown,message:string):void;
   now?:()=>number;
 };
 const QUESTIONS=new Set(["CONFLICT","MANY_DELETED"]),ENDED=["completed","failed","stopped","cancelled"];
 const HISTORY_MS=7*24*60*60_000,CONFLICTS_KEPT=5_000,CONFLICTS_SHOWN=200,RETRY_MS=60_000,TURN_WAIT_MS=45_000,REQUEST_MS=60_000,SHOW_EVERY_MS=500;
+const PIECE_BYTES=480*1024,FETCH_FILES=500,FETCH_BYTES=1024*1024*1024,REFERENCE_BYTES=200*1024*1024,LISTED=300;
 const fault=(code:string,message:string,statusCode=409,extra:object={})=>Object.assign(new Error(message),{code,statusCode,...extra});
 const reads=(task:Pick<DeckTask,"permissionProfile"|"metadata">)=>task.permissionProfile===":read-only"||task.metadata?.workMode==="plan";
 /** Folders the NAS system keeps for itself, and a whole volume. */
@@ -46,6 +55,7 @@ const systemFolder=(folder:string)=>/^\/volume\d+(?:\/@.*)?$/.test(folder)||path
 const noTask=(error:unknown)=>/\b(?:task|session|thread) not found/i.test(error instanceof Error?error.message:"");
 const FOLDER_PROBLEMS=new Set(["FOLDER_LIVE","FOLDER_CONTAINER","FOLDER_DOCKER_DENIED","FOLDER_DOCKER_UNKNOWN","FOLDER_GONE","FOLDER_NOT_ALLOWED","SPACE_TAKEN"]);
 const known=(error:unknown)=>FOLDER_PROBLEMS.has(String((error as{code?:unknown}|null)?.code??""));
+const meet=(left:string,right:string)=>liesIn(left,right)||liesIn(right,left);
 const offline=(error:unknown)=>["HOST_OFFLINE","WORKER_TIMEOUT"].includes(String((error as {code?:unknown}|null)?.code??""));
 export type SyncWatch={signal?:AbortSignal;progress?(value:SyncProgress):void};
 
@@ -53,7 +63,7 @@ export class PcFolders{
   private readonly turns=new Map<string,Promise<unknown>>();private readonly syncing=new Map<string,SyncProgress>();
   /** Starts that have no task row yet. */
   private readonly serverStarts=new Map<string,number>();private readonly deviceStarts=new Map<string,number>();
-  private readonly now:()=>number;private saving:Promise<unknown>=Promise.resolve();private ticking=false;private shownAt=0;private purgedAt=0;
+  private readonly now:()=>number;private saving:Promise<unknown>=Promise.resolve();private readonly returning=new Set<string>();private shownAt=0;private purgedAt=0;
   private constructor(private readonly deps:PcFoldersDependencies,private readonly state:State){this.now=deps.now??Date.now;}
 
   static async open(deps:PcFoldersDependencies){
@@ -95,12 +105,14 @@ export class PcFolders{
     // Mounted read-only it holds no data of the container, only sources it reads. They may travel like any edit made here, and the owner is told.
     return{workspace,home,real,readBy:[...new Set(used.filter(item=>!systemFolder(item.path)).map(item=>item.name))]};
   }
+  async workspaceRoot(workspaceId:string){return{real:fs.realpathSync((await this.deps.requireWorkspace(workspaceId,LOCAL_HOST_ID)).canonicalPath)};}
   async preview(workspaceId:string,folder:string){
     const{home,real,readBy}=await this.serverFolder(workspaceId,folder),{files,skipped}=await new FolderFiles(real,home).scan(AbortSignal.timeout(90_000)),link=this.find(workspaceId,folder);
     if(skipped.service.includes("."))throw fault("FOLDER_LIVE","This folder belongs to a running service.");
     let bytes=0;for(const stat of files.values())bytes+=stat.size;
+    const sent=link?this.loadBase(link):new Map(),hostId=this.deps.deviceHostId(),held=link?.whole||!hostId||!await this.mayHold(hostId)?new Map<string,number>():holdBack(new Map([...files].filter(([file])=>!sent.has(file)))),later=[...held].map(([file,size])=>({path:file,size})).sort((left,right)=>right.size-left.size);
     const short=(list:string[])=>({count:list.length,names:list.slice(0,30)});
-    return{files:files.size,bytes,secrets:short(skipped.secrets),service:short(skipped.service),folders:short(skipped.folders),links:short([...skipped.links,...skipped.other]),unread:short(skipped.unread),readBy:short(readBy),lastSyncedAt:link?.lastSyncedAt??null};
+    return{files:files.size,bytes,held:{...heldSize(later),names:later.slice(0,30).map(item=>item.path)},secrets:short(skipped.secrets),service:short(skipped.service),folders:short(skipped.folders),links:short([...skipped.links,...skipped.other]),unread:short(skipped.unread),readBy:short(readBy),lastSyncedAt:link?.lastSyncedAt??null};
   }
   async ensure(workspaceId:string,folder:string){
     const{workspace,real}=await this.serverFolder(workspaceId,folder),hostId=this.deps.deviceHostId();if(!hostId)throw fault("RUN_ON_PC_NODEVICE","No PC is linked.");
@@ -142,11 +154,13 @@ export class PcFolders{
     }
     return false;
   }
+  /** Sessions at work in this folder. One that works in a folder around it counts only while the owner has opened this one for it. */
   async serverBusy(link:PcLink,except:string|null=null){
-    for(const[folder,count]of this.serverStarts)if(count&&(!folder||overlap(folder,link.serverPath)))return true;
+    const at=(folder:string)=>!folder||(link.released?meet(folder,link.serverPath):liesIn(link.serverPath,folder));
+    for(const[folder,count]of this.serverStarts)if(count&&at(folder))return true;
     return this.active(async task=>{
       if((task.executionHostId??LOCAL_HOST_ID)!==LOCAL_HOST_ID||reads(task))return false;
-      const folder=task.cwd??(task.workspaceId?(await this.deps.db.getWorkspace(task.workspaceId))?.canonicalPath:null);return!folder||overlap(realPlace(folder),link.serverPath);
+      const folder=task.cwd??(task.workspaceId?(await this.deps.db.getWorkspace(task.workspaceId))?.canonicalPath:null);return at(folder??"");
     },except);
   }
   async deviceBusy(link:PcLink,except:string|null=null){return Boolean(this.deviceStarts.get(link.id))||Boolean(link.deviceWorkspaceId)&&await this.active(task=>task.workspaceId===link.deviceWorkspaceId,except);}
@@ -179,9 +193,11 @@ export class PcFolders{
       // Asked anew every time: a container may have been started since the folder was chosen.
       const{home,real}=await this.serverFolder(link.serverWorkspaceId,link.path);link.serverPath=real;
       await this.prepare(link);
-      const result=await syncFolders({...this.sides(link,home),linkId:link.id,base:this.loadBase(link),save:base=>this.saveBase(link,base),choices:link.choices,deleted:link.deleted,signal:watch.signal,runId,counts,guard:async()=>{await this.serverFolder(link.serverWorkspaceId,link.path);},
+      const hold=!link.whole&&await this.mayHold(link.hostId)?holdBack:undefined;
+      const result=await syncFolders({hold,...this.sides(link,home),linkId:link.id,base:this.loadBase(link),save:base=>this.saveBase(link,base),choices:link.choices,deleted:link.deleted,signal:watch.signal,runId,counts,guard:async()=>{await this.serverFolder(link.serverWorkspaceId,link.path);},
         progress:value=>{last=value;this.syncing.set(link.id,value);watch.progress?.(value);if(this.now()-this.shownAt>SHOW_EVERY_MS){this.shownAt=this.now();this.deps.changed();}}});
-      note();Object.assign(link,{lastSyncedAt:this.at(),problem:null,choices:[],deleted:null,left:null,secrets:[...new Set([...result.server.skipped.secrets,...result.device.skipped.secrets])].slice(0,200),unread:{server:result.unread.server.slice(0,200),device:result.unread.device.slice(0,200)}});
+      const held=[...result.held].map(([file,size])=>({path:file,size}));await this.saveHeld(link,held);this.free.set(link.id,result.device.freeBytes);
+      note();Object.assign(link,{held:held.length?heldSize(held):null,lastSyncedAt:this.at(),problem:null,choices:[],deleted:null,left:null,secrets:[...new Set([...result.server.skipped.secrets,...result.device.skipped.secrets])].slice(0,200),unread:{server:result.unread.server.slice(0,200),device:result.unread.device.slice(0,200)}});
       await this.save();return counts;
     }catch(error){
       note();
@@ -193,6 +209,80 @@ export class PcFolders{
     }finally{this.syncing.delete(link.id);this.deps.changed();}
   }
 
+  private mayHold(hostId:string){return this.deps.canFetch?.(hostId).catch(()=>false)??Promise.resolve(false);}
+  private readonly free=new Map<string,number>();
+  private heldFile(link:PcLink){return path.join(this.deps.directory,`${link.id}.held.json`);}
+  private async saveHeld(link:PcLink,held:HeldFile[]){
+    if(!held.length){await fs.promises.rm(this.heldFile(link),{force:true});return;}
+    await fs.promises.mkdir(this.deps.directory,{recursive:true,mode:0o700});const temporary=`${this.heldFile(link)}.tmp`;await fs.promises.writeFile(temporary,JSON.stringify(held),{mode:0o600});await fs.promises.rename(temporary,this.heldFile(link));
+  }
+  /** Large files that are still only on the server. */
+  held(link:PcLink):HeldFile[]{if(!link.held)return[];try{return JSON.parse(fs.readFileSync(this.heldFile(link),"utf8"));}catch{return[];}}
+  /** Brings files that were held back into the folder on the PC. A name can be a file or a folder. */
+  fetchHeld(link:PcLink,names:string[]){return this.alone(link,async()=>{
+    const all=this.held(link),wanted=all.filter(item=>names.some(name=>name==="."||item.path===name||item.path.startsWith(`${name}/`))),unknown=names.filter(name=>name!=="."&&!all.some(item=>item.path===name||item.path.startsWith(`${name}/`)));
+    const part:HeldFile[]=[];let bytes=0;for(const item of wanted){if(part.length>=FETCH_FILES||part.length&&bytes+item.size>FETCH_BYTES)break;part.push(item);bytes+=item.size;}
+    const answer={fetched:[] as string[],notFetched:[] as string[],unknown,stillWaiting:wanted.length-part.length};if(!part.length)return answer;
+    const{home,real}=await this.serverFolder(link.serverWorkspaceId,link.path);link.serverPath=real;
+    const{server,device}=this.sides(link,home),paths=part.map(item=>item.path),stats=await server.read(paths.map(file=>({path:file,offset:0,length:0}))),files=new Map<string,FileStat>();
+    // Something of that name on the PC stays as it is; the next comparison asks about it.
+    for(let index=0;index<paths.length;index+=200)(await device.gone(link.id,paths.slice(index,index+200))).forEach((seen,at)=>{const stat=stats[index+at]!;if(seen==="missing"&&"stat" in stat)files.set(paths[index+at]!,stat.stat);});
+    // Compared apart from the rest: a record of these files alone, joined to the whole one.
+    const base=this.loadBase(link),empty=(files:Map<string,FileStat>,freeBytes:number)=>async():Promise<Scan>=>({files,freeBytes,linkId:link.id,skipped:{secrets:[],service:[],folders:[],links:[],other:[],unread:[]}});
+    const counts:Record<SideName,SyncCounts>={server:{copied:0,removed:0,bytes:0},device:{copied:0,removed:0,bytes:0}},arrived:SyncBase=new Map();
+    this.syncing.set(link.id,{phase:"copying",files:0,totalFiles:files.size,bytes:0,totalBytes:bytes,to:"device"});
+    try{
+      if(files.size)await syncFolders({linkId:link.id,base:arrived,counts,save:async value=>{for(const[file,entry]of value)base.set(file,entry);await this.saveBase(link,base);},
+        server:{scan:empty(files,Number.MAX_SAFE_INTEGER),hash:list=>server.hash(list),gone:(id,list)=>server.gone(id,list),read:items=>server.read(items),write:(id,items)=>server.write(id,items),change:(id,items)=>server.change(id,items),settle:id=>server.settle(id),undo:(id,undo)=>server.undo(id,undo)},
+        device:{...device,scan:empty(new Map(),this.free.get(link.id)??Number.MAX_SAFE_INTEGER)},
+        progress:value=>{this.syncing.set(link.id,value);if(this.now()-this.shownAt>SHOW_EVERY_MS){this.shownAt=this.now();this.deps.changed();}}});
+    }finally{
+      this.free.set(link.id,(this.free.get(link.id)??Number.MAX_SAFE_INTEGER)-counts.device.bytes);
+      const left=all.filter(item=>!arrived.has(item.path));await this.saveHeld(link,left);link.held=left.length?heldSize(left):null;this.syncing.delete(link.id);await this.save();
+    }
+    answer.fetched=paths.filter(file=>arrived.has(file));answer.notFetched=paths.filter(file=>!arrived.has(file));return answer;
+  });}
+  /** The owner wants everything on the PC. */
+  async sendWhole(id:string){
+    const link=this.get(id);link.whole=true;await this.save();
+    if(this.deps.workerHub.isOnline(link.hostId)&&!await this.serverBusy(link)&&!await this.deviceBusy(link))await this.syncNow(id);
+    return link;
+  }
+
+  /** A place in the workspace of this link that may be read for a task on the PC, or the reason why not. */
+  private async readable(link:PcLink,name:string){
+    const parts=name?name.split("/"):[],refused=()=>fault("FOLDER_NOT_ALLOWED","This path cannot be read from the PC. Only files of this workspace are available, and never secret files, databases, .git or build results.",403);
+    if(parts.some(part=>!part||part==="."||part===".."||/[\\\0]/.test(part))||parts.length&&!allowedPath(name)||parts.some(part=>secretFolder(part)||secretFile(part)||leftFolder(part,new Set())))throw refused();
+    const workspace=await this.deps.requireWorkspace(link.serverWorkspaceId,LOCAL_HOST_ID),home=fs.realpathSync(workspace.canonicalPath),target=path.join(home,...parts);let real:string;
+    try{real=fs.realpathSync(target);}catch{throw fault("FOLDER_GONE","There is no such file or folder in the workspace.",404);}
+    if(real!==target||dockerFolder(real)||this.deps.live.some(item=>liesIn(realPlace(item),real)))throw refused();
+    if(mountsAt(real,await this.deps.mounts()).some(item=>item.writable&&liesIn(item.path,real)))throw refused();
+    for(let at=home,index=0;index<=parts.length;at=path.join(at,parts[index]??""),index++)if(fs.statSync(at).isDirectory()&&databaseFolder(new Set(fs.readdirSync(at))))throw refused();
+    return{home,real};
+  }
+  async listWorkspace(link:PcLink,folder:string){
+    const{real}=await this.readable(link,folder);if(!fs.statSync(real).isDirectory())throw fault("FOLDER_GONE","This is a file, not a folder.",400);
+    const entries=await fs.promises.readdir(real,{withFileTypes:true}),beside=new Set(entries.map(item=>item.name)),shown=entries.filter(item=>item.isDirectory()?!leftFolder(item.name,beside)&&!secretFolder(item.name):item.isFile()&&!secretFile(item.name)&&!databaseFile(item.name)).sort((left,right)=>left.name.localeCompare(right.name));
+    return{folder:folder||".",entries:shown.slice(0,LISTED).map(item=>item.isDirectory()?{name:item.name,type:"folder" as const}:{name:item.name,type:"file" as const,bytes:fs.lstatSync(path.join(real,item.name),{throwIfNoEntry:false})?.size??0}),more:Math.max(0,shown.length-LISTED),leftOut:entries.length-shown.length};
+  }
+  /** Lays a copy of one file from elsewhere in the workspace beside the work on the PC. It never comes back. */
+  async sendReference(link:PcLink,file:string){
+    if(!link.deviceWorkspaceId)throw fault("FOLDER_NOT_FOUND","This folder is not on the PC.");
+    const{home,real}=await this.readable(link,file);if(!fs.statSync(real).isFile())throw fault("FOLDER_GONE","This is a folder. Ask for one file at a time.",400);
+    if(liesIn(link.serverPath,real))throw fault("FOLDER_NOT_ALLOWED","This file belongs to your working folder. If it is not there, it was held back: fetch it with pc_left_out_files_fetch.",400);
+    const files=new FolderFiles(home,home,link.id),hash=crypto.createHash("sha256");let offset=0,first:FileStat|null=null;
+    for(;;){
+      const[piece]=await files.read([{path:file,offset,length:PIECE_BYTES}]);if(!piece||"code" in piece)throw fault("FOLDER_CHANGED_SINCE","The file could not be read, or it is being changed right now.");
+      first??=piece.stat;if(piece.stat.size!==first.size||piece.stat.mtimeMs!==first.mtimeMs)throw fault("FOLDER_CHANGED_SINCE","The file changed while it was read.");
+      if(first.size>REFERENCE_BYTES)throw fault("FOLDER_NOT_ALLOWED","This file is larger than 200 MB.",413);
+      hash.update(piece.data);const last=offset+piece.data.length>=first.size;
+      const answer=await this.deps.workerHub.request(link.hostId,"workspace.sync.reference",{workspaceId:link.deviceWorkspaceId,path:file,size:first.size,mtimeMs:first.mtimeMs,offset,data:piece.data.toString("base64"),hash:last?hash.digest("hex"):null},undefined,REQUEST_MS) as{received:number;place:string|null}|{code:string};
+      if("code" in answer)throw fault(`FOLDER_${answer.code}`,"The PC could not store the file.");
+      if(last)return{place:answer.place!,bytes:first.size,stale:this.state.links.some(item=>item!==link&&item.onDevice&&liesIn(item.serverPath,real))};
+      offset=answer.received;
+    }
+  }
+
   /** Makes both folders equal and leaves the server folder waiting for the work on the PC. */
   toDevice(link:PcLink,watch:SyncWatch={}){return this.alone(link,async()=>{
     // Closed before the question, so nothing can start on the server between it and the copy.
@@ -200,7 +290,7 @@ export class PcFolders{
     try{
     if(await this.serverBusy(link,null))throw fault("FOLDER_SERVER_BUSY","Another session is working in this folder on the server.");
     // Two copies of the same files on the PC would be worked on at once.
-    const other=this.state.links.find(item=>item!==link&&item.onDevice&&!item.released&&overlap(item.serverPath,link.serverPath));if(other)throw fault("FOLDER_ON_PC","This folder is being worked on on the PC.",409,{errorParams:{name:other.name}});
+    const other=this.state.links.find(item=>item!==link&&(item.onDevice&&!item.released||this.syncing.has(item.id))&&meet(item.serverPath,link.serverPath));if(other)throw fault("FOLDER_ON_PC","This folder is being worked on on the PC.",409,{errorParams:{name:other.name}});
     const counts=await this.sync(link,watch);link.onDevice=true;link.released=false;await this.save();return counts;
     }finally{this.syncing.delete(link.id);}
   });}
@@ -225,11 +315,17 @@ export class PcFolders{
     }
     return this.counted(this.deviceStarts,link.id,async()=>{if(!link.onDevice||link.released){link.onDevice=true;link.released=false;await this.save();}return start();});
   }
+  /** Told to a session of the server whose folder holds folders that are on the PC now. */
+  notice(folder:string|null|undefined){
+    if(!folder)return null;const real=realPlace(folder);
+    const away=this.state.links.filter(link=>(link.onDevice&&!link.released||this.syncing.has(link.id))&&!liesIn(link.serverPath,real)&&liesIn(real,link.serverPath));
+    return away.length?`These folders are being worked on on another computer right now:\n${away.map(link=>`- ${JSON.stringify(path.relative(real,realPlace(link.serverPath))||link.serverPath)}`).join("\n")}\nDo not create, change, move or delete anything in them; their files here can be out of date and are replaced when that work returns. Reading is fine. If the request needs a change there, say so instead of making it.`:null;
+  }
   /** Every start on the server passes here. Reading is always possible. */
   async serverTurn<T>(folder:string|null|undefined,readOnly:boolean,start:()=>Promise<T>):Promise<T>{
     if(readOnly)return start();
     // Without a known folder it could be any of them.
-    const real=folder?realPlace(folder):"",taken=this.state.links.find(link=>(!real||overlap(real,link.serverPath))&&(link.onDevice&&!link.released||this.syncing.has(link.id)));
+    const real=folder?realPlace(folder):"",taken=this.state.links.find(link=>(!real||liesIn(link.serverPath,real))&&(link.onDevice&&!link.released||this.syncing.has(link.id)));
     if(taken)throw fault(taken.onDevice?"FOLDER_ON_PC":"FOLDER_SYNCING","This folder is being worked on on the PC.",409,{errorParams:{name:taken.name}});
     return this.counted(this.serverStarts,real,start);
   }
@@ -238,16 +334,17 @@ export class PcFolders{
 
   /** Brings finished work back. Runs every few seconds, so it also goes on after a restart or a lost connection. */
   async tick(moving:(linkId:string)=>boolean){
-    if(this.ticking)return;this.ticking=true;
-    try{
-      if(this.now()-this.purgedAt>6*60*60_000){this.purgedAt=this.now();for(const link of this.state.links)try{const{home,real}=await this.serverFolder(link.serverWorkspaceId,link.path);new FolderFiles(real,home,link.id).purge(this.now());}catch{/* the folder is gone */}}
-      for(const link of [...this.state.links]){
-        if(!link.onDevice||this.syncing.has(link.id)||moving(link.id)||!this.deps.workerHub.isOnline(link.hostId))continue;
-        if(link.problem&&(QUESTIONS.has(link.problem.code)||this.now()-Date.parse(link.problem.at)<RETRY_MS))continue;
-        if(await this.deviceBusy(link)||link.released&&await this.serverBusy(link))continue;
+    if(this.now()-this.purgedAt>6*60*60_000){this.purgedAt=this.now();for(const link of this.state.links)try{const{home,real}=await this.serverFolder(link.serverWorkspaceId,link.path);new FolderFiles(real,home,link.id).purge(this.now());}catch{/* the folder is gone */}}
+    // Side by side: a long copy of one folder does not keep the others waiting.
+    await Promise.all(this.state.links.map(async link=>{
+      if(this.returning.has(link.id))return;this.returning.add(link.id);
+      try{
+        if(!link.onDevice||this.syncing.has(link.id)||moving(link.id)||!this.deps.workerHub.isOnline(link.hostId))return;
+        if(link.problem&&(QUESTIONS.has(link.problem.code)||this.now()-Date.parse(link.problem.at)<RETRY_MS))return;
+        if(await this.deviceBusy(link)||link.released&&await this.serverBusy(link))return;
         await this.toServer(link).catch(error=>{if(!(error instanceof SyncStop)&&!offline(error)&&!known(error))this.deps.warn(error,"Files could not be brought back from the PC.");});
-      }
-    }finally{this.ticking=false;}
+      }finally{this.returning.delete(link.id);}
+    }));
   }
 
   async resolve(id:string,answer:{choices:Array<{path:string;use:SideName}>;rest?:SideName|null;deleted?:"apply"|"restore"|null}){
@@ -289,11 +386,11 @@ export class PcFolders{
   /** Ends the link. The files stay on both computers. */
   async forget(id:string){
     const link=this.get(id);if(link.onDevice&&!link.released||this.syncing.has(id))throw fault("FOLDER_ON_PC","This folder is being worked on on the PC.",409,{errorParams:{name:link.name}});
-    this.state.links=this.state.links.filter(item=>item!==link);await this.save();fs.rmSync(this.baseFile(link),{force:true});
+    this.state.links=this.state.links.filter(item=>item!==link);await this.save();fs.rmSync(this.baseFile(link),{force:true});fs.rmSync(this.heldFile(link),{force:true});
   }
   view():PcFolderView[]{return this.state.links.filter(link=>link.hostId===this.deps.deviceHostId()).map(link=>({
     id:link.id,serverWorkspaceId:link.serverWorkspaceId,path:link.path,deviceWorkspaceId:link.deviceWorkspaceId,name:link.name,devicePath:link.devicePath,onDevice:link.onDevice,released:link.released,lastSyncedAt:link.lastSyncedAt,lastReturnedAt:link.lastReturnedAt,
     problem:link.problem&&{code:link.problem.code,files:link.problem.files,conflicts:link.problem.conflicts.slice(0,CONFLICTS_SHOWN),conflictCount:link.problem.conflicts.length,deleted:link.problem.deleted,at:link.problem.at},
-    progress:this.syncing.get(link.id)??null,left:link.left,secrets:link.secrets,unread:link.unread,history:link.history.filter(item=>this.now()-Date.parse(item.at)<HISTORY_MS).slice(-10).reverse()
+    progress:this.syncing.get(link.id)??null,left:link.left,secrets:link.secrets,unread:link.unread,held:link.held??null,history:link.history.filter(item=>this.now()-Date.parse(item.at)<HISTORY_MS).slice(-10).reverse()
   }));}
 }

@@ -1,4 +1,4 @@
-import { requestOutcome } from "./api-client";
+import { outcomeFailure, requestOutcome } from "./api-client";
 import { verifyingSends } from "./connection";
 
 // Text typed but not sent yet, kept across a reload. One small record per input
@@ -100,12 +100,14 @@ export function draftSendFailed(key:string,sendKey:string,error:unknown){
  * If this draft was being sent, find out what happened: from the send itself
  * while this page still waits for it, otherwise (a reload) from the server.
  * Resolves true when the text did arrive; the input was told to drop it.
+ * A send that a reload cut off has nobody left to report it: onUnsent gets why it did not go.
  */
-export async function draftAlreadySent(key:string){
+export async function draftAlreadySent(key:string,onUnsent?:(error:Error)=>void){
   const sendKey=key?read()[key]?.sendKey:undefined;if(!sendKey)return false;
   const own=sending.get(sendKey);if(own)return own.done;
   verifyingSends.update(count=>count+1);
   let outcome;try{outcome=await requestOutcome(sendKey);}finally{verifyingSends.update(count=>count-1);}
+  if(outcome.state!=="completed")onUnsent?.(outcomeFailure(outcome));
   if(outcome.state==="unknown"||outcome.state==="pending")return false;
   settleDraftSending(key,sendKey,outcome.state==="completed");
   return outcome.state==="completed";

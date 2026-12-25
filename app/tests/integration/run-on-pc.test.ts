@@ -19,8 +19,10 @@ const fixture=path.join(app,"tests/fixtures/fake-agent-cli.mjs");
 const install=(folder:string,names:string[])=>{fs.mkdirSync(folder,{recursive:true});for(const name of names){fs.copyFileSync(fixture,path.join(folder,name));fs.chmodSync(path.join(folder,name),0o755);}};
 const inherited=Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith("CLAUDEX_")&&!["VITEST","NODE_ENV","HOME","PATH"].includes(key)));
 const systemPath=`${path.dirname(process.execPath)}:/usr/bin:/bin`;
-async function api(method:string,url:string,body?:unknown,status=200){
+async function api(method:string,url:string,body?:unknown,status=200):Promise<any>{
   const answer=await fetch(`${origin}${url}`,{method,headers:{"x-claudex-workhouse-test-user":"admin@example.com","x-claudex-workhouse-request":"1",origin,...(body?{"content-type":"application/json","idempotency-key":crypto.randomUUID()}:{})},...(body?{body:JSON.stringify(body)}:{})}),value=await answer.json().catch(()=>null) as any;
+  // The tests start more sessions in a minute than a person may.
+  if(answer.status===429&&status!==429){await new Promise(resolve=>setTimeout(resolve,1_000*(Number(value?.errorParams?.seconds)||5)));return api(method,url,body,status);}
   if(answer.status!==status)throw new Error(`${method} ${url}: ${answer.status} ${JSON.stringify(value)} ${reason()}`);return value;
 }
 async function until<T>(read:()=>Promise<T|null|undefined|false>|T|null|undefined|false,what:string,ms=30_000):Promise<T>{for(const end=Date.now()+ms;;){const value=await read();if(value)return value;if(Date.now()>end)throw new Error(`Timed out: ${what} ${reason()}`);await new Promise(resolve=>setTimeout(resolve,400));}}
@@ -54,7 +56,7 @@ beforeAll(async()=>{
 afterAll(async()=>{await end(worker);await end(server);docker?.closeAllConnections();docker?.close();fs.rmSync(root,{recursive:true,force:true,maxRetries:5,retryDelay:200});},40_000);
 
 describe.each([["claude","claude"],["codex","codex"],["antigravity","agy"]] as const)("%s on the PC",(provider,binary)=>{
-  const folder=`${binary} 봇`,server=()=>path.join(nas,folder),mine=(where:string)=>calls(where).filter(item=>item.name===binary);
+  const folder=`${binary} 앱`,server=()=>path.join(nas,folder),mine=(where:string)=>calls(where).filter(item=>item.name===binary);
   let taskId="",device="",model:string|null=null;
   it("starts with a copy of one folder and sends its files back",async()=>{
     fs.mkdirSync(server());fs.writeFileSync(path.join(server(),"설명.md"),"안녕");fs.writeFileSync(path.join(server(),".env"),"TOKEN=1");
@@ -63,14 +65,15 @@ describe.each([["claude","claude"],["codex","codex"],["antigravity","agy"]] as c
     expect(await api("POST","/api/run-on-pc/preview",{workspaceId,folder})).toMatchObject({files:1,secrets:{names:[".env"]}});
     const{run}=await api("POST","/api/run-on-pc/tasks",{provider,model,projectId:"p",workspaceId,folder,prompt:"WRITE first.txt",automationLevel:"full",dangerConfirmation:true,fullAccessAcknowledged:true,acknowledgementVersion:1}),done=await runEnds(run.id);expect(done).toMatchObject({state:"done",copied:1,excluded:[".env"]});taskId=done.taskId;
     await thread(provider,taskId);await returned(folder);device=(await link(folder)).devicePath;expect(path.dirname(device)).toBe(space);
-    expect(mine(pcBin).at(-1)).toMatchObject({cwd:device,resumed:false});expect(mine(pcBin).at(-1).prompt).toContain("no .git folder");expect(mine(serverBin)).toEqual([]);
+    expect(mine(pcBin).at(-1)).toMatchObject({cwd:device,resumed:false});expect(mine(pcBin).at(-1).prompt).toContain("no .git folder");expect(mine(pcBin).at(-1).prompt).toMatch(/Programs on this computer: .*Node\.js/);expect(mine(pcBin).at(-1).prompt).not.toContain("Large files stayed");expect(mine(serverBin)).toEqual([]);
     expect(fs.readFileSync(path.join(server(),"first.txt"),"utf8")).toBe(`${binary} wrote first.txt`);expect(fs.readdirSync(device).sort()).toEqual([".workhouse","first.txt","설명.md"].sort());
   },90_000);
-  it("continues the same conversation there with the newest server files, and closes the folder on the server meanwhile",async()=>{
+  it("continues the same conversation there with the newest server files, while a session of the server works beside it",async()=>{
     fs.writeFileSync(path.join(server(),"설명.md"),"서버에서 고침");const before=(await thread(provider,taskId)).threadId;
     const{task}=await api("POST",`/api/tasks/${provider}/${encodeURIComponent(taskId)}/messages`,{prompt:"WAIT then WRITE second.txt"});taskId=task.id;
     await until(()=>mine(pcBin).length===2,"the second turn starts");expect(mine(pcBin)[1]).toMatchObject({cwd:device,resumed:true,session:before});expect(fs.readFileSync(path.join(device,"설명.md"),"utf8")).toBe("서버에서 고침");
-    expect(await api("POST","/api/tasks",{provider,model,projectId:"p",workspaceId,prompt:"WRITE no.txt",automationLevel:"full",dangerConfirmation:true,fullAccessAcknowledged:true,acknowledgementVersion:1},409)).toMatchObject({code:"FOLDER_ON_PC"});
+    const beside=(await api("POST","/api/tasks",{provider,model,projectId:"p",workspaceId,prompt:"WRITE beside.txt",automationLevel:"full",dangerConfirmation:true,fullAccessAcknowledged:true,acknowledgementVersion:1})).task;await thread(provider,beside.id);
+    expect(beside.prompt).toBe("WRITE beside.txt");expect(mine(serverBin).at(-1)).toMatchObject({cwd:nas});expect(mine(serverBin).at(-1).prompt).toContain(`being worked on on another computer right now:\n- ${JSON.stringify(folder)}`);expect(fs.existsSync(path.join(nas,"beside.txt"))).toBe(true);
     fs.writeFileSync(path.join(pcBin,"go"),"");await thread(provider,taskId);await returned(folder);fs.rmSync(path.join(pcBin,"go"));expect(fs.existsSync(path.join(server(),"second.txt"))).toBe(true);
   },90_000);
   it("moves to the server and back to the PC as one conversation",async()=>{
@@ -82,6 +85,31 @@ describe.each([["claude","claude"],["codex","codex"],["antigravity","agy"]] as c
       expect((await api("GET",`/api/tasks/${provider}/${encodeURIComponent(taskId)}/earlier`)).parts.length).toBeGreaterThan(0);
     }
   },120_000);
+});
+
+describe("work that finds its own way",()=>{
+  const body=(folder:string,prompt:string)=>({provider:"claude",projectId:"p",workspaceId,folder,prompt,automationLevel:"full",dangerConfirmation:true,fullAccessAcknowledged:true,acknowledgementVersion:1});
+  it("starts a large folder with its sources; the task fetches the rest itself and reads files beside it",async()=>{
+    const MB=1024*1024,at=(name:string)=>path.join(nas,"큰 게임",name);fs.mkdirSync(at("영상"),{recursive:true});fs.mkdirSync(at("src"));fs.mkdirSync(path.join(nas,"공용"),{recursive:true});fs.writeFileSync(at("package.json"),"{}");fs.writeFileSync(at("src/a.ts"),"code");fs.writeFileSync(path.join(nas,"공용/규칙.md"),"rules");fs.writeFileSync(path.join(nas,"공용/.env"),"TOKEN=1");
+    for(const [name,size] of [["영상/원본.mp4",300*MB],["영상/짧은.mp4",7*MB]] as const){fs.writeFileSync(at(name),"");fs.truncateSync(at(name),size);}
+    expect(await api("POST","/api/run-on-pc/suggest",{workspaceId,prompt:"큰 게임의 버그를 고쳐 줘"})).toMatchObject({folder:"큰 게임",candidates:expect.arrayContaining([{folder:"큰 게임",reason:"request"}])});
+    expect((await api("POST","/api/run-on-pc/suggest",{workspaceId,prompt:"버그를 고쳐 줘"})).folder).toBeNull();
+    expect(await api("POST","/api/run-on-pc/preview",{workspaceId,folder:"큰 게임"})).toMatchObject({files:4,held:{files:2,bytes:307*MB}});
+    const tools=[["pc_left_out_files_list",{}],["pc_left_out_files_fetch",{paths:["영상/짧은.mp4"]}],["pc_workspace_files_list",{folder:"공용"}],["pc_workspace_file_get",{path:"공용/규칙.md"}],["pc_workspace_file_get",{path:"공용/.env"}],["pc_workspace_file_get",{path:"../../etc/hostname"}]].map(([name,input])=>`TOOL ${name} ${JSON.stringify(input)} END`).join(" ");
+    const{run}=await api("POST","/api/run-on-pc/tasks",body("큰 게임",`${tools} WRITE done.txt`)),done=await runEnds(run.id);await thread("claude",done.taskId);await returned("큰 게임");
+    const prompt=calls(pcBin).at(-1).prompt;expect(prompt).toContain("Large files stayed on the server for now: 2 files, 307 MB");expect(prompt).toContain("pc_workspace_file_get");
+    const answers=JSON.parse(fs.readFileSync(path.join(pcBin,"answers.json"),"utf8"));
+    expect(answers[0]).toMatchObject({total:2});expect(answers[1]).toMatchObject({fetched:["영상/짧은.mp4"]});expect(answers[2]).toMatchObject({entries:[{name:"규칙.md"}],leftOut:1});expect(answers[3]).toMatchObject({path:".workhouse/reference/공용/규칙.md",readOnly:true});expect(answers[4].error).toContain("cannot be read");expect(answers[5].error).toContain("cannot be read");
+    const device=(await link("큰 게임")).devicePath;expect(fs.statSync(path.join(device,"영상/짧은.mp4")).size).toBe(7*MB);expect(fs.existsSync(path.join(device,"영상/원본.mp4"))).toBe(false);expect(fs.readFileSync(path.join(device,".workhouse/reference/공용/규칙.md"),"utf8")).toBe("rules");
+    expect(fs.existsSync(at("done.txt"))).toBe(true);expect(fs.statSync(at("영상/원본.mp4")).size).toBe(300*MB);expect((await link("큰 게임")).problem).toBeNull();
+  },90_000);
+  it("runs in two folders at once while the server works in a third",async()=>{
+    for(const name of ["둘-가","둘-나"]){fs.mkdirSync(path.join(nas,name));fs.writeFileSync(path.join(nas,name,"a.txt"),name);}
+    const runs=await Promise.all(["둘-가","둘-나"].map(async name=>(await api("POST","/api/run-on-pc/tasks",body(name,"WAIT WRITE own.txt"))).run));const done=await Promise.all(runs.map(item=>runEnds(item.id)));
+    expect((await Promise.all(["둘-가","둘-나"].map(link))).every(item=>item.onDevice)).toBe(true);
+    const{task}=await api("POST","/api/tasks",{...body("","WRITE third.txt"),folder:undefined});await thread("claude",task.id);const notice=calls(serverBin).at(-1).prompt;expect(notice).toContain('"둘-가"');expect(notice).toContain('"둘-나"');
+    fs.writeFileSync(path.join(pcBin,"go"),"");for(const item of done)await thread("claude",item.taskId);for(const name of ["둘-가","둘-나"]){await returned(name);expect(fs.existsSync(path.join(nas,name,"own.txt"))).toBe(true);}fs.rmSync(path.join(pcBin,"go"));
+  },90_000);
 });
 
 describe("a folder that a container uses",()=>{

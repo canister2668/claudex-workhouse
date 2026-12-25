@@ -231,6 +231,32 @@ describe("agent Markdown presentation", () => {
       expect(workspaceDownloadHref("/home/me/project/a.md?download=1",remote)).toBe("/api/workspaces/pc/files/download?path=a.md");
       expect(workspaceDownloadHref("/home/me/project/out.apk",remote)).toBe("/api/workspaces/pc/files/download?path=out.apk");
     });
+    it("opens files whose path has spaces, Korean, parentheses, percent signs or a hash",()=>{
+      const spaced={...remote,workspacePath:"/home/me/my work"},view=(path:string)=>`/open-file?${new URLSearchParams({path,workspace:"pc",view:"file"})}`;
+      const link=(target:string)=>/href="([^"]*)"/.exec(parseMarkdown(`앞 [시안](${target}) 뒤`,spaced))?.[1]?.replaceAll("&amp;","&");
+      for(const [target,path] of [
+        ["/home/me/my work/폴더/mock/a.html","폴더/mock/a.html"],["</home/me/my work/폴더/a.html>","폴더/a.html"],["/home/me/my%20work/%ED%8F%B4%EB%8D%94/a.html","폴더/a.html"],
+        ["/home/me/my work/v (1)/a (2).html","v (1)/a (2).html"],["폴더/mock/a.html","폴더/mock/a.html"],["새 폴더/a b.html","새 폴더/a b.html"],["./a%20b(1).html","a b(1).html"],
+        ["/home/me/my work/100% 끝/a.html","100% 끝/a.html"],["/home/me/my work/C# 예제/a.html","C# 예제/a.html"],["file:///home/me/my work/a.html","a.html"],["README.md","README.md"]
+      ])expect(link(target!),target).toBe(view(path!));
+      expect(parseMarkdown("[코드](/home/me/my work/src/a b.cs:12)",spaced)).toContain("path=src%2Fa+b.cs&line=12");
+      expect(parseMarkdown("[메모](새 폴더/a.md?download=1)",spaced)).toContain("/files/download?path=");
+      const picture=parseMarkdown('![그림](/home/me/my work/새 폴더/b (1).jpg "설명") 그리고 ![둘](shots/c d.png)',spaced);
+      expect(picture.match(/<img /g)).toHaveLength(2);expect(picture).toContain("<figcaption>설명</figcaption>");
+      expect(picture).toContain(`path=${new URLSearchParams({p:"새 폴더/b (1).jpg"}).toString().slice(2)}&amp;`);
+    });
+    it("never leads a file link to an app address, and leaves ordinary text and websites alone",()=>{
+      for(const target of ["../other/a.html","../../etc/x y.html","/home/me/other dir/a.html","/home/me/project/%2e%2e/other/a.html","/home/me/project/..%2Fother/a.html"]){const html=parseMarkdown(`[x](${target})`,remote);expect(html,target).not.toContain("<a ");expect(html,target).toContain("<code>");}
+      expect(parseMarkdown("[시안](폴더/a.html)",{})).toBe("<p><code>폴더/a.html</code></p>\n");
+      expect(parseMarkdown("[1](see the note below) `[a](/home/me/project/x y.md)`",remote)).toBe("<p>[1](see the note below) <code>[a](/home/me/project/x y.md)</code></p>\n");
+      for(const target of ["https://example.com/a.html","mailto:a@example.com","#part","/settings"])expect(parseMarkdown(`[x](${target})`,remote)).toContain(`href="${target}"`);
+      expect(parseMarkdown("[x](javascript: a.html)",remote)).not.toContain("<a ");
+    });
+    it("counts a path from the workspace root when the session works in a subfolder",()=>{
+      const below={...remote,workspacePath:"/home/me/project/app",workspaces:[{id:"pc",canonicalPath:"/home/me/project",hostId:"worker-1"}]};
+      expect(workspaceDownloadHref("src/a.html",below)).toContain("path=app%2Fsrc%2Fa.html");
+      expect(workspaceDownloadHref("/home/me/project/b.html",below)).toContain("path=b.html");
+    });
     it("keeps paths outside the workspace as text",()=>{
       for(const path of ["/home/me/other/a.png","/home/me/project/../other/a.png","../other/a.png","/etc/shadow.png"]){const html=parseMarkdown(`![x](${path})`,remote);expect(html).not.toContain("<img");expect(html).toContain(`<code>${path}</code>`);}
     });

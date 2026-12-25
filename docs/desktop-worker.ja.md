@@ -71,6 +71,12 @@ Claudex Workhouse が読むのは公式の状態出力と App Server のアカ�
 
 現在の Worker パッケージはホストごとの認証状態を報告しますが、ログインはデスクトップ上の公式 CLI から直接開始します。NAS の Provider ログイン PTY／デバイスコードブリッジはリモート Worker 向けに一般化されていません。公開パッケージで NAS の接続ボタンがリモートホストへログインすると案内してはいけません。
 
+## PCの作業から管理セッションを使う
+
+このコンピューターで動くClaude、Codex、Gemini、DeepSeek、Ollamaの作業は、サーバーの作業と同じ管理セッションのツールを使えます。サーバーとWorkerの両方に、この機能を含むバージョンが必要です。新しいセッションは同じコンピューターの同じWorkspaceで動き、Workhouseの画面に表示されます。PCで開けるのはClaude、Codex、Geminiです。インストールまたはログインされていないProviderは理由を示して拒否し、別のProviderやモデルには切り替えません。Grokの作業にはまだツールがありません。
+
+Workerは`127.0.0.1`だけに中継を開き、既存のサーバー接続で要求を渡します。アクセストークンはターンごとに新しく作り、Workerの設定にはハッシュだけを保存します。ターンが終わると無効になります。Geminiはツール設定をファイルからしか読まないため、トークンを含む作業専用ファイルをWorkerのフォルダーに作り、ターンの終了後に削除します。Workerの認証情報は作業に渡しません。新しいセッションは、元の作業より高い権限を持てません。
+
 ## 実行とサービスのインストール
 
 フォアグラウンドでは `claudex-workhouse-worker run`、現在ユーザーの自動起動には `claudex-workhouse-worker install-service` を使います。Windows は現在ユーザーのログオンタスク、Linux は `systemd --user`、macOS はユーザー LaunchAgent を使います。Unix での root サービスインストールは拒否されます。

@@ -9,7 +9,8 @@
   import { statusLabel } from "./session-ui";
   import { formatByteLimit, MAX_HTML_PREVIEW_BYTES } from "../server/workspace-limits.js";
   import { highlightCode, matchingBracketOffsets, positionedHighlightCode, type PositionedSyntaxToken, type SyntaxToken } from "./syntax-highlight";
-  import { filterWorkspaceEntries, forgetWorkspaceDraft, lineChangeCount, rememberWorkspaceDraft, workspaceDraft, workspaceFileDownloadHref, workspaceLineDiff, type WorkspaceEditorSnapshot } from "./workspace-viewer-state";
+  import { filterWorkspaceEntries, forgetWorkspaceDraft, lineChangeCount, rememberWorkspaceDraft, workspaceDraft, previewableImage, workspaceFileDownloadHref, workspaceFilePreviewHref, workspaceLineDiff, type WorkspaceEditorSnapshot } from "./workspace-viewer-state";
+  import { explainFailedImage } from "./file-failure";
   import { selectWorkspaceViewerLayout, type WorkspaceViewerLayout, type WorkspaceViewerLayoutState } from "./workspace-viewer-layout";
 
   export let api:(path:string,init?:RequestInit)=>Promise<any>;
@@ -60,6 +61,8 @@
   $: changedLineCount=base?lineChangeCount(base.content,draft):0;
   $: locationLabel=section==="files"?(active?.relativePath??file?.relativePath??listing?.current?.relativePath??"."):$t("git.title");
   $: downloadHref=workspaceFileDownloadHref(workspace.id,file?.relativePath??active?.relativePath);
+  $: imagePath=file?.binary?String(file.relativePath??active?.relativePath??active?.name??""):"";
+  $: imageHref=imagePath&&previewableImage(imagePath)?workspaceFilePreviewHref(workspace.id,imagePath,"workspace"):null;
   $: htmlPreviewAvailable=Boolean(active&&active.type==="file"&&(active.size??0)<=MAX_HTML_PREVIEW_BYTES&&/\.html?$/i.test(active.relativePath??active.name)&&!file?.binary);
   $: orderedSessions=[...relatedSessions].sort((left,right)=>Number(right.id===sourceTaskId)-Number(left.id===sourceTaskId)||right.updatedAt.localeCompare(left.updatedAt));
   $: activeSessionCount=relatedSessions.filter(item=>["pending","queued","running","waiting","unknown"].includes(item.status)).length;
@@ -432,7 +435,8 @@
           {:else if file?.requiresConfirmation}
             <div class="sensitive"><strong>{$t("workspace.sensitive")}</strong><p>{$t("workspace.sensitiveBody")}</p><button onclick={()=>active&&read(active,true)}>{$t("workspace.openSensitive")}</button></div>
           {:else if file?.binary}
-            <div class="empty">{$t("workspace.binary")}</div>
+            {#if imageHref}{#key imageHref}<div class="image-view"><img src={imageHref} alt={active?.name??""} onerror={(event)=>void explainFailedImage(event.currentTarget as HTMLImageElement)}/></div>{/key}
+            {:else}<div class="empty">{$t("workspace.binary")}</div>{/if}
           {:else if file?.content!==undefined&&file?.content!==null}
             <pre class="code" class:wrap-lines={lineWrap}>{#each highlightedLines as line,index}<span data-code-line={index+1} class:referenced-line={referencedLine===index+1}><i>{index+1}</i><code>{#each line as token}<b class={token.kind}>{token.text}</b>{/each}</code></span>{/each}</pre>
             {#if picked&&onask}<button type="button" class="ask-lines" onmousedown={(event)=>event.preventDefault()} onclick={askPicked}><WandSparkles size={15}/>{$t("workspace.askLines",{range:picked.from===picked.to?String(picked.from):`${picked.from}–${picked.to}`})}</button>{/if}
@@ -650,6 +654,8 @@
   .conflict-editor footer{justify-content:flex-end}
 
   .more{align-self:center;min-height:36px;padding:0 var(--space-4);border:1px solid var(--line);border-radius:var(--radius-pill);background:var(--surface-2);color:var(--text);font-size:var(--text-sm);font-weight:600}
+  .image-view{display:grid;grid-template-columns:minmax(0,1fr);place-items:center;min-height:0;padding:var(--space-3)}
+  .image-view img{display:block;max-width:100%;max-height:75dvh;object-fit:contain}
   .sensitive,.empty{padding:var(--space-4);border:1px solid var(--line);border-radius:var(--radius-md);background:var(--surface-2);color:var(--muted);font-size:var(--text-sm)}
   .sensitive strong{color:var(--text)}
   .sensitive button{min-height:36px;padding:0 var(--space-3);border:1px solid var(--line-strong);border-radius:var(--radius-sm);background:var(--surface);color:var(--text);font-weight:600}

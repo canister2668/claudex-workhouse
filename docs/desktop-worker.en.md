@@ -71,6 +71,12 @@ Claudex Workhouse reads only official status output/App Server account state. It
 
 The current Worker package reports per-host authentication state, but starts login through the official CLI on the desktop itself. The NAS provider-login PTY/device-code bridge has not been generalized to remote Workers; public packages must not imply that the NAS connection button logs a remote host in.
 
+## Managed sessions from a task on this computer
+
+Claude, Codex, Gemini, DeepSeek and Ollama tasks on this computer have the same managed-session tools as tasks on the server. Both the server and the Worker need a version with this feature. A new session runs on the same computer in the same Workspace and is visible in Workhouse. Claude, Codex and Gemini can be opened on a PC. A provider that is not installed or not signed in is refused with the reason, and no other provider or model takes its place. Grok tasks do not have the tools yet.
+
+The Worker opens a relay on `127.0.0.1` only and passes requests over its existing server connection. Every turn gets a new access token, only its hash is kept in the Worker settings, and it stops working when the turn ends. Gemini reads tool settings from files only, so the Worker writes a private file with the token for that task and removes it after the turn. The Worker credential is never given to a task. A new session cannot have more authority than the task that asked for it.
+
 ## Run and service install
 
 Use `claudex-workhouse-worker run` in the foreground or `claudex-workhouse-worker install-service` for current-user auto-start. Windows uses a current-user logon task, Linux a `systemd --user` service, and macOS a user LaunchAgent. Root service installation is rejected on Unix.

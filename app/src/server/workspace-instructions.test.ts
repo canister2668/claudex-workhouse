@@ -1,8 +1,14 @@
 import fs from"node:fs";import os from"node:os";import path from"node:path";
 import{describe,expect,it}from"vitest";
-import{createWorkspaceInstructionSnapshot,MAX_WORKSPACE_INSTRUCTION_SNAPSHOT_BYTES,normalizeWorkspaceInstructionProfile,ownerEditedWorkspaceInstructionProfile,promptWithWorkspaceInstructions,repositoryWorkspaceInstructions,workspaceInstructionCompactionMetadata,workspaceInstructionFollowUpMetadata,workspaceInstructionRecoveryMetadata,workspaceInstructionTaskTitle}from"./workspace-instructions.js";
+import{writtenRequest}from"./moved-prompt.js";
+import{createWorkspaceInstructionSnapshot,MAX_WORKSPACE_INSTRUCTION_SNAPSHOT_BYTES,normalizeWorkspaceInstructionProfile,ownerEditedWorkspaceInstructionProfile,promptWithPcNotice,promptWithWorkspaceInstructions,repositoryWorkspaceInstructions,workspaceInstructionCompactionMetadata,workspaceInstructionFollowUpMetadata,workspaceInstructionRecoveryMetadata,workspaceInstructionTaskTitle}from"./workspace-instructions.js";
 
 describe("workspace instructions",()=>{
+  it("tells about folders on the PC without showing it as the owner's words",()=>{
+    const snapshot=createWorkspaceInstructionSnapshot({workspaceId:"w",workspaceName:"w",repositorySources:[],profile:normalizeWorkspaceInstructionProfile({enabled:true,sourceMode:"managed",markdown:"rules"})})!;
+    for(const prompt of ["fix it",promptWithWorkspaceInstructions("fix it",snapshot),promptWithWorkspaceInstructions("fix it",snapshot,{referenceOnly:true}),promptWithWorkspaceInstructions("fix it",null,{characterDirective:"Be brief."})]){const sent=promptWithPcNotice(prompt,"NOTICE");expect(sent).toContain("NOTICE");expect(writtenRequest(sent)).toBe("fix it");}
+    expect(promptWithPcNotice("fix it",null)).toBe("fix it");expect(promptWithPcNotice("/compact","NOTICE")).toBe("/compact");
+  });
   it("normalizes a versioned disabled profile",()=>{expect(normalizeWorkspaceInstructionProfile(undefined)).toMatchObject({version:1,enabled:false,revision:0});});
   it("defaults legacy stored profiles to owner-only agent editing",()=>{expect(normalizeWorkspaceInstructionProfile({version:1,enabled:true,sourceMode:"managed",markdown:"legacy",revision:2})).toMatchObject({agentEditable:false,lastEditedBy:"owner",lastEditedTaskId:null});});
   it("forces owner provenance when the browser saves an agent-edited profile",()=>{expect(ownerEditedWorkspaceInstructionProfile({enabled:true,markdown:"owner update",agentEditable:true,lastEditedBy:"agent",lastEditedTaskId:"codex:old",revision:8},8,"2026-08-07T01:00:00.000Z")).toMatchObject({revision:9,lastEditedBy:"owner",lastEditedTaskId:null,agentEditable:true});});

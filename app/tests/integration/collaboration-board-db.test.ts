@@ -2,10 +2,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
 import { afterEach,describe,expect,it } from "vitest";
 import { DeckDatabase } from "../../src/server/db/client.js";
 import type { WorkChain,WorkChainEvent } from "../../src/server/types.js";
+import {sqliteExec} from "../fixtures/sqlite.js";
 
 const created:string[]=[];
 afterEach(()=>{for(const base of created.splice(0))for(const suffix of["","-wal","-shm"])if(fs.existsSync(base+suffix))fs.unlinkSync(base+suffix);});
@@ -68,7 +68,7 @@ describe("Collaboration Board database",()=>{
   it("additively migrates an existing work_chains table without exposing its rows",async()=>{
     const file=path.join(os.tmpdir(),`collaboration-board-legacy-${process.pid}-${Date.now()}.sqlite`);created.push(file);const now=new Date().toISOString();
     const sql=`PRAGMA foreign_keys=ON;CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,slug TEXT NOT NULL UNIQUE,description TEXT,default_provider TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,archived_at TEXT);INSERT INTO projects VALUES('project','Project','project',NULL,NULL,'${now}','${now}',NULL);CREATE TABLE work_chains(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),title TEXT NOT NULL,root_session_id TEXT,active_session_id TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,archived_at TEXT);INSERT INTO work_chains VALUES('legacy','project','Legacy',NULL,NULL,'${now}','${now}',NULL);`;
-    const seeded=spawnSync("sqlite3",[file],{input:sql,encoding:"utf8"});expect(seeded.status,seeded.stderr).toBe(0);
+    sqliteExec(file,sql);
     const db=new DeckDatabase(worker(),file);await db.ping();expect(await db.getWorkChain("legacy")).toMatchObject({boardVisible:false,boardStatus:"queued",priority:"normal",revision:1});expect(await db.listBoardCards()).toEqual([]);await db.close();
   });
 });

@@ -812,7 +812,7 @@ try:
         db.execute("INSERT INTO schema_migrations(version,applied_at,description) VALUES(10,datetime('now'),'Claudex Workhouse canonical identity and root migration')")
     # The install root may move again after a verified staging run. Reconcile
     # generated paths on every startup before updating the protected workspace.
-    current_workspace=db.execute("SELECT canonical_path FROM workspaces WHERE project_id=? ORDER BY created_at LIMIT 1",(product,)).fetchone()
+    current_workspace=db.execute("SELECT canonical_path FROM workspaces WHERE project_id=? AND host_id='local' ORDER BY created_at LIMIT 1",(product,)).fetchone()
     current_root=current_workspace[0] if current_workspace and current_workspace[0] else new_root
     if current_root!=new_root:
         for table,column in [
@@ -825,9 +825,9 @@ try:
             db.execute(f"UPDATE {table} SET {column}=REPLACE({column},?,?) WHERE {column} IS NOT NULL",(current_root,new_root))
         db.execute("UPDATE workspace_roots SET canonical_path=REPLACE(canonical_path,?,?) WHERE canonical_path=? OR canonical_path LIKE ?",(current_root,new_root,current_root,f"{current_root}/%"))
     db.execute("UPDATE workspaces SET last_git_status_json=REPLACE(last_git_status_json,?,?) WHERE last_git_status_json IS NOT NULL",(previous_root,new_root))
-    db.execute("UPDATE tasks SET cwd=? WHERE project_id=? AND cwd IS NOT NULL AND cwd<>?",(new_root,product,new_root))
-    db.execute("UPDATE codex_threads SET cwd=? WHERE project_id=? AND cwd IS NOT NULL AND cwd<>?",(new_root,product,new_root))
-    db.execute("UPDATE workspaces SET canonical_path=?,relative_path='.',display_name='Claudex Workhouse' WHERE project_id=?",(new_root,product))
+    db.execute("UPDATE tasks SET cwd=? WHERE project_id=? AND COALESCE(execution_host_id,'local')='local' AND cwd IS NOT NULL AND cwd<>?",(new_root,product,new_root))
+    db.execute("UPDATE codex_threads SET cwd=? WHERE project_id=? AND COALESCE(execution_host_id,'local')='local' AND cwd IS NOT NULL AND cwd<>?",(new_root,product,new_root))
+    db.execute("UPDATE workspaces SET canonical_path=?,relative_path='.',display_name='Claudex Workhouse' WHERE project_id=? AND host_id='local'",(new_root,product))
     db.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at,description) VALUES(2,datetime('now'),'Codex full session management')")
     db.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at,description) VALUES(3,datetime('now'),'Execution hosts, workspaces, handoff and work chains')")
     db.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at,description) VALUES(4,datetime('now'),'Push subscriptions and installation settings')")

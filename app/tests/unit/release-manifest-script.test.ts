@@ -5,6 +5,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
 import { createReleaseManifest } from "../../scripts/create-release-manifest.mjs";
+import {folderEntries,writeTestZip} from "../fixtures/zip.js";
 import {
   verifyReleaseManifest,
   type ReleaseVerificationPolicy
@@ -70,9 +71,11 @@ function createWorkerArchive(
     directory,
     `${rootName}.${platform==="windows"?"zip":"tar.gz"}`
   );
-  const result=platform==="windows"
-    ?spawnSync("zip",["-qr",archive,rootName],{cwd:directory,encoding:"utf8"})
-    :spawnSync("tar",["-czf",archive,rootName],{cwd:directory,encoding:"utf8"});
+  if(platform==="windows"){
+    writeTestZip(archive,folderEntries(directory,rootName));
+    return archive;
+  }
+  const result=spawnSync("tar",["-czf",archive,rootName],{cwd:directory,encoding:"utf8"});
   if(result.status!==0)throw new Error(result.stderr||`could not create ${archive}`);
   return archive;
 }
@@ -84,8 +87,7 @@ function createWindowsPortable(directory:string){
   fs.writeFileSync(path.join(root,"current.json"),JSON.stringify({schemaVersion:1,version:"1.0.10",payloadDirectory:"payload/1.0.10",previousVersion:null}));
   fs.writeFileSync(path.join(root,"payload-manifest.json"),JSON.stringify({schemaVersion:1,product:"claudex-workhouse-windows-server",version:"1.0.10",architecture:"x64",files:[]}));
   const archive=path.join(directory,"claudex-workhouse-server-windows-x64-portable.zip");
-  const result=spawnSync("zip",["-qr",archive,rootName],{cwd:directory,encoding:"utf8"});
-  if(result.status!==0)throw new Error(result.stderr||`could not create ${archive}`);
+  writeTestZip(archive,folderEntries(directory,rootName));
   return archive;
 }
 
@@ -268,29 +270,34 @@ describe("release manifest publishing script",()=>{
   it("refuses Windows ZIP links before signing the release manifest",()=>{
     const value=fixture();
     const root=path.join(value.directory,"claudex-workhouse-worker-windows-x64");
-    const link=path.join(root,"runtime-link");
-    fs.symlinkSync("VERSION",link);
-    const result=spawnSync("zip",[
-      "-qy",
-      value.environment.CLAUDEX_WORKHOUSE_WINDOWS_X64_PACKAGE,
-      `${path.basename(root)}/runtime-link`
-    ],{cwd:value.directory,encoding:"utf8"});
-    expect(result.status,result.stderr).toBe(0);
+    fs.symlinkSync("VERSION",path.join(root,"runtime-link"));
+    writeTestZip(value.environment.CLAUDEX_WORKHOUSE_WINDOWS_X64_PACKAGE,folderEntries(value.directory,path.basename(root)));
     expect(()=>createReleaseManifest(value.environment)).toThrow(/link, reparse point, or special/);
   });
 
   it("refuses case-colliding Windows ZIP paths before signing",()=>{
     const value=fixture();
     const root=path.join(value.directory,"claudex-workhouse-worker-windows-x64");
-    fs.writeFileSync(path.join(root,"Case.txt"),"upper");
-    fs.writeFileSync(path.join(root,"case.txt"),"lower");
-    const result=spawnSync("zip",[
-      "-q",
-      value.environment.CLAUDEX_WORKHOUSE_WINDOWS_X64_PACKAGE,
-      `${path.basename(root)}/Case.txt`,
-      `${path.basename(root)}/case.txt`
-    ],{cwd:value.directory,encoding:"utf8"});
-    expect(result.status,result.stderr).toBe(0);
+    writeTestZip(value.environment.CLAUDEX_WORKHOUSE_WINDOWS_X64_PACKAGE,[
+      ...folderEntries(value.directory,path.basename(root)),
+      {name:`${path.basename(root)}/Case.txt`,content:"upper",mode:0o100600},
+      {name:`${path.basename(root)}/case.txt`,content:"lower",mode:0o100600}
+    ]);
     expect(()=>createReleaseManifest(value.environment)).toThrow(/duplicate archive path/);
+  });
+
+  it("refuses a Windows ZIP whose stored file data is damaged",()=>{
+    const value=fixture(),archive=value.environment.CLAUDEX_WORKHOUSE_WINDOWS_X64_PACKAGE;
+    const bytes=fs.readFileSync(archive),position=bytes.indexOf("synthetic-node-runtime");
+    expect(position).toBeGreaterThan(0);
+    bytes[position]^=1;fs.writeFileSync(archive,bytes);
+    expect(()=>createReleaseManifest(value.environment)).toThrow(/node\.exe could not be inspected: .*checksum/);
+  });
+
+  it("refuses a Windows ZIP whose local header names another file",()=>{
+    const value=fixture(),archive=value.environment.CLAUDEX_WORKHOUSE_WINDOWS_X64_PACKAGE;
+    const bytes=fs.readFileSync(archive),position=bytes.indexOf("/node.exe");
+    bytes.write("/evil.exe",position);fs.writeFileSync(archive,bytes);
+    expect(()=>createReleaseManifest(value.environment)).toThrow(/node\.exe could not be inspected: .*local header/);
   });
 });

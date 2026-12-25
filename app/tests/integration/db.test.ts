@@ -3,33 +3,13 @@ import os from "node:os";
 import path from "node:path";
 import { observedTokenUsage,mapAntigravityQuotaError } from "../../src/server/quota.js";
 import crypto from "node:crypto";
-import { spawnSync } from "node:child_process";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { DeckDatabase,runWithDatabaseRequestTrace,type DatabaseRequestTrace } from "../../src/server/db/client.js";
+import {sqliteExec,sqliteValue} from "../fixtures/sqlite.js";
 import type { DeckTask } from "../../src/server/types.js";
 
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(),"claudex-workhouse-db-test-"));
 const created: string[] = [];
-async function seedDatabase(dbPath:string,sql:string){
-  if(process.env.CLAUDEX_WORKHOUSE_DB_WORKER==="node"){
-    const{default:Database}=await import("better-sqlite3");
-    const seeded=new Database(dbPath);
-    try{seeded.exec(sql);}finally{seeded.close();}
-    return;
-  }
-  const seeded=spawnSync("sqlite3",[dbPath],{input:sql,encoding:"utf8"});
-  expect(seeded.status,seeded.stderr).toBe(0);
-}
-async function quickCheck(dbPath:string){
-  if(process.env.CLAUDEX_WORKHOUSE_DB_WORKER==="node"){
-    const{default:Database}=await import("better-sqlite3");
-    const checked=new Database(dbPath,{readonly:true,fileMustExist:true});
-    try{return String(Object.values((checked.pragma("quick_check")as Array<Record<string,unknown>>)[0]!)[0]);}
-    finally{checked.close();}
-  }
-  return spawnSync("sqlite3",[dbPath,"PRAGMA quick_check;"],{encoding:"utf8"}).stdout.trim();
-}
-
 afterAll(()=>fs.rmSync(dataDir,{recursive:true,force:true}));
 afterEach(() => {
   for (const base of created.splice(0)) for (const suffix of ["", "-wal", "-shm"]) if (fs.existsSync(base + suffix)) fs.unlinkSync(base + suffix);
@@ -47,6 +27,21 @@ describe("Claudex Workhouse SQLite worker", () => {
       expect(trace.operations[0].workerMs).toBeGreaterThanOrEqual(0);
       expect(trace.operations[0].responseBytes).toBeGreaterThan(0);
     }finally{await db.close();}
+  });
+
+  it("starts with several PC folders of its own project, and moves only the paths of this server",async()=>{
+    // The root follows from the place of the database: <root>/data/<file>.
+    const root=fs.mkdtempSync(path.join(dataDir,"root-")),dbPath=path.join(root,"data","own.sqlite"),worker=path.resolve("src/server/db/sqlite-worker.py");fs.mkdirSync(path.dirname(dbPath));
+    const first=new DeckDatabase(worker,dbPath);await first.ping();
+    const now=new Date().toISOString(),task={provider:"claude",threadId:null,projectId:"claudex-workhouse",title:"t",prompt:"p",status:"completed",createdAt:now,updatedAt:now,result:null,error:null,log:null,phase:null,pid:null,owned:true,metadata:{}};
+    await first.upsertTask({...task,id:"claude:nas",nativeId:"nas"} as unknown as DeckTask);await first.upsertTask({...task,id:"claude:remote:pc",nativeId:"pc"} as unknown as DeckTask);await first.close();
+    const row=(id:string,host:string,folder:string)=>`INSERT INTO workspaces(id,project_id,host_id,root_id,relative_path,canonical_path,display_name,workspace_type,created_at,updated_at) VALUES('${id}','claudex-workhouse','${host}','r','.','${folder}','${id}','directory','${now}','${now}');`;
+    sqliteExec(dbPath,`${row("nas","local","/old/root")}${row("pc-a","pc","/home/me/a")}${row("pc-b","pc","/home/me/b")}UPDATE tasks SET cwd='/old/root',execution_host_id='local' WHERE id='claude:nas';UPDATE tasks SET cwd='/home/me/a',execution_host_id='pc' WHERE id='claude:remote:pc';`);
+    const db=new DeckDatabase(worker,dbPath);try{await db.ping();}finally{await db.close();}
+    const value=(table:string,column:string,id:string)=>sqliteValue(dbPath,`SELECT ${column} FROM ${table} WHERE id='${id}'`);
+    expect(["nas","pc-a","pc-b"].map(id=>value("workspaces","canonical_path",id))).toEqual([root,"/home/me/a","/home/me/b"]);
+    expect(value("workspaces","display_name","pc-a")).toBe("pc-a");
+    expect(["claude:nas","claude:remote:pc"].map(id=>value("tasks","cwd",id))).toEqual([root,"/home/me/a"]);
   });
 
   it("uses WAL, stores tasks, and deduplicates idempotency keys", async () => {
@@ -152,7 +147,7 @@ describe("Claudex Workhouse SQLite worker", () => {
     const db=new DeckDatabase(path.resolve("src/server/db/sqlite-worker.py"),dbPath);
     try{
       await db.ping();
-      await seedDatabase(dbPath,`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<501)
+      sqliteExec(dbPath,`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<501)
         INSERT INTO tasks(id,provider,native_id,project_id,title,prompt,status,created_at,updated_at)
         SELECT 'task-'||i,'codex','native-'||i,'p','test','',CASE WHEN i IN (1,2,499) THEN 'running' ELSE 'completed' END,
           '2026-01-01',printf('%06d',i) FROM ids`);
@@ -198,7 +193,7 @@ describe("Claudex Workhouse SQLite worker", () => {
     expect(await db.listCollaborationSessions(false,{summary:true,excludeAssist:true})).toEqual([]);
     expect(await db.listAssistIndex(false)).toEqual([{id,title:"summary",status:"completed",mode:"assist",sourceTaskId:null,workChainId:null,updatedAt:now}]);
     expect(await db.pollCollaborationList(false,version)).toEqual({unchanged:true});
-    await seedDatabase(dbPath,`UPDATE collaboration_sessions SET work_chain_id='board' WHERE id='${id}'`);
+    sqliteExec(dbPath,`UPDATE collaboration_sessions SET work_chain_id='board' WHERE id='${id}'`);
     expect(await db.pollCollaborationList(false,version)).toMatchObject({assists:[{id,workChainId:"board"}]});
     expect(summary.metadata).toEqual({conclusionMarkdown:{relativePath:"a.md"},participantNicknames:{codex:"c"}});expect(summary.currentTurnCounts).toEqual({codex:0});
     expect(await db.listConversationDocumentSessions()).toEqual([]);
@@ -228,22 +223,22 @@ describe("Claudex Workhouse SQLite worker", () => {
   it("migrates v5 collaboration sessions to Debate without losing existing wrappers",async()=>{
     const dbPath=path.join(dataDir,`test-v5-${process.pid}-${Date.now()}.sqlite`);created.push(dbPath);const now=new Date().toISOString(),oldId=crypto.randomUUID();
     const sql=`CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,applied_at TEXT NOT NULL,description TEXT NOT NULL);CREATE TABLE collaboration_sessions(id TEXT PRIMARY KEY,project_id TEXT NOT NULL,title TEXT NOT NULL,mode TEXT NOT NULL CHECK(mode IN ('parallel','review','assist')),status TEXT NOT NULL,outcome TEXT,primary_participant_id TEXT,max_calls INTEGER NOT NULL,current_call_count INTEGER NOT NULL DEFAULT 0,current_step TEXT NOT NULL,timeout_at TEXT NOT NULL,controller_generation INTEGER NOT NULL DEFAULT 1,work_chain_id TEXT,source_task_id TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,completed_at TEXT,cancelled_at TEXT,archived_at TEXT,metadata_json TEXT NOT NULL DEFAULT '{}');INSERT INTO collaboration_sessions VALUES('${oldId}','p','existing','parallel','completed','all-succeeded',NULL,2,2,'done','2099-01-01T00:00:00.000Z',1,NULL,NULL,'${now}','${now}','${now}',NULL,NULL,'{}');`;
-    await seedDatabase(dbPath,sql);
-    const db=new DeckDatabase(path.resolve("src/server/db/sqlite-worker.py"),dbPath);await db.ping();const preserved=await db.getCollaborationSession(oldId);expect(preserved?.mode).toBe("parallel");expect(preserved?.currentTurnCounts).toEqual({claude:0,codex:0});expect(preserved?.maxTurnsPerParticipant).toBeNull();const debateId=crypto.randomUUID();await db.upsertCollaborationSession({id:debateId,projectId:"p",title:"debate",mode:"debate",status:"starting",outcome:null,primaryParticipantId:null,maxCalls:10,currentCallCount:0,currentStep:"queued",maxTurnsPerParticipant:5,currentTurnCounts:{claude:0,codex:0},timeoutAt:"2099-01-01T00:00:00.000Z",controllerGeneration:1,workChainId:null,sourceTaskId:null,createdAt:now,updatedAt:now,completedAt:null,cancelledAt:null,archivedAt:null,metadata:{debateKind:"discussion"}});expect((await db.getCollaborationSession(debateId))?.mode).toBe("debate");await db.close();expect(await quickCheck(dbPath)).toBe("ok");
+    sqliteExec(dbPath,sql);
+    const db=new DeckDatabase(path.resolve("src/server/db/sqlite-worker.py"),dbPath);await db.ping();const preserved=await db.getCollaborationSession(oldId);expect(preserved?.mode).toBe("parallel");expect(preserved?.currentTurnCounts).toEqual({claude:0,codex:0});expect(preserved?.maxTurnsPerParticipant).toBeNull();const debateId=crypto.randomUUID();await db.upsertCollaborationSession({id:debateId,projectId:"p",title:"debate",mode:"debate",status:"starting",outcome:null,primaryParticipantId:null,maxCalls:10,currentCallCount:0,currentStep:"queued",maxTurnsPerParticipant:5,currentTurnCounts:{claude:0,codex:0},timeoutAt:"2099-01-01T00:00:00.000Z",controllerGeneration:1,workChainId:null,sourceTaskId:null,createdAt:now,updatedAt:now,completedAt:null,cancelledAt:null,archivedAt:null,metadata:{debateKind:"discussion"}});expect((await db.getCollaborationSession(debateId))?.mode).toBe("debate");await db.close();expect(sqliteValue(dbPath,"PRAGMA quick_check")).toBe("ok");
   });
 
   it("migrates queued messages to delivery-uncertain without retrying an in-flight dispatch",async()=>{
     const dbPath=path.join(dataDir,`test-v7-${process.pid}-${Date.now()}.sqlite`);created.push(dbPath);const now=new Date().toISOString(),id=crypto.randomUUID(),threadId=crypto.randomUUID();
     const sql=`CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,applied_at TEXT NOT NULL,description TEXT NOT NULL);CREATE TABLE session_message_queue(id TEXT PRIMARY KEY,provider TEXT NOT NULL CHECK(provider IN ('codex','claude')),thread_id TEXT NOT NULL,source_task_id TEXT NOT NULL,prompt TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('queued','dispatching','sent','failed')),created_at TEXT NOT NULL,updated_at TEXT NOT NULL,dispatched_task_id TEXT,error TEXT);INSERT INTO session_message_queue VALUES('${id}','claude','${threadId}','claude:source','possibly delivered','dispatching','${now}','${now}',NULL,NULL);`;
-    await seedDatabase(dbPath,sql);const db=new DeckDatabase(path.resolve("src/server/db/sqlite-worker.py"),dbPath);await db.ping();expect(await db.recoverSessionMessages(now)).toBe(1);expect((await db.getSessionMessage(id))?.status).toBe("delivery-uncertain");expect(await db.claimSessionMessage(id,now)).toBeNull();await db.close();
+    sqliteExec(dbPath,sql);const db=new DeckDatabase(path.resolve("src/server/db/sqlite-worker.py"),dbPath);await db.ping();expect(await db.recoverSessionMessages(now)).toBe(1);expect((await db.getSessionMessage(id))?.status).toBe("delivery-uncertain");expect(await db.claimSessionMessage(id,now)).toBeNull();await db.close();
   });
 
   it("migrates the message queue provider constraint for compatible sessions",async()=>{
     const dbPath=path.join(dataDir,`test-queue-providers-${process.pid}-${Date.now()}.sqlite`);created.push(dbPath);const now=new Date().toISOString();
-    await seedDatabase(dbPath,`CREATE TABLE session_message_queue(id TEXT PRIMARY KEY,provider TEXT NOT NULL CHECK(provider IN ('codex','claude')),thread_id TEXT NOT NULL,source_task_id TEXT NOT NULL,prompt TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('queued','dispatching','delivery-uncertain','sent','failed')),created_at TEXT NOT NULL,updated_at TEXT NOT NULL,dispatched_task_id TEXT,error TEXT);`);
+    sqliteExec(dbPath,`CREATE TABLE session_message_queue(id TEXT PRIMARY KEY,provider TEXT NOT NULL CHECK(provider IN ('codex','claude')),thread_id TEXT NOT NULL,source_task_id TEXT NOT NULL,prompt TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('queued','dispatching','delivery-uncertain','sent','failed')),created_at TEXT NOT NULL,updated_at TEXT NOT NULL,dispatched_task_id TEXT,error TEXT);`);
     const db=new DeckDatabase(path.resolve("src/server/db/sqlite-worker.py"),dbPath);await db.ping();
     for(const provider of ["deepseek","ollama","antigravity"]){const item=await db.enqueueSessionMessage({id:crypto.randomUUID(),provider,threadId:crypto.randomUUID(),sourceTaskId:`${provider}:source`,prompt:"queued",createdAt:now,updatedAt:now});expect(item.provider).toBe(provider);}
-    await db.close();expect(await quickCheck(dbPath)).toBe("ok");
+    await db.close();expect(sqliteValue(dbPath,"PRAGMA quick_check")).toBe("ok");
   });
 
   it("reconciles slash-form Windows roots after the data directory moves",async()=>{

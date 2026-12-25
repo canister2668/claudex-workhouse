@@ -4,6 +4,7 @@ import path from"node:path";
 import{execFileSync}from"node:child_process";
 import{afterEach,describe,expect,it}from"vitest";
 import{DeckDatabase}from"../../src/server/db/client.js";
+import{sqliteExec}from"../fixtures/sqlite.js";
 
 const roots:string[]=[];
 afterEach(()=>{for(const root of roots.splice(0))fs.rmSync(root,{recursive:true,force:true});});
@@ -68,11 +69,11 @@ describe("bounded stored history search",()=>{
 
   it("searches every cached external Codex thread with stable mixed pagination and suppresses owned-thread duplicates",async()=>{
     const fixtureValue=await fixture();let db=fixtureValue.db;await db.close();
-    execFileSync("sqlite3",[fixtureValue.dbPath,`WITH RECURSIVE seq(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM seq WHERE x<519)
+    sqliteExec(fixtureValue.dbPath,`WITH RECURSIVE seq(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM seq WHERE x<519)
       INSERT INTO codex_threads(thread_id,project_id,cwd,title,preview,source,ownership,status,archived,created_at,updated_at,last_seen_at,metadata_json,execution_host_id,workspace_id)
       SELECT 'external-'||x,'p','/workspace',CASE WHEN x=0 THEN '500개 밖의 희귀검색' ELSE '외부 공통검색 '||x END,'ordinary preview','vscode','external','completed',0,'2026-07-30T09:00:00.000Z','2026-07-30T09:00:00.000Z','2026-07-30T09:00:00.000Z','{}','local','w' FROM seq;
       INSERT INTO codex_thread_search_documents(thread_id,workspace_id,status,updated_at,title_folded,preview_folded,normalizer_version)
-      SELECT thread_id,workspace_id,status,updated_at,lower(title),lower(preview),1 FROM codex_threads WHERE thread_id LIKE 'external-%';`]);
+      SELECT thread_id,workspace_id,status,updated_at,lower(title),lower(preview),1 FROM codex_threads WHERE thread_id LIKE 'external-%';`);
     db=new DeckDatabase(path.resolve("src/server/db/sqlite-worker.py"),fixtureValue.dbPath);await db.ping();
     expect((await db.searchHistoryLocal({query:"희귀검색",provider:"codex",limit:5})).results[0]).toMatchObject({source:"codex",threadId:"external-0",matchField:"title"});
     await db.upsertCodexThread(codexThread(700,{threadId:"owned-thread",title:"소유중복검색"}));
@@ -98,7 +99,7 @@ describe("bounded stored history search",()=>{
     await db.upsertTask(task(980,{id:"codex:real-between-sources",provider:"codex",nativeId:"real-between-sources",threadId:"real-between-sources",title:"stalecursor 소스사이 실제 결과",updatedAt:"2026-07-31T12:00:00.000Z"}));
     for(let index=0;index<8;index++)await db.upsertCodexThread(codexThread(900+index,{threadId:`stale-${index}`,title:"live title without needle",updatedAt:`2026-07-31T10:00:0${index}.000Z`}));
     await db.upsertCodexThread(codexThread(999,{threadId:"real-after-stale",title:"stalecursor 실제 결과",updatedAt:"2026-07-31T09:00:00.000Z"}));await db.close();
-    execFileSync("sqlite3",[fixtureValue.dbPath,"UPDATE codex_thread_search_documents SET title_folded='stalecursor' WHERE thread_id LIKE 'stale-%'; UPDATE task_search_documents SET title_folded='stalecursor' WHERE task_id LIKE 'codex:stale-task-%';"]);
+    sqliteExec(fixtureValue.dbPath,"UPDATE codex_thread_search_documents SET title_folded='stalecursor' WHERE thread_id LIKE 'stale-%'; UPDATE task_search_documents SET title_folded='stalecursor' WHERE task_id LIKE 'codex:stale-task-%';");
     db=new DeckDatabase(path.resolve("src/server/db/sqlite-worker.py"),fixtureValue.dbPath);await db.ping();
     let page=await db.searchHistoryLocal({query:"stalecursor",provider:"codex",limit:3});expect(page.results).toEqual([]);expect(page.nextCursor).not.toBeNull();
     for(let attempt=0;attempt<4&&!page.results.length&&page.nextCursor;attempt++)page=await db.searchHistoryLocal({query:"stalecursor",provider:"codex",limit:3,cursorUpdatedAt:page.nextCursor.updatedAt,cursorKey:page.nextCursor.id});

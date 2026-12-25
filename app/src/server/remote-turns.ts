@@ -85,3 +85,38 @@ export function remoteTurnEvents(task:DeckTask,events:AgentEvent[]):AgentEvent[]
   }
   return result;
 }
+
+// How long a finished turn may still wait for output from its computer. A
+// stopped process may end without a closing event.
+const OUTPUT_WAIT_MS={completed:10*60_000,failed:10*60_000,stopped:30_000} as const;
+
+/**
+ * The state of a turn and its output travel separately. A turn that is reported
+ * finished while its closing event is missing is not shown as final yet, and
+ * when only pieces of the answer are here, the complete answer reported with
+ * the state takes their place.
+ */
+export function settleRemoteOutput<T extends AgentEvent>(task:Pick<DeckTask,"id"|"status"|"provider"|"updatedAt"|"result"|"metadata">,events:T[],now=Date.now()):{events:Array<T|AgentEvent>;outputPending:boolean}{
+  const wait=OUTPUT_WAIT_MS[task.status as keyof typeof OUTPUT_WAIT_MS];
+  if(!wait)return{events,outputPending:false};
+  let start=0;
+  for(let index=events.length-1;index>=0;index--){const event=events[index]!;if(event.type==="task_started"||event.type==="message"&&event.metadata?.role==="user"){start=index+1;break;}}
+  const turn=events.slice(start),closed=turn.some(event=>event.type==="task_completed"||event.type==="task_failed"||event.type==="task_stopped");
+  const interrupted=Boolean(task.metadata?.interruptionCause),age=now-Date.parse(task.updatedAt);
+  const outputPending=!closed&&!interrupted&&!(age>wait);
+  const answer=task.status==="completed"?task.result?.trim():"";
+  if(!answer)return{events,outputPending};
+  const itemOf=(event:AgentEvent)=>String((event as AgentEvent&{itemId?:string|null}).itemId??event.metadata?.itemId??"");
+  const plain=(text:string)=>text.replace(/\s+/g," ").trim(),wanted=plain(answer);
+  const complete=turn.filter(event=>event.type==="message_completed"||event.type==="message"&&event.metadata?.role==="agent");
+  const done=new Set(complete.map(itemOf)),pieces=new Map<string,string>();
+  for(const event of turn)if(event.type==="message_delta"&&!(done.has(itemOf(event))&&itemOf(event)))pieces.set(itemOf(event),(pieces.get(itemOf(event))??"")+event.content);
+  if([...complete.map(event=>event.content),...pieces.values()].some(text=>plain(text).includes(wanted)))return{events,outputPending};
+  // A complete answer that merely differs from the reported one is left alone.
+  const fragments=new Set([...pieces].filter(([,text])=>wanted.includes(plain(text))).map(([item])=>item));
+  if(closed&&!fragments.size&&complete.length)return{events,outputPending};
+  const kept=turn.filter(event=>event.type!=="message_delta"||done.has(itemOf(event))&&itemOf(event)||!fragments.has(itemOf(event)));
+  const at=kept.findIndex(event=>event.type==="task_completed"),final={...normalizeAgentEvent({type:"message",content:answer,status:task.status,timestamp:task.updatedAt,metadata:{role:"agent",section:"result",replacesItems:[...fragments]}},task.provider),taskId:task.id} as AgentEvent;
+  kept.splice(at<0?kept.length:at,0,final as T);
+  return{events:[...events.slice(0,start),...kept],outputPending};
+}

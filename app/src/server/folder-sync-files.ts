@@ -20,6 +20,8 @@ export type WriteItem={path:string;stat:FileStat;expect:FileStat|null;offset:num
 export type WriteAnswer={received:number;stat?:FileStat;hash?:string}|{code:FileCode;received?:number};
 export type ChangeItem={path:string;expect:FileStat;mode?:number};
 export type ChangeAnswer={stat:FileStat|null}|{code:FileCode};
+/** A piece of a file from elsewhere in the workspace, for reading only. */
+export type ReferenceItem={path:string;size:number;mtimeMs:number;offset:number;data:Buffer;hash:string|null};
 export type UndoAnswer={restored:number;left:string[]};
 
 export interface SyncFolder{
@@ -37,6 +39,8 @@ export interface SyncFolder{
 }
 
 export const KEPT_MS=7*24*60*60_000;
+/** Copies of files outside the folder. The place is never compared, so nothing in it goes back. */
+export const REFERENCE_FOLDER="reference";
 /** A part is on the disk for certain up to a multiple of this. */
 const SURE_BYTES=16*1024*1024;
 const IGNORE_TEXT="# Made by Claudex Workhouse. Keeps this folder out of Git.\n*\n";
@@ -206,6 +210,26 @@ export class FolderFiles implements SyncFolder{
     return{received:length,stat,hash:digest};
   }
 
+  /** Puts a file from elsewhere beside the work, read-only and in one step. */
+  async reference(item:ReferenceItem):Promise<{received:number;place:string|null}|{code:FileCode}>{
+    try{
+      if(!allowedPath(item.path))throw new FileProblem("NOT_ALLOWED");
+      const state=path.join(this.stateFolder(),"parts"),part=path.join(state,crypto.createHash("sha256").update(`reference\0${item.path}`).digest("hex").slice(0,40));this.folder(state);
+      if(item.offset===0)fs.rmSync(part,{force:true});
+      if((lstat(part)?.size??0)!==item.offset)return{code:"OFFSET"};
+      if(item.offset+item.data.length>item.size)throw new FileProblem("CHANGED");
+      const descriptor=fs.openSync(part,fs.constants.O_CREAT|fs.constants.O_WRONLY|fs.constants.O_APPEND|(fs.constants.O_NOFOLLOW??0),0o600);
+      try{let written=0;while(written<item.data.length)written+=fs.writeSync(descriptor,item.data,written);}finally{fs.closeSync(descriptor);}
+      const received=item.offset+item.data.length;if(received<item.size)return{received,place:null};
+      const hash=crypto.createHash("sha256");for await(const piece of fs.createReadStream(part,{highWaterMark:1024*1024}))hash.update(piece as Buffer);
+      if(hash.digest("hex")!==item.hash){fs.rmSync(part,{force:true});throw new FileProblem("CHANGED");}
+      const place=`${SYNC_CONTAINER}/${REFERENCE_FOLDER}/${item.path}`,target=path.join(this.home,...place.split("/")),found=lstat(target);
+      this.folder(path.dirname(target));if(found&&!found.isFile())throw new FileProblem("BLOCKED");
+      fs.utimesSync(part,item.mtimeMs/1000,item.mtimeMs/1000);fs.chmodSync(part,0o444);if(found&&process.platform==="win32")fs.chmodSync(target,0o644);
+      fs.renameSync(part,target);return{received,place};
+    }catch(error){return{code:codeOf(error)};}
+  }
+
   async change(runId:string,items:ChangeItem[]):Promise<ChangeAnswer[]>{
     if(!RUN_ID.test(runId))throw new Error("Invalid sync run.");
     return items.map(item=>{
@@ -230,6 +254,13 @@ export class FolderFiles implements SyncFolder{
     const state=this.stateFolder(false),kept=path.join(state,"kept"),parts=path.join(state,"parts");
     if(lstat(kept)?.isDirectory())for(const name of fs.readdirSync(kept))if(RUN_ID.test(name)&&now-Number(name.slice(0,13))>KEPT_MS)fs.rmSync(path.join(kept,name),{recursive:true,force:true});
     if(lstat(parts)?.isDirectory())for(const name of fs.readdirSync(parts)){const file=path.join(parts,name),stat=lstat(file);if(stat?.isFile()&&now-Math.max(stat.mtimeMs,stat.ctimeMs)>KEPT_MS)fs.rmSync(file,{force:true});}
+    if(!this.area)this.purgeReference(path.join(this.home,SYNC_CONTAINER,REFERENCE_FOLDER),now);
+  }
+  /** They can be asked for again at any time. */
+  private purgeReference(folder:string,now:number){
+    if(!lstat(folder)?.isDirectory())return;
+    for(const name of fs.readdirSync(folder)){const file=path.join(folder,name),stat=lstat(file);if(stat?.isDirectory())this.purgeReference(file,now);else if(stat&&now-stat.ctimeMs>KEPT_MS)fs.rmSync(file,{force:true});}
+    try{fs.rmdirSync(folder);}catch{/* still used */}
   }
 
   /** Puts back what one run changed here. A file that has changed again since then stays. */

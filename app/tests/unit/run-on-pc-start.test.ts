@@ -24,7 +24,7 @@ async function start(status:Status,startError:Error=new Error("spawn failed")){
       if(command==="provider.task.status")return current.status(payload);
       throw new Error(`Unexpected command: ${command}`);
     }},
-    folders:{links:()=>[link],onDevice:()=>null,ensure:async()=>link,view:()=>[],tick:async()=>{},serverBusy:async()=>false,deviceBusy:async()=>false,toDevice:async()=>({device:{copied:1,removed:0},server:{copied:0,removed:0}})},
+    folders:{links:()=>[link],onDevice:()=>null,ensure:async()=>link,view:()=>[],held:()=>[],tick:async()=>{},serverBusy:async()=>false,deviceBusy:async()=>false,toDevice:async()=>({device:{copied:1,removed:0},server:{copied:0,removed:0}})},
     assertRunsElsewhere:async()=>{},deviceHostId:()=>"pc",canWake:()=>true,usesWorker:(id:string)=>id!=="local",taskIdFor:(provider:string,_host:string,nativeId:string)=>`${provider}:remote:${nativeId}`,
     createTask:async(_body:unknown,nativeId:string,opening:any)=>{if(opening?.adopt!==undefined)adopted.push(nativeId);else{started.push(nativeId);if(!works)throw startError;}return{id:`claude:remote:${nativeId}`,metadata:{}};},
     changed:()=>{},warn:()=>{},conversationDirectory:path.join(root,"conversations")

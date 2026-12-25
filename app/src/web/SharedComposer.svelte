@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ArrowUp, Check, ChevronDown, Eye, FileText, ListPlus, Play, ShieldAlert, ShieldCheck, ShieldQuestionMark, Square } from "@lucide/svelte";
+  import { ArrowUp, Check, ChevronDown, Eye, FileText, ListPlus, LoaderCircle, Play, ShieldAlert, ShieldCheck, ShieldQuestionMark, Square } from "@lucide/svelte";
   import { tick, type Snippet } from "svelte";
   import { t } from "./i18n";
   import AgentFace from "./AgentFace.svelte";
@@ -13,11 +13,12 @@
     id:string;agent?:EmotionProvider|null;agentStatus?:string;model:string;effort?:string;permission?:AutomationLevel|null;providers?:string[];
     input:Snippet;attach?:Snippet;presets?:Snippet;extra?:Snippet;
     modal?:boolean;showConfig?:boolean;disabledOnly?:boolean;settingsDisabled?:boolean;inert?:boolean;
-    running?:boolean;hasDraft?:boolean;busy?:boolean;canQueue?:boolean;canSend?:boolean;canPlan?:boolean;canStop?:boolean;shortcut?:string;shortcutAction?:"default"|"plan"|"queue";
+    running?:boolean;hasDraft?:boolean;busy?:boolean;/** This input is on its way. */sendPending?:boolean;/** Sending has to wait, the rest works. */sendBlocked?:boolean;stopping?:boolean;canQueue?:boolean;canSend?:boolean;canPlan?:boolean;canStop?:boolean;shortcut?:string;shortcutAction?:"default"|"plan"|"queue";
     onsettings?:(anchor:HTMLButtonElement)=>void;onsend?:()=>void;onmode?:(mode:"default"|"plan")=>void;onstop?:()=>void;onqueue?:()=>void;
   };
   let {id,agent=null,agentStatus,model,effort="",permission=null,providers=[],input,attach,presets,extra,modal=false,showConfig=true,disabledOnly=false,settingsDisabled=false,inert=false,
-    running=false,hasDraft=false,busy=false,canQueue=false,canSend=true,canPlan=true,canStop=true,shortcut="",shortcutAction="default",onsettings,onsend,onmode,onstop,onqueue}:Props=$props();
+    running=false,hasDraft=false,busy=false,sendPending=false,sendBlocked=false,stopping=false,canQueue=false,canSend=true,canPlan=true,canStop=true,shortcut="",shortcutAction="default",onsettings,onsend,onmode,onstop,onqueue}:Props=$props();
+  const sendOff=$derived(busy||sendPending||sendBlocked||!hasDraft);
   const permissionKeys={read:"permission.readOnly",confirm:"permission.confirm",auto:"permission.automatic",full:"permission.fullAccess"} as const;
   const icons={read:Eye,confirm:ShieldQuestionMark,auto:ShieldCheck,full:ShieldAlert};
   let menu=$state<HTMLDivElement>(),caret=$state<HTMLButtonElement>();
@@ -69,20 +70,20 @@
       {@render extra?.()}
       {#if !modal}
         {#if running}
-          <button type="button" class="composer-stop" class:icon-only={hasDraft} disabled={busy||!canStop} onclick={onstop} aria-label={$t("common.stop")} title={$t("common.stop")}><Square size={14}/>{#if !hasDraft}<span>{$t("common.stop")}</span>{/if}</button>
+          <button type="button" class="composer-stop" class:icon-only={hasDraft} disabled={busy||!canStop} onclick={onstop} aria-label={$t(stopping?"followup.stopping":"common.stop")} title={$t(stopping?"followup.stopping":"common.stop")}>{#if stopping}<LoaderCircle class="spin" size={14}/>{:else}<Square size={14}/>{/if}{#if !hasDraft}<span>{$t(stopping?"followup.stopping":"common.stop")}</span>{/if}</button>
         {/if}
         {#if !running||hasDraft}
           <div class="composer-split">
-            <button type="button" class="composer-main" disabled={busy||!hasDraft||(running?!canQueue:!canSend)} onclick={()=>running?onqueue?.():onsend?.()}><ArrowUp size={15}/>{running?$t("queue.title"):$t("common.send")}</button>
-            <button type="button" class="composer-split-toggle" bind:this={caret} disabled={busy} popovertarget={id+"-send-options"} aria-expanded={menuOpen} aria-label={$t("rev4Composer.sendOptions")} title={$t("rev4Composer.sendOptions")}><ChevronDown size={14}/></button>
+            <button type="button" class="composer-main" aria-busy={sendPending} disabled={sendOff||(running?!canQueue:!canSend)} onclick={()=>running?onqueue?.():onsend?.()}>{#if sendPending}<LoaderCircle class="spin" size={15}/>{$t("followup.sendingShort")}{:else}<ArrowUp size={15}/>{running?$t("queue.title"):$t("common.send")}{/if}</button>
+            <button type="button" class="composer-split-toggle" bind:this={caret} disabled={busy||sendPending||sendBlocked} popovertarget={id+"-send-options"} aria-expanded={menuOpen} aria-label={$t("rev4Composer.sendOptions")} title={$t("rev4Composer.sendOptions")}><ChevronDown size={14}/></button>
           </div>
           <div class="composer-send-menu" role="group" aria-label={$t("rev4Composer.sendOptions")} id={id+"-send-options"} bind:this={menu} popover="auto" use:anchorComposerPanel={()=>caret??null}
             ontoggle={event=>menuOpen=event.currentTarget.matches(":popover-open")}
             use:dismissOnOutside={{onDismiss:dismissMenu,triggerSelector:'[popovertarget="'+id+'-send-options"]'}}>
             <div class="sheet-title">{$t("rev4Composer.sendOptions")}</div>
-            <button type="button" class:current={shortcutAction==="default"} disabled={busy||!hasDraft||!canSend||running} onclick={()=>choose(()=>onmode?.("default"))}><Play size={16}/><span><strong>{$t("workMode.default")}</strong><small>{$t("workMode.defaultDescription")}</small></span>{#if shortcut&&shortcutAction==="default"}<kbd>{shortcut}</kbd>{/if}{#if shortcutAction==="default"}<Check class="mode-check" size={14}/>{/if}</button>
-            <button type="button" class:current={shortcutAction==="plan"} disabled={busy||!hasDraft||!canPlan||running} onclick={()=>choose(()=>onmode?.("plan"))}><FileText size={16}/><span><strong>{$t("rev4Composer.sendPlan")}</strong><small>{$t("workMode.planDescription")}</small></span>{#if shortcut&&shortcutAction==="plan"}<kbd>{shortcut}</kbd>{/if}{#if shortcutAction==="plan"}<Check class="mode-check" size={14}/>{/if}</button>
-            <button type="button" class:current={shortcutAction==="queue"} disabled={busy||!hasDraft||!canQueue} onclick={()=>choose(onqueue)}><ListPlus size={16}/><span><strong>{$t("conversation.queueSend")}</strong><small>{$t("rev4Composer.queueHint")}</small></span>{#if shortcut&&shortcutAction==="queue"}<kbd>{shortcut}</kbd>{/if}{#if shortcutAction==="queue"}<Check class="mode-check" size={14}/>{/if}</button>
+            <button type="button" class:current={shortcutAction==="default"} disabled={sendOff||!canSend||running} onclick={()=>choose(()=>onmode?.("default"))}><Play size={16}/><span><strong>{$t("workMode.default")}</strong><small>{$t("workMode.defaultDescription")}</small></span>{#if shortcut&&shortcutAction==="default"}<kbd>{shortcut}</kbd>{/if}{#if shortcutAction==="default"}<Check class="mode-check" size={14}/>{/if}</button>
+            <button type="button" class:current={shortcutAction==="plan"} disabled={sendOff||!canPlan||running} onclick={()=>choose(()=>onmode?.("plan"))}><FileText size={16}/><span><strong>{$t("rev4Composer.sendPlan")}</strong><small>{$t("workMode.planDescription")}</small></span>{#if shortcut&&shortcutAction==="plan"}<kbd>{shortcut}</kbd>{/if}{#if shortcutAction==="plan"}<Check class="mode-check" size={14}/>{/if}</button>
+            <button type="button" class:current={shortcutAction==="queue"} disabled={sendOff||!canQueue} onclick={()=>choose(onqueue)}><ListPlus size={16}/><span><strong>{$t("conversation.queueSend")}</strong><small>{$t("rev4Composer.queueHint")}</small></span>{#if shortcut&&shortcutAction==="queue"}<kbd>{shortcut}</kbd>{/if}{#if shortcutAction==="queue"}<Check class="mode-check" size={14}/>{/if}</button>
           </div>
         {/if}
       {/if}

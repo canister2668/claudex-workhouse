@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {afterEach,beforeEach,describe,expect,it} from "vitest";
+import {afterEach,beforeEach,describe,expect,it,vi} from "vitest";
 import {RemoteTaskManager} from "../../src/server/desktop-worker/tasks.js";
 import {buildSnapshotSchema} from "../../src/server/build-watch.js";
 import {StreamSpool} from "../../src/server/stream-events.js";
@@ -59,7 +59,8 @@ describe("Worker event forwarding",()=>{
     const manager=new RemoteTaskManager(state,(_task,eventId)=>{forwarded.push({eventId});return true;});
     managers.push(manager);
     (manager as unknown as {poll:()=>Promise<void>}).poll();
-    expect(forwarded.map(item=>item.eventId)).toEqual(["replay-missed:5"]);
+    // The gap is told, and what the file still holds follows it.
+    expect(forwarded.map(item=>item.eventId.replace(/^.*?:/,""))).toEqual(["4:replay-missed","4","5"]);
     expect(state.tasks[0].lastForwardedSequence).toBe(5);
   });
 
@@ -71,6 +72,24 @@ describe("Worker event forwarding",()=>{
     managers.push(manager);
     (manager as unknown as {poll:()=>Promise<void>}).poll();
     expect(state.tasks[0].lastForwardedSequence).toBe(4);
+  });
+
+  it("does not read the files of finished sessions again on every tick",()=>{
+    const ids=Array.from({length:12},(_value,index)=>`task-idle-${index}`),line="x".repeat(64*1024),state=config(ids[0]!),seen:string[]=[];
+    state.tasks=ids.map(id=>({...state.tasks[0]!,id,stateFile:path.join(home,`${id}.json`)}));
+    // Together larger than the shared read cache, as on a computer used for weeks.
+    const spools=ids.map(id=>{const spool=new StreamSpool(home,id,"claude");for(let index=0;index<110;index++)spool.append({type:"agent_message_delta",content:line});return spool;});
+    const manager=new RemoteTaskManager(state,(task,_id,event)=>{seen.push(`${task}:${(event as any).content.length}`);return true;});managers.push(manager);
+    const poll=()=>(manager as unknown as {poll:()=>Promise<void>}).poll();
+    void poll();expect(seen).toHaveLength(12*110);
+    const reads=vi.spyOn(fs,"readSync");
+    try{
+      for(let index=0;index<20;index++)void poll();
+      expect(reads).not.toHaveBeenCalled();
+      // A session that goes on is still forwarded at once.
+      spools[3]!.append({type:"agent_message_delta",content:"next"});void poll();
+      expect(seen.at(-1)).toBe("task-idle-3:4");expect(seen).toHaveLength(12*110+1);
+    }finally{reads.mockRestore();}
   });
 
   it("sends the progress of a build as numbers, without the command or its output",()=>{

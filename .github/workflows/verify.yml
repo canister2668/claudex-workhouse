@@ -45,6 +45,23 @@ jobs:
       - name: Unit and integration tests
         run: pnpm test
         working-directory: app
+      # The Worker ships as single bundled files, where code can behave unlike
+      # the separate files the tests above run. Only this step starts them
+      # before a release does.
+      - name: Build and start the packaged Linux Worker
+        env:
+          CLAUDEX_WORKHOUSE_WORKER_PLATFORM: linux
+          CLAUDEX_WORKHOUSE_WORKER_ARCHITECTURE: x64
+        run: |
+          set -eu
+          CLAUDEX_WORKHOUSE_RELEASE_VERSION="$(node -p 'require("./app/package.json").version')"
+          export CLAUDEX_WORKHOUSE_RELEASE_VERSION
+          npm --prefix app run worker:release
+          name=claudex-workhouse-worker-linux-x64
+          smoke_directory="$(mktemp -d)"
+          trap 'rm -rf -- "$smoke_directory"' EXIT HUP INT TERM
+          tar -xzf "packages/$name.tar.gz" -C "$smoke_directory"
+          HOME="$smoke_directory" "$smoke_directory/$name/bin/claudex-workhouse-worker" status
       - name: Node SQLite worker contract
         run: pnpm run test:sqlite-node
         working-directory: app

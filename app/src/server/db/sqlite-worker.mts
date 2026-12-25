@@ -247,7 +247,7 @@ const previousSeparator=storedSeparator(previousRoot);
     ]as const){replaceValue(table,column,previousRoot,newRoot);replaceValue(table,column,previousProduct,product);replaceValue(table,column,previousName,"Claudex Workhouse");replaceValue(table,column,previousSlug,productSlug);}
     run("INSERT INTO schema_migrations(version,applied_at,description) VALUES(10,datetime('now'),'Claudex Workhouse canonical identity and root migration')");
   }
-  const currentWorkspace=one("SELECT canonical_path FROM workspaces WHERE project_id=? ORDER BY created_at LIMIT 1",[product]);
+  const currentWorkspace=one("SELECT canonical_path FROM workspaces WHERE project_id=? AND host_id='local' ORDER BY created_at LIMIT 1",[product]);
   const currentRoot=String(currentWorkspace?.canonical_path||newRoot);
   if(currentRoot!==newRoot){
     for(const[table,column]of[
@@ -261,9 +261,9 @@ const previousSeparator=storedSeparator(previousRoot);
     run("UPDATE workspace_roots SET canonical_path=REPLACE(canonical_path,?,?) WHERE canonical_path=? OR canonical_path LIKE ?",[currentRoot,newRoot,currentRoot,`${currentRoot}${currentSeparator}%`]);
   }
   replaceValue("workspaces","last_git_status_json",previousRoot,newRoot);
-  run("UPDATE tasks SET cwd=? WHERE project_id=? AND cwd IS NOT NULL",[newRoot,product]);
-  run("UPDATE codex_threads SET cwd=? WHERE project_id=? AND cwd IS NOT NULL",[newRoot,product]);
-  run("UPDATE workspaces SET canonical_path=?,relative_path='.',display_name='Claudex Workhouse' WHERE project_id=?",[newRoot,product]);
+  run("UPDATE tasks SET cwd=? WHERE project_id=? AND COALESCE(execution_host_id,'local')='local' AND cwd IS NOT NULL",[newRoot,product]);
+  run("UPDATE codex_threads SET cwd=? WHERE project_id=? AND COALESCE(execution_host_id,'local')='local' AND cwd IS NOT NULL",[newRoot,product]);
+  run("UPDATE workspaces SET canonical_path=?,relative_path='.',display_name='Claudex Workhouse' WHERE project_id=? AND host_id='local'",[newRoot,product]);
 
 backfillSearchDocumentsIfNeeded();
 backfillCodexThreadSearchDocumentsIfNeeded();

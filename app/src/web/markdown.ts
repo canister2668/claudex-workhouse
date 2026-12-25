@@ -3,7 +3,7 @@ import DOMPurify from "dompurify";
 import { marked, Renderer, Tokenizer } from "marked";
 import type { AgentEvent } from "./events";
 import { currentLocale, translate } from "./i18n";
-import { workspaceFilePreviewHref } from "./workspace-viewer-state";
+import { previewableImageExtensions, workspaceFilePreviewHref } from "./workspace-viewer-state";
 
 const markdownOptions = {
   async: false as const,
@@ -20,6 +20,50 @@ class DoubleTildeTokenizer extends Tokenizer {
     const token=super.del(src,maskedSrc,prevChar);
     return token?.raw.startsWith("~~")?token:undefined;
   }
+  // Markdown ends a plain link target at the first space, so a file in a folder
+  // such as "My work" stayed literal text. File paths are accepted with spaces.
+  override link(src:string){
+    const token=super.link(src);
+    if(token)return token;
+    const found=spacedFileLink(src);
+    if(!found)return;
+    const{raw,label,href,title}=found,text=label.replace(/\\([\[\]\\])/g,"$1");
+    if(raw.startsWith("!"))return{type:"image" as const,raw,href,title,text,tokens:[]};
+    const outer=this.lexer.state.inLink;this.lexer.state.inLink=true;
+    const tokens=this.lexer.inlineTokens(label);this.lexer.state.inLink=outer;
+    return{type:"link" as const,raw,href,title,text:label,tokens};
+  }
+}
+
+function spacedFileLink(src:string){
+  const label=/^!?\[((?:\\.|[^\\[\]\n]|\[[^[\]\n]*\])*)\]\(/.exec(src);
+  if(!label)return null;
+  let end=label[0].length,depth=1;
+  for(;end<src.length&&src[end]!=="\n";end++){if(src[end]==="(")depth++;else if(src[end]===")"&&--depth===0)break;}
+  if(depth||src[end]!==")")return null;
+  const inner=src.slice(label[0].length,end).trim(),titled=/^(.*\S)\s+(?:"([^"]*)"|'([^']*)')$/.exec(inner),href=titled?.[1]??inner;
+  const name=splitSuffix(href)[0];
+  if(!/\s/.test(href)||/[<>"]/.test(href)||!/^(?:\/(?!\/)|file:\/\/)/i.test(href)&&!relativeFileLink(href))return null;
+  if(!/\.[\p{L}\d]{1,12}(?::\d+){0,2}$/u.test(name))return null;
+  return{raw:src.slice(0,end+1),label:label[1]!,href,title:titled?titled[2]??titled[3]??"":null};
+}
+
+/** A `#` or `?` that is followed by more folders belongs to the path itself. */
+function splitSuffix(href:string):[string,string]{
+  const last=href.lastIndexOf("/")+1,mark=href.slice(last).search(/[?#]/);
+  return mark<0?[href,""]:[href.slice(0,last+mark),href.slice(last+mark)];
+}
+
+/** A target without a scheme or a leading slash names a file below the working folder. */
+function relativeFileLink(href:string){
+  if(!href||/^(?:[a-z][a-z\d+.-]*:(?!\d)|[/\\?#])/i.test(href))return false;
+  const name=splitSuffix(href)[0];
+  return /[/\\]/.test(name)||/\.[\p{L}\d]{1,12}(?::\d+){0,2}$/u.test(name);
+}
+
+function decodePath(value:string){
+  // A name such as "100% done" holds a percent sign that encodes nothing.
+  return value.replace(/(?:%[\da-f]{2})+/gi,part=>{try{return decodeURIComponent(part);}catch{return part;}});
 }
 
 const escapeHtml=(value:string)=>value.replace(/[&<>"']/g,character=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[character]!));
@@ -56,32 +100,33 @@ function slashPath(value: string) {
 const directDownloadExtensions=new Set([
   "7z","apk","appimage","bin","bz2","cab","deb","dmg","exe","gz","iso","msi","msix","pkg","rar","risum","rpm","tar","tgz","txz","xz","zip","zst"
 ]);
-const previewableImageExtensions=new Set(["avif","gif","jpeg","jpg","png","webp"]);
 const MAX_INLINE_LINKED_IMAGES=12;
 
 // Some agents (Gemini/Antigravity) write `file:///abs/path` links. Browsers
 // refuse to open them from a web page, so treat them as the absolute path
 // they name. Only an empty or `localhost` authority is accepted.
 export function localFileUrlPath(href:string){
-  const match=/^file:\/\/(?:localhost)?(\/[^?#]*)([?#].*)?$/i.exec(href.trim());
-  return match?`${match[1]}${match[2]??""}`:href;
+  const match=/^file:\/\/(?:localhost)?(\/.*)$/i.exec(href.trim());
+  return match?match[1]!:href;
 }
+
+function wantsDownload(suffix:string){return /[?&]download=(?:1|true)(?:[&#]|$)/.test(suffix);}
 
 function workspaceFileTarget(rawHref:string,context:MarkdownLinkContext){
   // A path names a file on the computer the session runs on, so only that
   // computer's workspaces may claim it: the same path can exist on both.
   const hostId=context.executionHostId||"local";
-  const href=localFileUrlPath(rawHref);
-  let forceDownload=false;
-  try{const query=new URL(href,"http://claudex-workhouse.local").searchParams;forceDownload=query.get("download")==="1"||query.get("download")==="true";}catch{}
-  const withoutQuery=href.split(/[?#]/,1)[0]??href;
+  const href=localFileUrlPath(rawHref),[withoutQuery,suffix]=splitSuffix(href);
+  const forceDownload=wantsDownload(suffix);
   if(!withoutQuery.startsWith("/")||withoutQuery.startsWith("//"))return null;
-  let decoded:string;
-  try{decoded=decodeURI(withoutQuery);}catch{return null;}
+  let decoded=decodePath(withoutQuery);
   const lineMatch=decoded.match(/:(\d+)(?::\d+)?$/),line=lineMatch?Number(lineMatch[1]):null;
   if(lineMatch)decoded=decoded.slice(0,-lineMatch[0].length);
+  // A session may work in a subfolder. Paths are still counted from the root of
+  // its workspace when that is known.
+  const folder=slashPath(context.workspacePath??""),rooted=(context.workspaces??[]).some(item=>item.id===context.workspaceId&&item.hostId===hostId&&`${folder}/`.startsWith(`${slashPath(item.canonicalPath)}/`));
   const target=slashPath(decoded),candidates=[
-    ...(context.workspaceId&&context.workspacePath?[{id:context.workspaceId,canonicalPath:context.workspacePath,hostId}]:[]),
+    ...(context.workspaceId&&context.workspacePath&&!rooted?[{id:context.workspaceId,canonicalPath:context.workspacePath,hostId}]:[]),
     ...(context.workspaces??[]),
   ].filter(item=>item.hostId===hostId).map(item=>({...item,root:slashPath(item.canonicalPath)}))
     .filter(item=>item.root.startsWith("/")&&target!==item.root&&target.startsWith(`${item.root}/`))
@@ -100,7 +145,7 @@ function downloadCandidate(relative:string){
 
 function promotableImageLink(href:string,context:MarkdownLinkContext){
   if(!context.inlineImages)return null;
-  const target=workspaceFileTarget(href,context);
+  const target=workspaceFileTarget(absoluteFilePath(href,context)??href,context);
   if(!target||target.forceDownload)return null;
   const extension=target.relative.split("/").at(-1)?.toLocaleLowerCase().split(".").at(-1)??"";
   if(!previewableImageExtensions.has(extension))return null;
@@ -115,15 +160,14 @@ function externalWebsiteLink(href:string){
 function unresolvedLocalFileLink(rawHref:string){
   const href=localFileUrlPath(rawHref);
   if(!href.startsWith("/")||href.startsWith("//"))return false;
-  let url:URL;
-  try{url=new URL(href,"http://claudex-workhouse.local");}catch{return false;}
-  if(url.searchParams.get("download")==="1"||url.searchParams.get("download")==="true")return true;
-  const segments=url.pathname.split("/").filter(Boolean),last=segments.at(-1)??"";
+  const[name,suffix]=splitSuffix(href);
+  if(wantsDownload(suffix))return true;
+  const segments=name.split("/").filter(Boolean),last=segments.at(-1)??"";
   return segments.length>=2&&last.includes(".");
 }
 
 export function workspaceDownloadHref(href: string, context: MarkdownLinkContext = {}) {
-  const target=workspaceFileTarget(href,context);
+  const target=workspaceFileTarget(absoluteFilePath(href,context)??href,context);
   if(!target)return href;
   const action=target.forceDownload||downloadCandidate(target.relative)?"download":"view",params=new URLSearchParams({path:target.relative});
   if(action==="view"&&target.line)params.set("line",String(target.line));
@@ -134,24 +178,25 @@ export function workspaceDownloadHref(href: string, context: MarkdownLinkContext
 }
 
 function relativeImagePath(href:string){
-  const name=href.split(/[?#]/,1)[0]!;
-  return Boolean(name)&&!/^(?:[a-z][a-z\d+.-]*:|[/\\])/i.test(name)&&previewableImageExtensions.has(name.split(".").at(-1)!.toLowerCase());
+  const name=splitSuffix(href)[0];
+  return relativeFileLink(href)&&previewableImageExtensions.has(name.split(".").at(-1)!.toLowerCase());
 }
 
-// `![](shots/a.png)` is relative to the folder the session works in.
-function absoluteImagePath(href:string,context:MarkdownLinkContext){
-  const root=slashPath(context.workspacePath??""),name=href.split(/[?#]/,1)[0]!;
-  if(!root.startsWith("/")||!relativeImagePath(href))return null;
-  const parts=root.split("/");
-  for(const part of name.split("/")){if(part==="..")parts.pop();else if(part&&part!==".")parts.push(part);}
-  return encodeURI(parts.join("/")).replaceAll("%25","%");
+// `![](shots/a.png)` and `[a](mock/a.html)` start in the folder the session works in.
+function absoluteFilePath(href:string,context:MarkdownLinkContext){
+  const root=slashPath(context.workspacePath??"");
+  if(!root.startsWith("/")||!relativeFileLink(href))return null;
+  const[name,suffix]=splitSuffix(href),parts=root.replaceAll("%","%25").split("/");
+  // The folder is a real path, not an address: its own percent signs stay.
+  for(const part of decodePath(name).replace(/\\/g,"/").split("/")){if(part==="..")parts.pop();else if(part&&part!==".")parts.push(part.replaceAll("%","%25"));}
+  return parts.join("/")+suffix;
 }
 
 // Markdown images point at real paths on the execution host, so `<img src>` has
 // to be rewritten to the workspace preview route the same way links are. Without
 // this an absolute path renders as a broken image with no way to recover it.
 export function workspaceImageHref(href:string,context:MarkdownLinkContext={}){
-  const target=workspaceFileTarget(absoluteImagePath(href,context)??href,context);
+  const target=workspaceFileTarget(relativeImagePath(href)?absoluteFilePath(href,context)??href:href,context);
   return target?workspaceFilePreviewHref(target.workspaceId,target.relative,"workspace"):null;
 }
 
@@ -212,7 +257,7 @@ export function parseMarkdown(source: string, context: MarkdownLinkContext = {})
       if(promoted){promotedImages.set(token,promoted);promotedImageCount++;return;}
       const next = workspaceDownloadHref(token.href, context);
       if (next === token.href) {
-        if(unresolvedLocalFileLink(token.href))unresolvedLocalFiles.add(token);
+        if(unresolvedLocalFileLink(token.href)||relativeFileLink(token.href))unresolvedLocalFiles.add(token);
         return;
       }
       token.href = next;

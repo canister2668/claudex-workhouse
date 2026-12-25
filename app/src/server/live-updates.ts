@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type {FastifyReply,FastifyRequest} from "fastify";
+import {streamClientGone} from "./stream-client.js";
 
 /**
  * One connection per screen that reports builds, the message queue, questions
@@ -107,6 +108,7 @@ export class LiveStreams{
     const names=[...new Set([query.watch??[]].flat().map(String))],wanted=names.map(name=>({name,topic:parseLiveTopic(name)}));
     if(names.length>MAX_LIVE_TOPICS||wanted.some(item=>!item.topic))throw Object.assign(new Error("Invalid live topics."),{statusCode:400});
     if(this.connections>=MAX_LIVE_STREAMS)throw Object.assign(new Error("Too many live update connections."),{statusCode:429});
+    if(streamClientGone(request,reply))return;
     this.connections++;
     reply.hijack();const response=reply.raw;
     let closed=false;const stops:Array<()=>void>=[];

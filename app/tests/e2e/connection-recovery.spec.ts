@@ -96,12 +96,12 @@ test("a send that never arrived keeps the text, also across a reload and per ses
   const net=await mock(page);await open(page);
   net.post="drop";await composer(page).fill("아직 안 들어간 글");
   await sendButton(page).click();
-  await expect(page.locator(".error-band")).toContainText("서버에 들어가지 않았어요",{timeout:10000});
-  await expect(page.locator(".error-band")).toBeInViewport({ratio:1});
+  await expect(page.locator(".composer-note:visible")).toContainText("서버에 들어가지 않았어요",{timeout:10000});
+  await expect(page.locator(".composer-note:visible")).toBeInViewport({ratio:1});
   await shot(page,info.project.name,"not-delivered");
   await expect(composer(page)).toHaveValue("아직 안 들어간 글");
   // The refresh that follows the reconnection must not take the message away.
-  await page.waitForTimeout(2500);expect(net.posts).toBe(1);await expect(page.locator(".error-band")).toBeInViewport({ratio:1});
+  await page.waitForTimeout(2500);expect(net.posts).toBe(1);await expect(page.locator(".composer-note:visible")).toBeInViewport({ratio:1});
   await page.reload();await open(page);
   await expect(composer(page)).toHaveValue("아직 안 들어간 글");
   await open(page,"second session");await expect(composer(page)).toHaveValue("");

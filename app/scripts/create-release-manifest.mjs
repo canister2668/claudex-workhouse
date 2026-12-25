@@ -4,6 +4,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -139,7 +140,9 @@ function archiveCommand(command,args,label,maxBuffer=8*1024*1024){
   return Buffer.from(result.stdout);
 }
 
-function zipEntries(artifact){
+// Reads the central directory, refusing layouts and entry types a release never
+// uses, and returns one record per entry.
+function zipDirectory(artifact){
   const descriptor=fs.openSync(artifact,"r");
   try{
     const size=fs.fstatSync(descriptor).size;
@@ -182,6 +185,8 @@ function zipEntries(artifact){
       const commentLength=directory.readUInt16LE(offset+32);
       const externalAttributes=directory.readUInt32LE(offset+38);
       const localOffset=directory.readUInt32LE(offset+42);
+      const method=directory.readUInt16LE(offset+10);
+      const crc32=directory.readUInt32LE(offset+16);
       const compressedSize=directory.readUInt32LE(offset+20);
       const uncompressedSize=directory.readUInt32LE(offset+24);
       const next=offset+46+nameLength+extraLength+commentLength;
@@ -208,7 +213,7 @@ function zipEntries(artifact){
         (host===3&&unixType===0x8000&&directoryEntry)||
         (dosAttributes&0x0400)!==0
       )throw new Error("ZIP contains a link, reparse point, or special entry.");
-      entries.push(name);
+      entries.push({name,method,crc32,compressedSize,uncompressedSize,localOffset,dataLimit:directoryOffset});
       offset=next;
     }
     if(offset!==directory.length||entries.length!==entryCount){
@@ -220,29 +225,49 @@ function zipEntries(artifact){
   }
 }
 
-function zipEntry(artifact,entry,maximum){
-  const unzip=spawnSync("unzip",["-p",artifact,entry],{
-    encoding:null,
-    stdio:["ignore","pipe","pipe"],
-    shell:false,
-    maxBuffer:maximum
-  });
-  if(!unzip.error){
-    if(unzip.status!==0)throw new Error(`${path.basename(artifact)}:${entry} could not be inspected.`);
-    return Buffer.from(unzip.stdout);
+// Extracts one entry with Node alone. The release must not depend on which
+// archiver the host has, or on how that archiver treats a damaged entry or a
+// name that looks like a wildcard.
+function zipEntry(artifact,name,maximum){
+  const refuse=reason=>new Error(`${path.basename(artifact)}:${name} could not be inspected: ${reason}`);
+  const entry=zipDirectory(artifact).find(item=>item.name===name);
+  if(!entry)throw refuse("the entry is missing.");
+  if(entry.uncompressedSize>maximum)throw refuse("the entry is larger than allowed.");
+  const descriptor=fs.openSync(artifact,"r");
+  let stored;
+  try{
+    const read=(length,position)=>{
+      if(position+length>entry.dataLimit)throw refuse("the entry data is out of bounds.");
+      const buffer=Buffer.alloc(length);
+      if(fs.readSync(descriptor,buffer,0,length,position)!==length)throw refuse("the entry data is truncated.");
+      return buffer;
+    };
+    const header=read(30,entry.localOffset);
+    const nameLength=header.readUInt16LE(26);
+    if(
+      header.readUInt32LE(0)!==0x04034b50||
+      header.readUInt16LE(8)!==entry.method||
+      read(nameLength,entry.localOffset+30).toString("latin1")!==name
+    )throw refuse("the local header does not match the central directory.");
+    stored=read(entry.compressedSize,entry.localOffset+30+nameLength+header.readUInt16LE(28));
+  }finally{
+    fs.closeSync(descriptor);
   }
-  if(unzip.error.code!=="ENOENT")throw unzip.error;
-  return archiveCommand(
-    "7z",
-    ["x","-so","-bd","-y","-spd","--",artifact,entry],
-    `${path.basename(artifact)}:${entry}`,
-    maximum
-  );
+  let content;
+  if(entry.method===0)content=stored;
+  else if(entry.method===8){
+    try{content=zlib.inflateRawSync(stored,{maxOutputLength:Math.max(1,entry.uncompressedSize)});}
+    catch{throw refuse("the compressed data is invalid.");}
+  }else throw refuse(`compression method ${entry.method} is not supported.`);
+  if(content.length!==entry.uncompressedSize||zlib.crc32(content)!==entry.crc32){
+    throw refuse("the size or checksum does not match.");
+  }
+  return content;
 }
 
 function archiveEntries(artifact,expected){
   const entries=expected.format==="zip"
-    ?zipEntries(artifact)
+    ?zipDirectory(artifact).map(entry=>entry.name)
     :archiveCommand("tar",["-tzf",artifact],"Linux Worker archive").toString("utf8").split(/\r?\n/).filter(Boolean);
   if(entries.length<1||entries.length>50_000)throw new Error(`${expected.filename} has an invalid entry count.`);
   const seen=new Set();

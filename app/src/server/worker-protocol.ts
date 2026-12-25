@@ -11,9 +11,14 @@ export const WORKER_COMMANDS = [
   "task.image-output.prepare","task.image-output.chunk","task.image-output.cancel",
   "git.host.status","git.host.identity","git.github.repositories",
   "workspace.list","workspace.browse","workspace.create","workspace.register","workspace.update","workspace.git.clone","workspace.git.worktree","workspace.git.status","workspace.git.diff","workspace.git.diff-path","workspace.git.operation","workspace.git.log","workspace.git.branches","workspace.github.pr.preview","workspace.github.pr.create","workspace.files.browse","workspace.files.resolve","workspace.files.edit.read","workspace.files.write","workspace.files.read","workspace.files.download.prepare","workspace.files.download.chunk","workspace.files.download.cancel","workspace.unregister","workspace.delete",
-  "workspace.sync.prepare","workspace.sync.scan","workspace.sync.hash","workspace.sync.gone","workspace.sync.read","workspace.sync.write","workspace.sync.change","workspace.sync.settle","workspace.sync.undo","provider.signin.read","workspace.leftovers",
+  "workspace.sync.prepare","workspace.sync.scan","workspace.sync.hash","workspace.sync.gone","workspace.sync.read","workspace.sync.write","workspace.sync.change","workspace.sync.settle","workspace.sync.undo","workspace.sync.reference","provider.signin.read","workspace.leftovers",
   "handoff.receive","handoff.receive.begin","handoff.receive.chunk","handoff.receive.complete","handoff.patch.prepare","handoff.patch.chunk"
 ] as const;
+/** Offered by the server when it accepts a Worker. A Worker sends nothing the server did not offer. */
+export const MANAGED_SESSIONS_FEATURE = "managed-sessions";
+/** The server answers each group of events once it is stored; until then the Worker keeps them as unsent. */
+export const EVENT_RECEIPTS_FEATURE = "event-receipts";
+export const EVENT_GROUP_MAX = 200;
 export type WorkerCommand = typeof WORKER_COMMANDS[number];
 
 const id = z.string().uuid();
@@ -22,6 +27,8 @@ export const workerMessageSchema = z.discriminatedUnion("type",[
   z.object({type:z.literal("heartbeat"),generation:id,sequence:z.number().int().positive(),sentAt:z.string().datetime(),snapshot:z.record(z.string(),z.unknown()).optional()}).strict(),
   z.object({type:z.literal("response"),generation:id,sequence:z.number().int().positive(),requestId:id,ok:z.boolean(),result:z.unknown().optional(),error:z.object({code:z.string().max(80),message:z.string().max(500),params:z.record(z.string().max(40),z.string().max(500)).optional()}).optional()}).strict(),
   z.object({type:z.literal("event"),generation:id,sequence:z.number().int().positive(),eventId:z.string().min(1).max(200),taskId:z.string().min(1).max(200),event:z.record(z.string(),z.unknown())}).strict(),
+  z.object({type:z.literal("events"),generation:id,sequence:z.number().int().positive(),groupId:id,taskId:z.string().min(1).max(200),events:z.array(z.object({eventId:z.string().min(1).max(200),event:z.record(z.string(),z.unknown())}).strict()).min(1).max(EVENT_GROUP_MAX)}).strict(),
+  z.object({type:z.literal("managed.request"),generation:id,sequence:z.number().int().positive(),requestId:id,taskId:z.string().min(1).max(200),automationLevel:z.enum(["full","auto","confirm","read"]),body:z.object({jsonrpc:z.literal("2.0"),id:z.union([z.string().max(200),z.number()]),method:z.string().min(1).max(100),params:z.unknown().optional()})}).strict(),
   z.object({type:z.literal("snapshot"),generation:id,sequence:z.number().int().positive(),tasks:z.array(z.record(z.string(),z.unknown())).max(1000),capabilities:z.record(z.string(),z.unknown())}).strict()
 ]);
 

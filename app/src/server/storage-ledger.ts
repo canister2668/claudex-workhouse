@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { ARTIFACT_PROTECTION_MS, type ArtifactRegistry } from "./artifact-registry.js";
 import type { DeckDatabase } from "./db/client.js";
 import { MANAGED_SCHEDULE_SETTING_KEY } from "./managed-provider-schedule.js";
-import type { CleanerItem, CleanerReport, CleanerRequest } from "./storage-cleaner.js";
+import { STORAGE_CLEANER_FLAG, type CleanerItem, type CleanerReport, type CleanerRequest } from "./storage-cleaner.js";
 import type { DeckTask, Workspace } from "./types.js";
 
 const BATCH=50;
@@ -41,7 +41,7 @@ const cleanerScript=()=>fileURLToPath(new URL("./storage-cleaner.js",import.meta
 export function runCleanerProcess(request:CleanerRequest,options:{command?:string[];killAfterMs?:number}={}):Promise<CleanerReport>{
   const [command,...args]=options.command??[process.execPath,cleanerScript()];
   return new Promise((resolve,reject)=>{
-    const child=spawn(command!,args,{stdio:["pipe","pipe","ignore"],windowsHide:true,env:{PATH:process.env.PATH,HOME:process.env.HOME}});
+    const child=spawn(command!,[...args,STORAGE_CLEANER_FLAG],{stdio:["pipe","pipe","ignore"],windowsHide:true,env:{PATH:process.env.PATH,HOME:process.env.HOME}});
     const output:Buffer[]=[];
     let size=0;
     const timer=setTimeout(()=>child.kill("SIGKILL"),options.killAfterMs??KILL_AFTER_MS);

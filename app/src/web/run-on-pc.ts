@@ -1,4 +1,4 @@
-import {readonly,writable} from "svelte/store";
+import {derived,readonly,writable} from "svelte/store";
 import {startPolling,type Poller} from "./polling";
 import {watchLive,type LiveWatch} from "./live-updates";
 import {uuid} from "./uuid";
@@ -16,12 +16,15 @@ export type DeviceRunView={
 };
 export type RunOnPcView=RunOnPcStatus&{runs:DeviceRunView[]};
 export type TaskDevice={device:RunOnPcStatus["device"];reason:RunOnPcReason|"session"|null;here:boolean;onDevice:boolean;folder:string;workspaceId:string|null;movedTo:string|null};
-export type FolderPreview={files:number;bytes:number;secrets:{count:number;names:string[]};service:{count:number;names:string[]};unread?:{count:number;names:string[]};readBy?:{count:number;names:string[]};lastSyncedAt:string|null};
+export type FolderPreview={files:number;bytes:number;held?:{files:number;bytes:number;names:string[]};secrets:{count:number;names:string[]};service:{count:number;names:string[]};unread?:{count:number;names:string[]};readBy?:{count:number;names:string[]};lastSyncedAt:string|null};
 
 const state=writable<RunOnPcView|null>(null);
 export const runOnPc=readonly(state);
 // Progress and results belong to the screen that asked, or that has the session open. Questions go to every screen.
-const mine=writable<{runs:string[];open:Record<string,string|null>}>({runs:[],open:{}});
+// This device keeps its own runs across a reload.
+const RUNS_KEY="deck-pc-runs",MAX_RUNS=20;
+const ownRuns=():string[]=>{try{const value=JSON.parse(localStorage.getItem(RUNS_KEY)??"[]");return Array.isArray(value)?value.filter(item=>typeof item==="string"):[];}catch{return[];}};
+const mine=writable<{runs:string[];open:Record<string,string|null>;closed:Record<string,string>}>({runs:ownRuns(),open:{},closed:{}});
 export const followed=readonly(mine);
 export const viewSession=(view:"app"|"codex",taskId:string|null)=>mine.update(value=>value.open[view]===taskId?value:{...value,open:{...value.open,[view]:taskId}});
 let live:LiveWatch|null=null,poller:Poller|null=null,answers=0,busy=false;
@@ -32,9 +35,24 @@ export function startRunOnPc(api:Api){
   poller=startPolling(async()=>{const before=answers,value=await api("/api/run-on-pc");if(before===answers)show(value);},()=>live?.covered()?null:busy?2_000:30_000);
 }
 export function stopRunOnPc(){live?.stop();poller?.stop();live=null;poller=null;}
+type Followed={runs:string[];open:Record<string,string|null>};
+export const waits=(run:DeviceRunView)=>run.state==="asking"||run.state==="uncertain";
+/** Belongs to this screen: asked for on this device, or its session is open. */
+export const ownRun=(value:Followed,run:DeviceRunView)=>value.runs.includes(run.id)||Boolean(run.sourceTaskId)&&Object.values(value.open).includes(run.sourceTaskId);
+/** Runs that wait for an answer and have no window here; the lists show one line for each. */
+export const waitingRuns=derived([state,mine],([view,value])=>(view?.runs??[]).filter(run=>waits(run)&&(!ownRun(value,run)||value.closed[run.id]===run.state)));
+function follow(id:string){
+  mine.update(value=>{
+    const runs=[...value.runs.filter(item=>item!==id),id].slice(-MAX_RUNS),closed={...value.closed};delete closed[id];
+    try{localStorage.setItem(RUNS_KEY,JSON.stringify(runs));}catch{/* Blocked storage: remembered until the reload. */}
+    return{...value,runs,closed};
+  });
+}
+export const openRun=follow;
+export const closeRun=(run:DeviceRunView)=>mine.update(value=>({...value,closed:{...value.closed,[run.id]:run.state}}));
 /** The answer to the user's own request; the next pushed value replaces it. */
 export function noteRun(run:DeviceRunView){
-  mine.update(value=>value.runs.includes(run.id)?value:{...value,runs:[...value.runs,run.id]});
+  follow(run.id);
   answers++;state.update(current=>current?{...current,runs:[...current.runs.filter(item=>item.id!==run.id),run]}:{device:null,folders:[],runs:[run]});
   busy=run.state==="running"||busy;poller?.reschedule();
 }
@@ -42,8 +60,11 @@ const write=(method:string,body:unknown):RequestInit=>({method,headers:{"Idempot
 export async function answerRun(api:Api,id:string,answer:"stay"|"retry"|"cancel"){const data=await api(`/api/run-on-pc/runs/${id}/answer`,write("POST",{answer}));noteRun(data.run);return data.run as DeviceRunView;}
 export const readTaskDevice=(api:Api,provider:string,taskId:string)=>api(`/api/tasks/${provider}/${encodeURIComponent(taskId)}/device`) as Promise<TaskDevice>;
 export const setTaskDevice=(api:Api,provider:string,taskId:string,onDevice:boolean,folder="")=>api(`/api/tasks/${provider}/${encodeURIComponent(taskId)}/device`,write("PUT",{onDevice,folder})) as Promise<TaskDevice>;
+export type FolderSuggestion={folder:string|null;candidates:Array<{folder:string;reason:"session"|"request"|"recent"}>};
+/** Works out which folder a session or a request is about. A null folder means that the owner has to choose. */
+export const suggestFolder=(api:Api,workspaceId:string,prompt:string,task:{provider:string;taskId:string}|null)=>api("/api/run-on-pc/suggest",{method:"POST",body:JSON.stringify({workspaceId,prompt:prompt.slice(0,20_000),task})}) as Promise<FolderSuggestion>;
 export const previewFolder=(api:Api,workspaceId:string,folder:string)=>api("/api/run-on-pc/preview",{method:"POST",body:JSON.stringify({workspaceId,folder})}) as Promise<FolderPreview>;
-export async function folderAction(api:Api,linkId:string,action:"resolve"|"release"|"sync"|"undo"|"forget",body:object={}){
+export async function folderAction(api:Api,linkId:string,action:"resolve"|"release"|"sync"|"undo"|"forget"|"whole",body:object={}){
   const data=await api(`/api/run-on-pc/folders/${linkId}/${action}`,write("POST",body));
   answers++;state.update(current=>current&&Array.isArray(data?.folders)?{...current,folders:data.folders}:current);poller?.reschedule();return data;
 }

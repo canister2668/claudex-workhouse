@@ -26,12 +26,16 @@ export type SyncInput={
   progress?(value:SyncProgress):void;signal?:AbortSignal;runId?:string;
   /** Counts up while files move, so a stopped run is known as well. */
   counts?:Record<SideName,SyncCounts>;
+  /** Chooses files of the server that stay there for now, among those the PC never had. */
+  hold?(files:ReadonlyMap<string,FileStat>):Map<string,number>;
   /** Throws when the server folder may no longer be written. Asked before the first change there and again during a long copy. */
   guard?():Promise<void>;
 };
 export type SyncResult={runId:string;toServer:SyncCounts;toDevice:SyncCounts;server:Scan;device:Scan;
   /** What one side could not look at. It stays as it is on both. */
-  unread:Record<SideName,string[]>};
+  unread:Record<SideName,string[]>;
+  /** Only on the server for now, with their sizes. */
+  held:Map<string,number>};
 
 const PIECE_BYTES=480*1024,BATCH_FILES=150,LANES=4,SAVE_EVERY_MS=20_000,GUARD_EVERY_MS=15_000,SPARE_BYTES=512*1024*1024;
 const MANY=20,MANY_SHARE=.3;
@@ -47,7 +51,7 @@ function under(...lists:string[][]){
   return(file:string)=>{if(paths.has("."))return true;for(let at=file.length;at>0;at=file.lastIndexOf("/",at-1))if(paths.has(file.slice(0,at)))return true;return false;};
 }
 
-export async function planSync(input:Pick<SyncInput,"server"|"device"|"base"|"choices"|"deleted">,scans:Record<SideName,Scan>):Promise<Plan>{
+export async function planSync(input:Pick<SyncInput,"server"|"device"|"base"|"choices"|"deleted">,scans:Record<SideName,Scan>,held:ReadonlyMap<string,number>=new Map()):Promise<Plan>{
   const{base}=input,plan:Plan={copies:{server:[],device:[]},removals:{server:[],device:[]},modes:{server:[],device:[]},adopt:[],forget:[],conflicts:[]};
   const left=({skipped}:Scan)=>under(skipped.secrets,skipped.service,skipped.folders,skipped.links,skipped.other),hidden={server:left(scans.server),device:left(scans.device)},unread={server:under(scans.server.skipped.unread),device:under(scans.device.skipped.unread)},choices=new Map((input.choices??[]).map(item=>[item.path,item]));
   const both:string[]=[],touched:string[]=[];
@@ -58,6 +62,8 @@ export async function planSync(input:Pick<SyncInput,"server"|"device"|"base"|"ch
     // The record stays: what happened there is found out when it can be read again.
     if(!server&&unread.server(file)||!device&&unread.device(file))continue;
     if(!server&&hidden.server(file)||!device&&hidden.device(file)){if(old)plan.forget.push(file);continue;}
+    // Never sent, so its absence on the PC is no deletion.
+    if(server&&!device&&!old&&held.has(file))continue;
     if(!server&&!device){plan.forget.push(file);continue;}
     const serverSame=old?sameStat(old.server,server):!server,deviceSame=old?sameStat(old.device,device):!device;
     if(serverSame&&deviceSame)continue;
@@ -103,7 +109,9 @@ export async function syncFolders(input:SyncInput):Promise<SyncResult>{
   if(server.skipped.service.includes("."))throw Object.assign(new Error("This folder belongs to a running service."),{code:"FOLDER_LIVE",statusCode:409});
   // A new or replaced folder has deleted nothing: it never had the files.
   if((device.linkId!==input.linkId||server.linkId!==input.linkId)&&base.size){base.clear();await input.save(base);}
-  const plan=await planSync(input,{server,device});check();
+  let held=new Map<string,number>();
+  if(input.hold){const never=new Map<string,FileStat>();for(const[file,stat]of server.files)if(!device.files.has(file)&&!base.has(file))never.set(file,stat);held=input.hold(never);}
+  const plan=await planSync(input,{server,device},held);check();
   if(plan.conflicts.length)throw new SyncStop("CONFLICT",plan.conflicts.map(item=>item.path),plan.conflicts);
   if(!input.deleted)for(const side of ["server","device"] as const){
     const count=plan.removals[side].length;
@@ -123,7 +131,7 @@ export async function syncFolders(input:SyncInput):Promise<SyncResult>{
   let stop:unknown=null;
   const unread={server:[...server.skipped.unread],device:[...device.skipped.unread]};
   const nothing=device.linkId===input.linkId&&!totalFiles&&!plan.adopt.length&&!plan.forget.length&&(["server","device"] as const).every(side=>!plan.removals[side].length&&!plan.modes[side].length);
-  if(nothing)return{runId,toServer:counts.server,toDevice:counts.device,server,device,unread};
+  if(nothing)return{runId,toServer:counts.server,toDevice:counts.device,server,device,unread,held};
   let guardedAt=0;
   const guard=async(to:SideName)=>{if(to==="server"&&Date.now()-guardedAt>GUARD_EVERY_MS){await input.guard?.();guardedAt=Date.now();}};
   try{
@@ -193,7 +201,7 @@ export async function syncFolders(input:SyncInput):Promise<SyncResult>{
   if(stop){check();throw stop;}
   for(const[code,as]of [["NO_SPACE","NO_SPACE"],["NOT_WRITABLE","NOT_WRITABLE"],["BLOCKED","BLOCKED"],["CHANGED","CHANGED_SINCE"],["MISSING","CHANGED_SINCE"]] as const)if(problems.has(code))throw new SyncStop(as,problems.get(code)!.slice(0,50));
   if(problems.size)throw new SyncStop("FAILED",[...problems.values()].flat().slice(0,50));
-  return{runId,toServer:counts.server,toDevice:counts.device,server,device,unread};
+  return{runId,toServer:counts.server,toDevice:counts.device,server,device,unread,held};
 }
 
 /** One row per file keeps a hundred thousand files small enough to write often. */

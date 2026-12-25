@@ -3,8 +3,8 @@ import {expect,test,type Page} from "@playwright/test";
 // A session that runs on a PC Worker: its pictures and pages open here like the
 // ones of a local session, and a problem on the PC reads as a sentence.
 const png=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=","base64");
-const root="/home/me/project",now=new Date().toISOString();
-const result=[`![대화](${root}/img/01/dialogue.jpg)`,"![책](img/01/book.jpg)",`![없음](${root}/none.jpg)`,`![큼](${root}/large.png)`,"![밖](/home/other/x.png)",`[시안](${root}/m/index.html)`,`[묶음](${root}/out.zip)`,`[메모](${root}/note.md?download=1)`].join("\n\n");
+const root="/home/me/my project",now=new Date().toISOString();
+const result=[`![대화](${root}/img/01/dialogue.jpg)`,"![책](img/01/book.jpg)",`![없음](${root}/none.jpg)`,`![큼](${root}/large.png)`,"![밖](/home/other/x.png)",`[시안](${root}/m/index.html)`,`[묶음](${root}/out.zip)`,`[메모](${root}/note.md?download=1)`,`[띄운 화면](${root}/새 폴더 (1)/a b.html)`,"[상대 화면](새 폴더/a.html)","[인코딩 화면](%EC%83%88%20%ED%8F%B4%EB%8D%94/a.html)"].join("\n\n");
 
 async function open(page:Page,state:{offline:boolean}){
   await page.addInitScript(()=>{
@@ -26,10 +26,11 @@ async function open(page:Page,state:{offline:boolean}){
       const name=url.searchParams.get("path");
       if(name==="none.jpg")return json({ok:false,code:"WORKSPACE_FILE_NOT_FOUND",error:"Workspace file not found."},404);
       if(name==="large.png")return json({ok:false,code:"WORKSPACE_IMAGE_PREVIEW_TOO_LARGE",error:"x"},413);
+      if(name==="wide.png")return route.fulfill({status:200,contentType:"image/svg+xml",body:'<svg xmlns="http://www.w3.org/2000/svg" width="3000" height="4000"><rect width="3000" height="4000" fill="teal"/></svg>'});
       return route.fulfill({status:200,contentType:"image/png",body:png});
     }
     if(pathname===`${files}/resolve`){const name=JSON.parse(route.request().postData()!).path;return json({entry:{id:name,name:name.split("/").at(-1),type:"file",size:40,modifiedAt:now,sensitive:false,relativePath:name}});}
-    if(pathname===`${files}/read`)return json({relativePath:"m/index.html",size:40,modifiedAt:now,sensitive:false,requiresConfirmation:false,binary:false,content:"<h1>PC 시안 화면</h1>",offset:0,nextOffset:null});
+    if(pathname===`${files}/read`)return json({relativePath:"m/index.html",size:40,modifiedAt:now,sensitive:false,requiresConfirmation:false,...(/\.(jpg|png)$/.test(JSON.parse(route.request().postData()!).fileId)?{relativePath:JSON.parse(route.request().postData()!).fileId,binary:true,content:null}:{binary:false,content:"<h1>PC 시안 화면</h1>"}),offset:0,nextOffset:null});
     if(pathname===`${files}/html-preview`)return json({images:{},fileId:"m/index.html",relativePath:"m/index.html",content:"<h1>PC 시안 화면</h1>",byteLength:40,modifiedAt:now,revision:"r1"});
     if(pathname===`${files}/html-run`)return route.fulfill({status:200,contentType:"text/html; charset=utf-8",body:"<h1>PC 시안 화면</h1>"});
     if(pathname===`${files}/download`)return route.fulfill({status:200,contentType:"application/octet-stream",headers:{"Content-Disposition":'attachment; filename="out.zip"'},body:"zip"});
@@ -79,6 +80,26 @@ test("opens an HTML page and a download of a PC session",async({page})=>{
   await answer.getByRole("link",{name:"시안"}).click();
   await expect(page.frameLocator(".html-preview iframe").getByRole("heading",{name:"PC 시안 화면"})).toBeVisible();
   await expect(page.locator(".html-preview iframe")).toHaveAttribute("sandbox","allow-scripts allow-forms");
+});
+
+for(const name of ["띄운 화면","상대 화면","인코딩 화면"])test(`opens a page behind a link with spaces, Korean or a relative path: ${name}`,async({page})=>{
+  const answer=await open(page,{offline:false});await answer.getByRole("link",{name}).click();
+  await expect(page.frameLocator(".html-preview iframe").getByRole("heading",{name:"PC 시안 화면"})).toBeVisible();
+  expect(new URL(page.url()).pathname).not.toContain("a.html");
+});
+
+test("shows a picture opened by its file address, and why it cannot be shown",async({page})=>{
+  await open(page,{offline:false});
+  await page.goto("/open-file?"+new URLSearchParams({path:"새 폴더/b (1).jpg",workspace:"pc-workspace",view:"file"}));
+  const image=page.locator(".image-view img");await expect(image).toBeVisible();
+  await expect.poll(()=>image.evaluate((node:HTMLImageElement)=>node.naturalWidth)).toBeGreaterThan(0);
+  await expect(page.getByText("바이너리 파일은")).toHaveCount(0);await page.screenshot({path:test.info().outputPath("picture.png")});
+  await page.goto("/open-file?"+new URLSearchParams({path:"wide.png",workspace:"pc-workspace",view:"file"}));
+  await expect.poll(()=>image.evaluate((node:HTMLImageElement)=>node.naturalWidth)).toBe(3000);
+  const box=(await image.boundingBox())!,frame=(await page.locator(".image-view").boundingBox())!;
+  expect(box.width).toBeGreaterThan(100);expect(box.x).toBeGreaterThanOrEqual(frame.x);expect(box.x+box.width).toBeLessThanOrEqual(frame.x+frame.width);expect(frame.x+frame.width).toBeLessThanOrEqual(page.viewportSize()!.width);
+  await page.goto("/open-file?"+new URLSearchParams({path:"large.png",workspace:"pc-workspace",view:"file"}));
+  await expect(page.locator(".image-failure")).toContainText("20 MiB");
 });
 
 test("says that the PC is off, and loads the picture once it is back",async({page})=>{

@@ -76,6 +76,13 @@ export function promptWithWorkspaceInstructions(prompt:string,snapshot:Workspace
   return`${prefix}\n\n${earlier}[CURRENT USER REQUEST]\n${prompt}`;
 }
 
+/** Put before a request that is sent now; what is on the PC changes from one request to the next. */
+export function promptWithPcNotice(prompt:string,notice:string|null){
+  // A command such as /compact is only one at the very start.
+  if(!notice||prompt.trimStart().startsWith("/"))return prompt;
+  return`[CLAUDEX WORKSPACE INSTRUCTIONS — folders on the PC]\n${notice}\n[END CLAUDEX WORKSPACE INSTRUCTIONS]\n\n${prompt.startsWith("[CLAUDEX ")?"":"[CURRENT USER REQUEST]\n"}${prompt}`;
+}
+
 export function workspaceInstructionSnapshotFromMetadata(metadata:Record<string,unknown>|undefined){
   const value=metadata?.workspaceInstructionSnapshot;if(!value||typeof value!=="object")return null;
   const snapshot=value as Partial<WorkspaceInstructionSnapshot>;
