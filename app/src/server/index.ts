@@ -56,7 +56,7 @@ import {MCP_REGISTRY_SETTING_KEY,externalMcpProviderSupport,mcpRegistryPutSchema
 import {McpSecretStore} from "./mcp-secrets.js";
 import {registerExternalMcpProxy} from "./external-mcp-proxy.js";
 import { expireStreamCache, followStream, createStreamEndCheck, cleanupStreamEvents, mergeStreamAgentLifecycle, readStreamAgentLifecycle, readStreamConversation, readStreamEvents, readStreamFileChanges, sseResumeSequence, staleClaudeTerminalSequences, STREAM_REPLAY_LIMIT } from "./stream-events.js";
-import { streamClientGone } from "./stream-client.js";
+import { openStream } from "./stream-client.js";
 import {recordRemoteTurn,remoteTurnEvents,settleRemoteOutput,staleRemoteReport,withLatestRemoteTurn} from "./remote-turns.js";
 import { abnormalWorkerExit, isActiveTaskStatus, latestActivityAt, workerProcessAlive, workerStateFileMtime, workspaceChangeAt, type TaskActivitySnapshot } from "./task-activity.js";
 import {mergePersistedImageOutputs,persistedImageOutputEvents,persistedImageOutputsFromEvents} from "./image-outputs.js";
@@ -1849,11 +1849,11 @@ app.post("/api/application-updates/apply",{config:{rateLimit:{max:3,timeWindow:"
 });
 app.get("/api/application-updates/events",{config:{rateLimit:{max:20,timeWindow:"5 minutes"}}},async(request,reply)=>{
   if(applicationUpdateStreams>=8)throw Object.assign(new Error("Too many application update streams."),{statusCode:429});
-  if(streamClientGone(request,reply))return;applicationUpdateStreams++;reply.hijack();const response=reply.raw;response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 5000\n\n");
+  openStream(request,reply,(response,onClose)=>{applicationUpdateStreams++;onClose(()=>{applicationUpdateStreams--;});response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 5000\n\n");
   let closed=false;const send=(event:any)=>{if(closed||response.destroyed||response.writableLength>128*1024)return;response.write(`id: ${event.sequence}\nevent: application-update\ndata: ${JSON.stringify(sanitizeSensitiveValue(event))}\n\n`);};
   const listener=(event:any)=>send(event);applicationUpdateEvents.on("status",listener);void applicationUpdateStatus().then(status=>send({sequence:++applicationUpdateSequence,occurredAt:new Date().toISOString(),status})).catch(()=>{});
   const heartbeat=setInterval(()=>{if(!closed&&!response.destroyed&&!response.writableEnded&&!response.writableNeedDrain)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();
-  const close=()=>{if(closed)return;closed=true;clearInterval(heartbeat);applicationUpdateEvents.off("status",listener);applicationUpdateStreams=Math.max(0,applicationUpdateStreams-1);};request.raw.once("close",close);response.once("close",close);response.once("error",close);
+  onClose(()=>{closed=true;clearInterval(heartbeat);applicationUpdateEvents.off("status",listener);});});
 });
 app.post("/api/deployment/plans",{config:{rateLimit:{max:10,timeWindow:"10 minutes"}}},async(request)=>{
   const body=mainServerDeploymentRequest.parse(request.body);
@@ -2216,11 +2216,11 @@ app.get("/api/provider-connections/:provider/attempts/:attemptId/events",{config
   if(typeof request.headers.origin==="string"&&!allowedOrigins.has(request.headers.origin))throw Object.assign(new Error("Origin is not allowed for authentication streams."),{statusCode:403});
   providerAuth.view(params.provider,params.attemptId);const perAttempt=authAttemptStreams.get(params.attemptId)??0;
   if(authStreamConnections>=4||perAttempt>=2)throw Object.assign(new Error("Too many authentication stream connections."),{statusCode:429});
-  if(streamClientGone(request,reply))return;authStreamConnections++;authAttemptStreams.set(params.attemptId,perAttempt+1);reply.hijack();const response=reply.raw;
+  openStream(request,reply,(response,onClose,close)=>{authStreamConnections++;authAttemptStreams.set(params.attemptId,perAttempt+1);onClose(()=>{authStreamConnections--;const next=(authAttemptStreams.get(params.attemptId)??1)-1;if(next>0)authAttemptStreams.set(params.attemptId,next);else authAttemptStreams.delete(params.attemptId);});
   response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 5000\n\n");
-  let closed=false,unsubscribe=()=>{};const close=()=>{if(closed)return;closed=true;unsubscribe();clearInterval(heartbeat);authStreamConnections=Math.max(0,authStreamConnections-1);const next=Math.max(0,(authAttemptStreams.get(params.attemptId)??1)-1);if(next)authAttemptStreams.set(params.attemptId,next);else authAttemptStreams.delete(params.attemptId);};
-  const terminal=new Set(["completed","failed","cancelled","timeout"]);unsubscribe=providerAuth.subscribe(params.provider,params.attemptId,event=>{if(closed||response.destroyed||response.writableLength>128*1024)return;response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);if(terminal.has(event.state))setTimeout(()=>{if(!response.destroyed)response.end();close();},50).unref?.();});
-  const heartbeat=setInterval(()=>{if(!closed&&!response.destroyed&&!response.writableEnded&&!response.writableNeedDrain)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();request.raw.once("close",close);response.once("close",close);response.once("error",close);
+  let closed=false;onClose(()=>{closed=true;});
+  const terminal=new Set(["completed","failed","cancelled","timeout"]);onClose(providerAuth.subscribe(params.provider,params.attemptId,event=>{if(closed||response.destroyed||response.writableLength>128*1024)return;response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);if(terminal.has(event.state))setTimeout(()=>{if(!response.destroyed)response.end();close();},50).unref?.();}));
+  const heartbeat=setInterval(()=>{if(!closed&&!response.destroyed&&!response.writableEnded&&!response.writableNeedDrain)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();onClose(()=>clearInterval(heartbeat));});
 });
 let lastRuntimeCheck:Awaited<ReturnType<typeof localRuntimeStatuses>>|null=null;
 // External CLIs that update themselves (Grok) keep their live `--version`
@@ -2260,23 +2260,22 @@ app.put("/api/runtime-updates/settings",async(request)=>{
 let runtimeUpdateStreams=0;
 app.get("/api/runtime-updates/events",{config:{rateLimit:{max:20,timeWindow:"5 minutes"}}},async(request,reply)=>{
   if(runtimeUpdateStreams>=8)throw Object.assign(new Error("Too many runtime update streams."),{statusCode:429});
-  if(streamClientGone(request,reply))return;runtimeUpdateStreams++;reply.hijack();const response=reply.raw;
+  openStream(request,reply,(response,onClose)=>{runtimeUpdateStreams++;onClose(()=>{runtimeUpdateStreams--;});
   response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 5000\n\n");
   let closed=false;const rawLast=request.headers["last-event-id"],after=typeof rawLast==="string"&&/^\d+$/.test(rawLast)?Number(rawLast):0;
   const send=(event:any)=>{if(closed||response.destroyed||response.writableLength>128*1024)return;response.write(`id: ${event.sequence}\nevent: runtime-update\ndata: ${JSON.stringify(sanitizeSensitiveValue(event))}\n\n`);};
   const unsubscribe=runtimeUpdates.subscribe(after,send),heartbeat=setInterval(()=>{if(!closed&&!response.destroyed&&!response.writableEnded&&!response.writableNeedDrain)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();
-  const close=()=>{if(closed)return;closed=true;unsubscribe();clearInterval(heartbeat);runtimeUpdateStreams=Math.max(0,runtimeUpdateStreams-1);};
-  request.raw.once("close",close);response.once("close",close);response.once("error",close);
+  onClose(()=>{closed=true;unsubscribe();clearInterval(heartbeat);});});
 });
 let modelCatalogStreams=0;
 app.get("/api/model-catalog/events",{config:{rateLimit:{max:20,timeWindow:"5 minutes"}}},async(request,reply)=>{
   if(modelCatalogStreams>=8)throw Object.assign(new Error("Too many model catalog streams."),{statusCode:429});
-  if(streamClientGone(request,reply))return;modelCatalogStreams++;reply.hijack();const response=reply.raw;
+  openStream(request,reply,(response,onClose)=>{modelCatalogStreams++;onClose(()=>{modelCatalogStreams--;});
   response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 5000\n\n");
   let closed=false;const rawLast=request.headers["last-event-id"],after=typeof rawLast==="string"&&/^\d+$/.test(rawLast)?Number(rawLast):0;
   const send=(event:any)=>{if(closed||response.destroyed||response.writableLength>128*1024)return;response.write(`id: ${event.sequence}\nevent: model-catalog\ndata: ${JSON.stringify(sanitizeSensitiveValue(event))}\n\n`);};
   const unsubscribe=modelAnnouncements.subscribe(after,send),heartbeat=setInterval(()=>{if(!closed&&!response.destroyed&&!response.writableEnded&&!response.writableNeedDrain)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();
-  const close=()=>{if(closed)return;closed=true;unsubscribe();clearInterval(heartbeat);modelCatalogStreams=Math.max(0,modelCatalogStreams-1);};request.raw.once("close",close);response.once("close",close);response.once("error",close);
+  onClose(()=>{closed=true;unsubscribe();clearInterval(heartbeat);});});
 });
 app.post("/api/runtime-updates/:provider",{config:{rateLimit:{max:3,timeWindow:"10 minutes"}}},async(request)=>{
   const provider=z.enum(UPDATABLE_RUNTIME_PROVIDERS as [UpdatableRuntimeProvider,...UpdatableRuntimeProvider[]]).parse((request.params as any).provider);z.object({confirm:z.literal(true)}).parse(request.body);
@@ -2797,10 +2796,8 @@ app.get("/api/emotion/stream", { config:{ rateLimit:{ max:60, timeWindow:"1 minu
   const allowedOrigins = new Set([config.externalOrigin, ...(config.authMode === "test" ? ["http://127.0.0.1:3410"] : [])]);
   if (typeof request.headers.origin === "string" && !allowedOrigins.has(request.headers.origin)) throw Object.assign(new Error("Origin is not allowed for event streams."), { statusCode:403 });
   if (emotionStreams >= 8) throw Object.assign(new Error("Too many emotion stream connections."), { statusCode:429 });
-  if(streamClientGone(request,reply))return;
-  emotionStreams++;
-  reply.hijack();
-  const response = reply.raw;
+  openStream(request,reply,(response,onClose)=>{
+  emotionStreams++;onClose(()=>{emotionStreams--;});
   response.writeHead(200,{ "Content-Type":"text/event-stream; charset=utf-8", "Cache-Control":"no-store, no-cache, must-revalidate", "Connection":"keep-alive", "X-Accel-Buffering":"no", "Content-Encoding":"identity" });
   response.write("retry: 3000\n\n");
   let closed = false;
@@ -2811,16 +2808,16 @@ app.get("/api/emotion/stream", { config:{ rateLimit:{ max:60, timeWindow:"1 minu
   send("ollama-emotion",ollamaEmotion.get());
   send("antigravity-emotion",antigravityEmotion.get());
   send("grok-emotion",grokEmotion.get());
-  const unsubscribe = emotion.subscribe((state) => send("emotion", state));
-  const unsubscribeCodex = codexEmotion.subscribe((state) => send("codex-emotion", state));
-  const unsubscribeDeepseek=deepseekEmotion.subscribe(state=>send("deepseek-emotion",state));
-  const unsubscribeOllama=ollamaEmotion.subscribe(state=>send("ollama-emotion",state));
-  const unsubscribeAntigravity=antigravityEmotion.subscribe(state=>send("antigravity-emotion",state));
-  const unsubscribeGrok=grokEmotion.subscribe(state=>send("grok-emotion",state));
+  onClose(emotion.subscribe((state) => send("emotion", state)));
+  onClose(codexEmotion.subscribe((state) => send("codex-emotion", state)));
+  onClose(deepseekEmotion.subscribe(state=>send("deepseek-emotion",state)));
+  onClose(ollamaEmotion.subscribe(state=>send("ollama-emotion",state)));
+  onClose(antigravityEmotion.subscribe(state=>send("antigravity-emotion",state)));
+  onClose(grokEmotion.subscribe(state=>send("grok-emotion",state)));
   const heartbeat = setInterval(() => { if (!closed && !response.destroyed) response.write(`: heartbeat ${Date.now()}\n\n`); }, 15000);
   heartbeat.unref?.();
-  const close = () => { if (closed) return; closed = true; unsubscribe(); unsubscribeCodex(); unsubscribeDeepseek(); unsubscribeOllama(); unsubscribeAntigravity(); unsubscribeGrok(); clearInterval(heartbeat); emotionStreams = Math.max(0, emotionStreams - 1); };
-  request.raw.once("close", close); response.once("close", close); response.once("error", close);
+  onClose(()=>{closed=true;clearInterval(heartbeat);});
+  });
 });
 app.get("/api/providers/codex/capabilities", async () => ({ capabilities:{ list:true,search:true,transcriptTurns:true,archive:true,unarchive:true,delete:true,settings:true,items:false,serviceTier:true,externalResume:true,externalFork:true,ownedLiveStreaming:true,externalLiveStreaming:false,approvals:true,supportsMcpEvents:true,supportsEmotionRendering:true } }));
 app.get("/api/hosts",async()=>{const hosts=await db.listHosts(),providerIds:ProviderId[]=["codex","claude","deepseek","ollama","antigravity","grok"];return{hosts:hosts.map(host=>{const configured=Array.isArray(host.capabilities?.providers)?host.capabilities.providers.map(String):host.id===LOCAL_HOST_ID?providerIds:workerHostProviders(host.capabilities),managed=Array.isArray(host.capabilities?.managedSourceProviders)?host.capabilities.managedSourceProviders.map(String):host.id===LOCAL_HOST_ID?providerIds:["codex","claude"];return{...host,capabilities:{...host.capabilities,providers:configured,managedSourceProviders:managed,providerExecution:providerIds.map(providerId=>({provider:providerId,create:configured.includes(providerId),resume:configured.includes(providerId),managedSource:managed.includes(providerId),reason:configured.includes(providerId)?null:host.id===LOCAL_HOST_ID?"provider-unavailable":"worker-provider-unsupported"}))}};}),localMigration};});
@@ -3116,10 +3113,10 @@ app.get("/api/collaborations/:collaborationId/events",{config:{rateLimit:{max:20
   const {collaborationId}=collaborationParams.parse(request.params);await collaboration.detail(collaborationId);
   const allowedOrigins=new Set([config.externalOrigin,...(config.authMode==="test"?["http://127.0.0.1:3410"]:[])]);if(typeof request.headers.origin==="string"&&!allowedOrigins.has(request.headers.origin))throw Object.assign(new Error("Origin is not allowed for event streams."),{statusCode:403});if(collaborationStreams>=MAX_COLLABORATION_STREAMS)throw Object.assign(new Error("Too many collaboration streams."),{statusCode:429});
   const after=sseResumeSequence(request.headers["last-event-id"],(request.query as any)?.after);
-  if(streamClientGone(request,reply))return;collaborationStreams++;reply.hijack();const response=reply.raw;response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 3000\n\n");let closed=false;
+  openStream(request,reply,(response,onClose)=>{collaborationStreams++;onClose(()=>{collaborationStreams--;});response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});response.write("retry: 3000\n\n");let closed=false;
   let deliveredSequence=after;const send=(event:any)=>{const sequence=Number(event?.sequence)||0;if(sequence&&sequence<=deliveredSequence)return;if(sequence)deliveredSequence=sequence;if(!closed&&!response.destroyed)response.write(`id: ${event.eventId}\nevent: collaboration-event\ndata: ${JSON.stringify(sanitizeSensitiveValue(event,{preserveSourceIdentifiers:true}))}\n\n`);};
   const replay=collaborationEvents.replay(collaborationId,after);if(replay.replayMissed)response.write(`event: resync\ndata: ${JSON.stringify({reason:"replay-window-exceeded",latestSequence:replay.latestSequence})}\n\n`);else for(const event of replay.events)send(event);
-  const unsubscribe=collaborationEvents.subscribe(collaborationId,send),heartbeat=setInterval(()=>{if(!closed&&!response.destroyed&&!response.writableEnded&&!response.writableNeedDrain)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();const close=()=>{if(closed)return;closed=true;unsubscribe();clearInterval(heartbeat);collaborationStreams=Math.max(0,collaborationStreams-1);};request.raw.once("close",close);response.once("close",close);response.once("error",close);
+  const unsubscribe=collaborationEvents.subscribe(collaborationId,send),heartbeat=setInterval(()=>{if(!closed&&!response.destroyed&&!response.writableEnded&&!response.writableNeedDrain)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();onClose(()=>{closed=true;unsubscribe();clearInterval(heartbeat);});});
 });
 
 app.get("/api/projects", async () => ({ projects: (await db.listProjects()).map((item) => ({ ...item, enabled:!item.archivedAt, error:null })) }));
@@ -3643,7 +3640,6 @@ app.get("/api/tasks/:provider/:taskId/events/stream", { config:{ rateLimit:{ max
   // Same-origin GETs (EventSource included) may omit the Origin header entirely;
   // only reject when a foreign origin is explicitly present. Auth is the JWT gate.
   if (typeof request.headers.origin === "string" && !allowedOrigins.has(request.headers.origin)) throw Object.assign(new Error("Origin is not allowed for event streams."), { statusCode:403 });
-  if(streamClientGone(request,reply))return;
   const perTask=taskStreamConnections.get(item.task.id) ?? 0;
   if (streamConnections >= MAX_TASK_STREAMS || perTask >= 3) throw Object.assign(new Error("Too many live event connections."), { statusCode:429 });
   const tail=String((request.query as any)?.tail??"")==="1";
@@ -3651,15 +3647,15 @@ app.get("/api/tasks/:provider/:taskId/events/stream", { config:{ rateLimit:{ max
   let sequence=tail
     ?readStreamEvents(config.dataRoot,item.task.id,0,1).latestSequence
     :sseResumeSequence(request.headers["last-event-id"],(request.query as any)?.after);
+  openStream(request,reply,(response,onClose,close)=>{
   streamConnections++;taskStreamConnections.set(item.task.id,perTask+1);
-  reply.hijack();
-  const response=reply.raw;
+  onClose(()=>{streamConnections--;const next=(taskStreamConnections.get(item.task.id)??1)-1;if(next>0)taskStreamConnections.set(item.task.id,next);else taskStreamConnections.delete(item.task.id);});
   response.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Connection":"keep-alive","X-Accel-Buffering":"no","Content-Encoding":"identity"});
   response.write("retry: 3000\n\n");
-  let closed=false;
+  let closed=false;onClose(()=>{closed=true;});
   const ending=createStreamEndCheck(item.task.status,async()=>db.taskStreamStatus(item.task.id),()=>{
     if(closed||response.destroyed||response.writableEnded||response.writableNeedDrain||readStreamEvents(config.dataRoot,item.task.id,sequence,1).latestSequence>sequence)return;
-    send("stream-end",{});response.end();
+    send("stream-end",{});response.end();close();
   });
   const send=(event:string,data:unknown,id?:string)=>{if(closed||response.destroyed||response.writableLength>1024*1024)return false;if(id)response.write(`id: ${id}\n`);response.write(`event: ${event}\n`);response.write(`data: ${JSON.stringify(sanitizeSensitiveValue(data,{preserveSourceIdentifiers:true}))}\n\n`);return true;};
   const pump=(read:(after:number)=>ReturnType<typeof readStreamEvents>)=>{
@@ -3668,7 +3664,7 @@ app.get("/api/tasks/:provider/:taskId/events/stream", { config:{ rateLimit:{ max
     if(replay.replayMissed){send("resync",{reason:"replay-window-exceeded",latestSequence:replay.latestSequence});sequence=replay.latestSequence;return;}
     for(const event of replay.events){
       if(item.task.provider==="claude"&&staleClaudeTerminals.has(event.sequence)){sequence=event.sequence;continue;}
-      if(!send("agent-event",applyPathDisplayPolicy(event,hideLocalPaths),event.eventId)){response.end();return;}
+      if(!send("agent-event",applyPathDisplayPolicy(event,hideLocalPaths),event.eventId)){response.end();close();return;}
       sequence=event.sequence;
       if(event.terminal)ending.terminal();
       if(response.writableNeedDrain)return;
@@ -3677,10 +3673,11 @@ app.get("/api/tasks/:provider/:taskId/events/stream", { config:{ rateLimit:{ max
   };
   if(tail)send("position",{latestSequence:sequence});
   pump(after=>readStreamEvents(config.dataRoot,item.task.id,after,STREAM_REPLAY_LIMIT));
-  const unsubscribe=followStream(config.dataRoot,item.task.id,pump);
+  if(closed)return;
+  onClose(followStream(config.dataRoot,item.task.id,pump));
   const heartbeat=setInterval(()=>{if(!closed&&!response.destroyed&&!response.writableEnded&&!response.writableNeedDrain)response.write(`: heartbeat ${Date.now()}\n\n`);},15000);heartbeat.unref?.();
-  const close=()=>{if(closed)return;closed=true;unsubscribe();clearInterval(heartbeat);streamConnections=Math.max(0,streamConnections-1);const next=Math.max(0,(taskStreamConnections.get(item.task.id)??1)-1);if(next)taskStreamConnections.set(item.task.id,next);else taskStreamConnections.delete(item.task.id);};
-  request.raw.once("close",close);response.once("close",close);response.once("error",close);
+  onClose(()=>clearInterval(heartbeat));
+  });
 });
 async function taskRecoveryPreview(task:DeckTask){
   const eligibility=taskRecoveryEligibility(task),attempt=await db.getTaskRecoveryAttempt(task.id),permission=taskRecoveryPermission(task,null);

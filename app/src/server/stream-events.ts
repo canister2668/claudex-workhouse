@@ -10,9 +10,11 @@ export const STREAM_TTL_MS = 24 * 60 * 60 * 1000;
 const STREAM_CACHE_TTL_MS = 10 * 60 * 1000;
 const STREAM_CACHE_MAX_FILES = 64;
 const STREAM_CACHE_MAX_SOURCE_BYTES = 64 * 1024 * 1024;
-// Files read every second or so stay cached above the limits. Dropping one
-// makes its next read parse all of it again; once the files in use together
-// were larger than the limit, that kept the server busy with nothing else.
+// Dropping a file that is read again right away makes that read parse all of
+// it, and a few of those at once keep the server busy with nothing else. Files
+// a screen follows are therefore never dropped and do not count: the number of
+// streams bounds them. Files read in the last seconds, as those of running
+// tasks are, may go above the limits up to the hard factor.
 const STREAM_CACHE_IN_USE_MS = 10 * 1000;
 const STREAM_CACHE_HARD_FACTOR = 4;
 
@@ -153,13 +155,17 @@ function parseLines(buffer:Buffer,taskId:string){
 }
 
 function pruneStreamFileCache(now:number){
-  let sourceBytes=0;
-  for(const [file,value]of streamFileCache){if(now-value.lastUsed>STREAM_CACHE_TTL_MS)streamFileCache.delete(file);else sourceBytes+=value.offset;}
-  const within=(factor:number)=>streamFileCache.size<=STREAM_CACHE_MAX_FILES*factor&&sourceBytes<=STREAM_CACHE_MAX_SOURCE_BYTES*factor;
+  let sourceBytes=0;const idle:Array<[string,CachedStreamFile]>=[];
+  for(const entry of streamFileCache){
+    if(channels.has(entry[0].replace(/\.1$/,"")))continue;
+    if(now-entry[1].lastUsed>STREAM_CACHE_TTL_MS)streamFileCache.delete(entry[0]);else{idle.push(entry);sourceBytes+=entry[1].offset;}
+  }
+  let count=idle.length;
+  const within=(factor:number)=>count<=STREAM_CACHE_MAX_FILES*factor&&sourceBytes<=STREAM_CACHE_MAX_SOURCE_BYTES*factor;
   if(within(1))return;
-  for(const [file,value]of [...streamFileCache.entries()].sort((a,b)=>a[1].lastUsed-b[1].lastUsed)){
+  for(const [file,value]of idle.sort((a,b)=>a[1].lastUsed-b[1].lastUsed)){
     if(now-value.lastUsed<STREAM_CACHE_IN_USE_MS&&within(STREAM_CACHE_HARD_FACTOR))break;
-    streamFileCache.delete(file);sourceBytes-=value.offset;
+    streamFileCache.delete(file);sourceBytes-=value.offset;count--;
     if(within(1))break;
   }
 }
@@ -195,6 +201,7 @@ function readCachedFile(file:string,taskId:string){
     }
     if(fileChanges.length>1000)fileChanges.splice(0,fileChanges.length-1000);
     if(lifecycle.length>1000)lifecycle.splice(0,lifecycle.length-1000);
+    if(conversation.length>1000)conversation.splice(0,conversation.length-1000);
     const value:CachedStreamFile={fileChanges,lifecycle,conversation,dev:stat.dev,ino:stat.ino,offset:start+read,remainder:Buffer.from(remainder),events,firstSequence:same?(previous!.firstSequence??added[0]?.sequence??null):(added[0]?.sequence??null),lastUsed:now};
     streamFileCache.set(file,value);pruneStreamFileCache(now);return value;
   }catch{streamFileCache.delete(file);return null;}
