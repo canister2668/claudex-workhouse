@@ -1153,15 +1153,17 @@ def handle(op, p):
         return {"results":results,"nextCursor":None if exhausted or last is None else {"updatedAt":last["updated_at"],"id":last["id"]},"scanned":len(candidates),"exhausted":exhausted}
     if op == "list_push_tasks":
         task_ids=[str(value) for value in p.get("taskIds",[])[:1000]]
-        active=("pending","queued","running","waiting","unknown")
+        # Written out, not bound: SQLite only uses the partial index
+        # tasks_active_status_idx when it can read these values in the query.
+        active="'pending','queued','running','waiting','unknown'"
         # Keep the indexed active-status lookup separate from tracked ids. An
         # OR between these predicates made SQLite scan every (large) task row
         # once per second, even when only one task was running.
         columns="id,provider,status,execution_host_id,updated_at"
-        rows=list(db.execute(f"SELECT {columns} FROM tasks WHERE status IN (?,?,?,?,?) ORDER BY updated_at DESC",active))
+        rows=list(db.execute(f"SELECT {columns} FROM tasks WHERE status IN ({active}) ORDER BY updated_at DESC"))
         if task_ids:
             marks=','.join('?' for _ in task_ids)
-            rows.extend(db.execute(f"SELECT {columns} FROM tasks WHERE id IN ({marks}) AND status NOT IN (?,?,?,?,?)",[*task_ids,*active]))
+            rows.extend(db.execute(f"SELECT {columns} FROM tasks WHERE id IN ({marks}) AND status NOT IN ({active})",task_ids))
         rows.sort(key=lambda row: row["updated_at"] or "",reverse=True)
         return [{"id":r["id"],"provider":r["provider"],"status":r["status"],"executionHostId":r["execution_host_id"],"updatedAt":r["updated_at"]} for r in rows]
     if op == "get_task" and p.get("statusOnly"):

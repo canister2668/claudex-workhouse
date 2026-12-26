@@ -57,6 +57,7 @@ import {McpSecretStore} from "./mcp-secrets.js";
 import {registerExternalMcpProxy} from "./external-mcp-proxy.js";
 import { expireStreamCache, followStream, createStreamEndCheck, cleanupStreamEvents, mergeStreamAgentLifecycle, readStreamAgentLifecycle, readStreamConversation, readStreamEvents, readStreamFileChanges, sseResumeSequence, staleClaudeTerminalSequences, STREAM_REPLAY_LIMIT } from "./stream-events.js";
 import { openStream } from "./stream-client.js";
+import { WorkerSessionDiscovery } from "./worker-session-discovery.js";
 import {recordRemoteTurn,remoteTurnEvents,settleRemoteOutput,staleRemoteReport,withLatestRemoteTurn} from "./remote-turns.js";
 import { abnormalWorkerExit, isActiveTaskStatus, latestActivityAt, workerProcessAlive, workerStateFileMtime, workspaceChangeAt, type TaskActivitySnapshot } from "./task-activity.js";
 import {mergePersistedImageOutputs,persistedImageOutputEvents,persistedImageOutputsFromEvents} from "./image-outputs.js";
@@ -2594,7 +2595,7 @@ async function currentQuotaData(allowStale=false):Promise<QuotaData>{
   // Keep the provider calls throttled even when an older client sends
   // ?refresh=true. Reopening the popover used to hammer Anthropic into 429s.
   if (quotaCache && Date.now() - quotaCache.at < quotaCacheDuration(quotaCache.data)) return quotaCache.data;
-  // Mutations only need the same bounded-staleness guarantee as the quota UI.
+  // Mutations and the quota UI only need bounded staleness.
   // Once we have a snapshot, do not put a slow provider usage probe on the
   // critical path of every follow-up submission. Refresh it in the background
   // and let the next request observe the newer snapshot.
@@ -2718,7 +2719,9 @@ async function withClaudeCreditQuota(data:QuotaData):Promise<QuotaData>{
   const apiQuota=(credit:ClaudeCreditStatus)=>({fiveHour:null,sevenDay:null,status:"ok" as const,plan:"API",error:null,retryAt:null,limitsAvailable:true,quotaMode:"api-credit" as const,apiCredit:credit,exhausted:false});
   return{...data,...(claudeCredit?{claude:apiQuota(claudeCredit)}:{}),...(codexCredit?{codex:apiQuota(codexCredit)}:{})};
 }
-app.get("/api/quota", async () => withClaudeCreditQuota(await currentQuotaData()));
+// A known reading is shown at once; `refreshing` tells the screen to ask again
+// for the newer one. Only a server without any reading waits for the providers.
+app.get("/api/quota", async () => {const data=await currentQuotaData(true),refreshing=quotaPending!==null;return{...await withClaudeCreditQuota(data),refreshing};});
 app.get("/api/quota-reservations",async()=>({reservations:(await db.listQuotaTaskReservations({includeTerminal:false,includeFailed:true,limit:200})).map(publicQuotaReservation)}));
 app.post("/api/quota-reservations",{config:{rateLimit:{max:6,timeWindow:"1 minute"}}},async(request)=>{
   const body=createBody.parse(request.body);
@@ -3130,6 +3133,13 @@ app.get("/api/location-options",async(request)=>{
 app.post("/api/projects",{config:{rateLimit:{max:10,timeWindow:"10 minutes"}}},async(request)=>{const body=z.object({name:z.string().trim().min(1).max(100),slug:z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/),description:z.string().trim().max(1000).nullable().optional(),defaultProvider:providerParam.nullable().optional()}).parse(request.body);assertWorkspaceManagementAllowed(body.slug);return idempotent(request,"project-create",body,async()=>{const timestamp=new Date().toISOString();return{project:await db.upsertProject({id:body.slug,name:body.name,slug:body.slug,description:body.description??null,defaultProvider:body.defaultProvider??null,createdAt:timestamp,updatedAt:timestamp,archivedAt:null})};});});
 app.patch("/api/projects/:projectId",async(request)=>{const {projectId}=z.object({projectId:z.string().regex(/^[a-z0-9-]+$/)}).parse(request.params),body=z.object({name:z.string().trim().min(1).max(100),description:z.string().trim().max(1000).nullable().optional(),workspaceIds:z.array(z.string().min(1).max(100)).max(100).refine(items=>new Set(items).size===items.length,"Workspace pipeline contains duplicates.").optional()}).parse(request.body);assertWorkspaceManagementAllowed(projectId);return idempotent(request,`project-update:${projectId}`,body,async()=>{const current=(await db.listProjects()).find(item=>item.id===projectId);if(!current)throw Object.assign(new Error("Project not found."),{statusCode:404});if(current.archivedAt)throw Object.assign(new Error("Archived project cannot be edited."),{statusCode:409});if(body.workspaceIds){const available=new Set((await db.listWorkspaces({projectId})).map(item=>item.id));if(body.workspaceIds.some(id=>!available.has(id)))throw Object.assign(new Error("Workspace pipeline contains an unavailable or unrelated workspace."),{statusCode:409});}const timestamp=new Date().toISOString(),project=await db.upsertProject({...current,name:body.name,description:body.description??null,updatedAt:timestamp});if(body.workspaceIds)await db.putSystemSetting(`project.workspace-pipeline.${projectId}`,{workspaceIds:body.workspaceIds,version:1},timestamp);await db.appendAudit({createdAt:timestamp,actor:(request as any).actor,action:"project-update",provider:null,taskId:null,projectId,hostId:null,workspaceId:null,outcome:"success",detail:`name and description updated;workspacePipeline=${body.workspaceIds?.length??"unchanged"}`});return{project,workspaceIds:body.workspaceIds};});});
 app.post("/api/projects/:projectId/archive",async(request)=>{const {projectId}=z.object({projectId:z.string().regex(/^[a-z0-9-]+$/)}).parse(request.params),body=z.object({confirm:z.literal(true),filesRemain:z.literal(true)}).parse(request.body);assertWorkspaceManagementAllowed(projectId);return idempotent(request,`project-archive:${projectId}`,body,async()=>{const current=(await db.listProjects()).find(item=>item.id===projectId);if(!current)throw Object.assign(new Error("Project not found."),{statusCode:404});const workspaces=await db.listWorkspaces({projectId}),workspaceIds=new Set(workspaces.map(item=>item.id)),active=(await db.listTasks()).some(task=>(task.projectId===projectId||Boolean(task.workspaceId&&workspaceIds.has(task.workspaceId)))&&["pending","queued","running","waiting","unknown"].includes(task.status));if(active)throw Object.assign(new Error("Project has an active or unconfirmed task."),{statusCode:409});const timestamp=new Date().toISOString();for(const workspace of workspaces)await db.archiveWorkspace(workspace.id,timestamp);const project=await db.upsertProject({...current,updatedAt:timestamp,archivedAt:timestamp});await db.putSystemSetting(`project.workspace-pipeline.${projectId}`,{workspaceIds:[],version:1},timestamp);await db.appendAudit({createdAt:timestamp,actor:(request as any).actor,action:"project-archive",provider:null,taskId:null,projectId,hostId:null,workspaceId:null,outcome:"success",detail:`workspacesArchived=${workspaces.length};filesDeleted=false`});return{project,workspacesArchived:workspaces.length,filesDeleted:false};});});
+const workerSessionDiscovery=new WorkerSessionDiscovery({
+  request:(hostId,timeoutMs)=>workerHub.request(hostId,"provider.sessions.list",{},undefined,timeoutMs),
+  getWorkspace:id=>db.getWorkspace(id),
+  upsertTask:task=>db.upsertTask(task),
+  hidden:session=>sessionDeletions.hidden(session),
+  stored:task=>{if(hideOwnedProviderSessionMirrors([task],[...taskListSnapshot,task]).length)publishTaskSnapshot(task);},
+});
 app.get("/api/tasks", async (request,reply) => {
   const query = taskListQuery.parse(request.query);
   const listRows=(tasks:DeckTask[])=>query.view==="none"?[]:projectTasksWithLiveGitAttribution(tasks);
@@ -3176,24 +3186,16 @@ app.get("/api/tasks", async (request,reply) => {
   // type, which is `local`. Filtering on `type === "worker"` alone excluded it
   // from session synchronization entirely, so on Windows — where that Worker is
   // the only execution path — no provider session was ever discovered.
-  // Every host that survives the filter below must also be connected, so with
-  // no live Worker connection the host query only queued behind background
-  // provider refreshes on the serialized database worker.
-  const onlineWorkers=storedResult.ok&&workerHub.hasOnlineConnection()?(await db.listHosts().catch(()=>[])).filter(item=>(item.type==="worker"||(managedLocalWorkerRequired&&item.id===LOCAL_HOST_ID))&&item.status==="online"&&workerHub.isOnline(item.id)):[];
-  // Remote-session dedupe needs the previous rows; the provider snapshots are
-  // now the primary source of those, with the stored fallback layered on top.
-  const storedById=new Map([...external,...(storedResult.ok?storedResult.value:[])].map(task=>[task.id,task]));
-  await Promise.all(onlineWorkers.map(async(host)=>{try{const remote=await workerHub.request(host.id,"provider.sessions.list",{},undefined,5000) as any;for(const session of remote?.sessions??[]){
-    // The Worker reports which providers genuinely own a discoverable session
-    // store. Trusting that instead of a hardcoded pair keeps the server from
-    // ingesting sessions a provider cannot actually have.
-    if(remote?.discovery?.[session.provider]?.externalSessionDiscovery!==true||session.ownership==="claudex-workhouse"||(query.provider&&session.provider!==query.provider)||typeof session.workspaceId!=="string")continue;
-    const workspace=await db.getWorkspace(session.workspaceId);if(!workspace||workspace.hostId!==host.id)continue;
-    const timestamp=typeof session.updatedAt==="string"?session.updatedAt:new Date().toISOString(),providerId=session.provider as ProviderId,nativeId=String(session.threadId??session.id??crypto.randomUUID()),id=`${providerId}:external:${host.id}:${crypto.createHash("sha256").update(nativeId).digest("hex").slice(0,32)}`,threadId=typeof session.threadId==="string"?session.threadId:null,deleted=sessionDeletions.hidden({provider:providerId,id,threadId}),status=["pending","queued","running","waiting","completed","failed","stopped"].includes(session.status)?session.status:"unknown",title=String(session.title??`${providerId} session`).slice(0,100),source=session.source??"unknown",previous=storedById.get(id);
-    if(deleted||previous&&previous.threadId===threadId&&previous.status===status&&previous.updatedAt===timestamp&&previous.title===title&&previous.source===source&&previous.workspaceId===workspace.id)continue;
-    const next=await db.upsertTask({id,provider:providerId,nativeId,threadId,projectId:workspace.projectId,title,prompt:"",status,createdAt:previous?.createdAt??timestamp,updatedAt:timestamp,result:null,error:null,log:"",owned:false,pid:null,pgid:null,processStart:null,commandMarker:null,parentThreadId:null,ownership:"external",source,cwd:null,lastSeenAt:timestamp,executionHostId:host.id,workspaceId:workspace.id,remoteWorkerId:host.id,hostTaskId:null,providerSessionId:threadId,metadata:{canStop:false,discoveredOnHost:host.id}});storedById.set(id,next);
-  }}catch{/* a slow/offline Worker must not block local session listing */}}));
-  phase("workers");
+  // Without a live Worker connection there is nobody to ask. The list does not
+  // wait here, not even for the host query: it queues behind larger ones.
+  if(storedResult.ok&&workerHub.hasOnlineConnection()){
+    // Remote-session dedupe needs the previous rows; the provider snapshots are
+    // now the primary source of those, with the stored fallback layered on top.
+    const storedById=new Map([...external,...storedResult.value].map(task=>[task.id,task]));
+    void db.listHosts().then(hosts=>{
+      for(const host of hosts)if((host.type==="worker"||(managedLocalWorkerRequired&&host.id===LOCAL_HOST_ID))&&host.status==="online"&&workerHub.isOnline(host.id))void workerSessionDiscovery.run(host.id,storedById,query.provider);
+    }).catch(()=>{});
+  }
   const stored=(storedResult.ok?storedResult.value:taskListSnapshot).filter((task) => !query.provider || task.provider === query.provider);
   if(!storedResult.ok&&!stored.length&&!external.length)throw storedResult.error;
   const merged = new Map(stored.map((task) => [task.id, task]));

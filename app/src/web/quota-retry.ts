@@ -32,6 +32,8 @@ export function quotaForProviderModel(quota:WebProviderQuota|null|undefined,prov
 export function quotaNeedsRetry(value:unknown){
   if(!value||typeof value!=="object")return true;
   const quota=value as Record<string,any>;
+  // The server answered with its last reading and is fetching a newer one.
+  if(quota.refreshing===true)return true;
   // Ollama reports real account limits, but only payloads that actually carry it
   // are judged on it — an older reading without the field is not a failure.
   return [quota.claude,quota.codex,...(quota.ollama===undefined?[]:[quota.ollama])].some(provider=>!provider||provider.error==="unavailable"||provider.error==="rate_limited");
@@ -39,8 +41,12 @@ export function quotaNeedsRetry(value:unknown){
 
 export function quotaRetryDelay(attempt:number,value:unknown){
   const quota=value&&typeof value==="object"?value as Record<string,any>:null;
+  const delay=RETRY_DELAYS_MS[Math.min(Math.max(0,attempt),RETRY_DELAYS_MS.length-1)];
+  // Asking again only reads the server's cache, so the newer reading is picked
+  // up soon after it arrives and well before it goes stale itself.
+  if(quota?.refreshing===true)return Math.min(delay,10_000);
   if([quota?.claude,quota?.codex,quota?.ollama].some(provider=>provider?.error==="rate_limited"))return 60_000;
-  return RETRY_DELAYS_MS[Math.min(Math.max(0,attempt),RETRY_DELAYS_MS.length-1)];
+  return delay;
 }
 
 export function quotaIsStale(value:unknown,now=Date.now(),maxAgeMs=60_000){

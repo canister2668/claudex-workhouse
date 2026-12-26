@@ -440,9 +440,10 @@ function handle(op:string,p:Row):any{
     const exhausted=rows.length<=limit,last=candidates.at(-1);return{results,nextCursor:exhausted||!last?null:{updatedAt:last.updated_at,id:last.id},scanned:candidates.length,exhausted};
   }
   if(op==="list_push_tasks"){
-    const ids=(p.taskIds??[]).slice(0,1000).map(String),active=["pending","queued","running","waiting","unknown"],columns="id,provider,status,execution_host_id,updated_at";
-    const rows=all(`SELECT ${columns} FROM tasks WHERE status IN (?,?,?,?,?) ORDER BY updated_at DESC`,active);
-    if(ids.length)rows.push(...all(`SELECT ${columns} FROM tasks WHERE id IN (${ids.map(()=>"?").join(",")}) AND status NOT IN (?,?,?,?,?)`,[...ids,...active]));
+    const ids=(p.taskIds??[]).slice(0,1000).map(String),active="'pending','queued','running','waiting','unknown'",columns="id,provider,status,execution_host_id,updated_at";
+    // Written out, not bound: only then does SQLite use tasks_active_status_idx.
+    const rows=all(`SELECT ${columns} FROM tasks WHERE status IN (${active}) ORDER BY updated_at DESC`);
+    if(ids.length)rows.push(...all(`SELECT ${columns} FROM tasks WHERE id IN (${ids.map(()=>"?").join(",")}) AND status NOT IN (${active})`,ids));
     return rows.sort((left,right)=>String(right.updated_at??"").localeCompare(String(left.updated_at??""))).map(row=>objectRow(row));
   }
   if(op==="get_task")return p.statusOnly?(one("SELECT status FROM tasks WHERE id=?",[p.id])?.status??null):taskRow(one("SELECT * FROM tasks WHERE id=?",[p.id]));

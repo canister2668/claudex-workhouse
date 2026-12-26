@@ -3531,7 +3531,7 @@
   {/if}
   {#if quotaOpen}
     <div class="quota-pop" role="status" use:dismissOnOutside={{onDismiss:()=>quotaOpen=false,triggerSelector:'[data-popup-trigger="quota"]'}}>
-      <header><strong>{$t("quota.title")}</strong><span class="quota-actions"><button class="icon-button" aria-label={$t("common.refresh")} title={$t("common.refresh")} disabled={quotaLoading} onclick={()=>void loadQuota(true)}><RefreshCw size={15} class={quotaLoading?"spin":""}/></button></span></header>
+      <header><strong>{$t("quota.title")}</strong><span class="quota-actions"><button class="icon-button" aria-label={$t("common.refresh")} title={$t("common.refresh")} disabled={quotaLoading} onclick={()=>void loadQuota(true)}><RefreshCw size={15} class={quotaLoading||quota?.refreshing?"spin":""}/></button></span></header>
       {#if quotaLoading&&!quota}<p class="quota-note">{$t("common.loading")}</p>{/if}
       {#if quotaResetSummary.length}<div class="quota-reset-summary" aria-label={$t("quota.resetCredits")}>{#each quotaResetSummary as item (item.provider)}<span class="quota-reset-chip {item.provider}" class:urgent={item.urgent>0}><strong>{item.name}</strong> {$t("quota.resetCreditsCount",{count:item.count})} · {fmtResetShort(item.nearest)}{#if item.urgent}{" · "}<em>{$t("quota.resetCreditsUrgent",{count:item.urgent})}</em>{/if}</span>{/each}</div>{/if}
       {#each [["codex","Codex",quota?.codex],["claude","Claude",quota?.claude],["grok","Grok",quota?.grok],["antigravity","Gemini",quota?.antigravity],["deepseek","DeepSeek",quota?.deepseek],["ollama","Ollama Cloud",quota?.ollama]] as [cls,name,q]}
