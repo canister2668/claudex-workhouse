@@ -9,6 +9,7 @@
   import { turnBreak, withoutReplacedPieces } from "./remote-turn";
   import { pageBlock } from "./pager";
   import Conversation from "./Conversation.svelte";
+  import { eventsBeforeInput, type InputRewindAnchor, type InputRewindMode } from "./input-rewind";
   import ComposerNote from "./ComposerNote.svelte";
   import { beginFollowup, clearFollowupFailure, endFollowup, failFollowup, followupSends, isFollowupSending } from "./followup-send";
   import SharedComposer from "./SharedComposer.svelte";
@@ -93,7 +94,7 @@
   export let onSessionMenu:((target:SessionMenuTarget,point:MenuPoint)=>void)|null=null;
   export let onRestart:((target:SessionMenuTarget)=>void)|null=null;
   export let onDelete:((target:SessionMenuTarget)=>void)|null=null;
-  const menuTarget=(item:any):SessionMenuTarget=>({provider:"codex",taskId:item.taskId??null,threadId:item.threadId??null,title:item.title??"",status:item.status??"unknown",executionHostId:item.executionHostId??null,workspaceId:item.workspaceId??null});
+  const menuTarget=(item:any):SessionMenuTarget=>({provider:"codex",taskId:item.taskId??null,threadId:item.threadId??null,title:item.title??"",status:item.status??"unknown",executionHostId:item.executionHostId??null,workspaceId:item.workspaceId??null,moved:Boolean(item.metadata?.movedFrom||$taskState.some(task=>sameSession({provider:task.provider,taskId:task.id,threadId:task.threadId},{provider:"codex",taskId:item.taskId??null,threadId:item.threadId??null})&&Boolean(task.metadata?.movedFrom)))});
   export const showsSession=(target:SessionMenuTarget)=>Boolean(selected&&sameSession(menuTarget(selected),target));
   export function forgetSession(target:SessionMenuTarget){sessions=sessions.filter(item=>!sameSession(menuTarget(item),target));}
   export function runSessionAction(kind:"fork"|"handoff"|"assist"){if(!selected)return;if(kind==="fork")void mutate("fork");else if(kind==="handoff")handoffOpen=true;else openAssist();}
@@ -415,6 +416,31 @@
   }
   async function toggleRunningHistory(){const next=!showRunningHistory,sessionId=selected?.threadId??selected?.taskId;showRunningHistory=next;if(sessionId)writeRunningHistoryPreference(localStorage,"codex",sessionId,next);if(next&&selected?.threadId&&!turns.length)await moreTurns(true);}
   async function mutate(suffix:string,method="POST",body:any={},keepDraft=false){if(!selected?.threadId||sessionLocked())return null;const generation=detailRequests.value(),taskId=selected.taskId,draft=followup,attachments=msgAttachments;const followupHandoff=suffix==="messages"?(flushLive(),[...events]):[];const draftKey=followupDraftKey,sendKey=uuid(),tracksDraft=suffix==="messages"&&!keepDraft;if(suffix==="messages")beginFollowup(draftKey,"start");else sending=true;try{if(tracksDraft)markDraftSending(draftKey,draft,sendKey);const d=await api(`/api/codex/threads/${selected.threadId}/${suffix}`,{method,headers:{"Idempotency-Key":sendKey},body:JSON.stringify(body)});if(tracksDraft){settleDraftSending(draftKey,sendKey,true);dropSentFiles(attachments);}if(!detailRequests.isCurrent(generation)||selected?.taskId!==taskId){if(d.task)taskState.upsert(d.task);return d;}if(d.run){noteRun(d.run);return d;}if(suffix==="messages"){stopLive();discardLive();const started={...d.task,status:d.task.status??"running",updatedAt:d.task.updatedAt??new Date().toISOString()},latestPrompt=String(started.prompt??body?.prompt??selected.preview??"");taskState.upsert(started);selected={...selected,status:started.status,taskId:started.id,preview:latestPrompt,canStop:Boolean(started.owned),updatedAt:started.updatedAt};sessions=sessions.map(item=>item.threadId===selected?.threadId?selected!:item);publishRecent();handoffEvents=followupHandoff;events=[];lastLiveSequence=0;liveIds.clear();startLive()}if(suffix==="fork"){if(d?.task)taskState.upsert(d.task);closeDetail();await load()}if(suffix==="archive"||suffix==="unarchive"){closeDetail();await load()}actionOpen=false;return d;}catch(e){if(suffix==="messages")noteSendFailure(draftKey,e);else error=sendFailure=e instanceof Error?e.message:String(e);if(tracksDraft&&draftSendFailed(draftKey,sendKey,e))dropSentFiles(attachments);return null;}finally{if(suffix==="messages")endFollowup(draftKey);else sending=false;}}
+  // Edits an earlier input, like App.rewindInput: "replace" drops the edited
+  // input and everything after it from this thread, "branch" opens a new one.
+  $: inputEditAvailable=Boolean(selected?.taskId&&selected.threadId&&selected.ownership==="claudex-workhouse"&&(selected.executionHostId??"local")==="local");
+  async function rewindInput(anchor:InputRewindAnchor,prompt:string,mode:InputRewindMode){
+    if(!selected?.taskId||sessionLocked()||activeStatus(selected.status))return false;
+    const generation=detailRequests.value(),taskId=selected.taskId,draftKey=followupDraftKey;
+    sending=true;if(mode==="replace")beginFollowup(draftKey,"start");
+    try{
+      const d=await api(`/api/tasks/codex/${encodeURIComponent(taskId)}/rewind`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({prompt,mode,anchor})});
+      taskState.upsert(d.task);
+      if(!detailRequests.isCurrent(generation)||selected?.taskId!==taskId)return true;
+      if(mode==="branch"){if(onOpenTask)onOpenTask(d.task);else await openTaskSession(d.task);return true;}
+      flushLive();stopLive();discardLive();
+      const kept=eventsBeforeInput(conversationEvents,anchor,"codex");
+      // Loaded native turns still hold the replaced ones, so drop them all.
+      turnRequests.begin();turnsLoading=false;turns=[];turnCursor=null;
+      const status=d.task.status??"running";
+      selected={...selected,status,taskId:d.task.id,preview:prompt,canStop:Boolean(d.task.owned&&activeStatus(status)),updatedAt:d.task.updatedAt??new Date().toISOString(),metadata:{...selected.metadata,...d.task.metadata}};
+      sessions=sessions.map(item=>item.threadId===selected?.threadId?selected!:item);publishRecent();
+      handoffEvents=[...kept,{type:"message",content:prompt,timestamp:d.task.createdAt,taskId:d.task.id,metadata:{role:"user",section:"request"}} as AgentEvent];
+      events=[];lastLiveSequence=0;liveIds.clear();startLive();
+      return true;
+    }catch(e){error=e instanceof Error?e.message:String(e);return false;}
+    finally{sending=false;endFollowup(draftKey);}
+  }
   async function queueFollowup(){
     if(!selected||sessionLocked()||followupChecking===followupDraftKey||(!followup.trim()&&!msgAttachments.length))return;
     const draft=followup,attachments=msgAttachments,key=followupDraftKey;
@@ -624,14 +650,14 @@
       {#if !followupStarting}<TaskOutcomeSummary {api} task={selectedOutcomeTask} events={conversationEvents} mobileCollapsible={selected.canMutate&&selected.ownership==="claudex-workhouse"} mobileExpanded={outcomeMobileExpanded} mobileDismissed={outcomeMobileDismissed} hideOnWide onclose={()=>{outcomeMobileExpanded=false;outcomeMobileDismissed=true;}}/>{/if}
       {#if outcomeDesktopOpen&&selectedOutcomeAvailable}<div class="outcome-in-place"><TaskOutcomeSummary {api} task={selectedOutcomeTask} events={conversationEvents} onclose={()=>outcomeDesktopOpen=false}/></div>{/if}
       {#if !events.length&&turnCursor}<button class="load-more" disabled={turnsLoading} onclick={()=>moreTurns(false)}>{$t(turnsLoading?"common.loading":"conversation.moreHistory")}</button>{/if}
-      {#if conversationEvents.length||activeStatus(selected.status)}{#key selected?.threadId??selected?.taskId??"closed"}<Conversation startingAt={followupStarting?followupSend?.since:undefined} taskFailed={selected?.status==="failed"} turnBreak={turnBreak(selectedOutcomeTask,Boolean(outputPending)&&outputPending===selected?.taskId)} provider="codex" providerModel={selected?.effectiveModel??selected?.requestedModel??selected?.metadata?.model??null} events={conversationEvents} request={selected?.preview??""} requestTimestamp={selected?.createdAt??null} responseTimestamp={selected?.updatedAt??null} busy={followupStarting||["pending","queued","running","waiting"].includes(selected?.status??"")&&liveMode!=="History"} liveMode={followupStarting?"Delayed":liveMode} rootThreadId={selected?.threadId??null} {providerQuota} persistedOutputUsage={selectedOutcomeTask?.metadata?.outputUsage} hostNameOf={(id)=>hosts.find(host=>host.id===id)?.displayName??id} {scrollAutoSwitch} onScrollDirection={handleConversationScroll} onRevealChrome={()=>applyChromePhase("tap")} onScrollActivity={(top,distance,userInitiated)=>{return userInitiated?applyChromePhase("scrolling",top,distance):updateChromeDistance(distance,top);}} runningHistoryVisible={Boolean(activeStatus(selected?.status??"")&&selected?.threadId)} runningHistoryExpanded={showRunningHistory} runningHistoryLoading={turnsLoading} ontogglerunninghistory={toggleRunningHistory} workspaceId={selected?.workspaceId??null} workspacePath={selected?conversationWorkspacePath(selected):null} executionHostId={selected?.executionHostId??"local"} workspaceTargets={workspaces} sourceTaskId={selected?.taskId??null} onopenfile={(file)=>onOpenFile?.({...file,workspaceId:file.workspaceId??selected?.workspaceId})} onviewoutcome={selectedOutcomeAvailable?showTaskOutcome:null}/>{/key}
+      {#if conversationEvents.length||activeStatus(selected.status)}{#key selected?.threadId??selected?.taskId??"closed"}<Conversation startingAt={followupStarting?followupSend?.since:undefined} taskFailed={selected?.status==="failed"} turnBreak={turnBreak(selectedOutcomeTask,Boolean(outputPending)&&outputPending===selected?.taskId)} provider="codex" providerModel={selected?.effectiveModel??selected?.requestedModel??selected?.metadata?.model??null} events={conversationEvents} request={selected?.preview??""} requestTimestamp={selected?.createdAt??null} responseTimestamp={selected?.updatedAt??null} busy={followupStarting||["pending","queued","running","waiting"].includes(selected?.status??"")&&liveMode!=="History"} liveMode={followupStarting?"Delayed":liveMode} rootThreadId={selected?.threadId??null} {providerQuota} persistedOutputUsage={selectedOutcomeTask?.metadata?.outputUsage} hostNameOf={(id)=>hosts.find(host=>host.id===id)?.displayName??id} {scrollAutoSwitch} onScrollDirection={handleConversationScroll} onRevealChrome={()=>applyChromePhase("tap")} onScrollActivity={(top,distance,userInitiated)=>{return userInitiated?applyChromePhase("scrolling",top,distance):updateChromeDistance(distance,top);}} runningHistoryVisible={Boolean(activeStatus(selected?.status??"")&&selected?.threadId)} runningHistoryExpanded={showRunningHistory} runningHistoryLoading={turnsLoading} ontogglerunninghistory={toggleRunningHistory} workspaceId={selected?.workspaceId??null} workspacePath={selected?conversationWorkspacePath(selected):null} executionHostId={selected?.executionHostId??"local"} workspaceTargets={workspaces} sourceTaskId={selected?.taskId??null} onopenfile={(file)=>onOpenFile?.({...file,workspaceId:file.workspaceId??selected?.workspaceId})} onviewoutcome={selectedOutcomeAvailable?showTaskOutcome:null} oneditinput={inputEditAvailable?rewindInput:null}/>{/key}
       {:else}<div class="session-empty">{$t("conversation.empty")}</div>{/if}
       {#if selectedAssistId}<CollaborationTimeline collaborationId={selectedAssistId} {api} {codexAvatar} quotaByProvider={{codex:providerQuota}} {enterToSend} embedded onopen={(task)=>onOpenTask?.(task)} onclose={()=>selectedAssistId=null}/>{/if}
       <div class="bottom-chrome-drawer" inert={bottomChromeHidden} use:chromeSlide>
       {#if selected.taskId&&selected.threadId&&selected.ownership==="claudex-workhouse"}{#key selected.threadId}<MessageQueue bind:this={messageQueueRef} {api} provider="codex" taskId={selected.taskId} threadId={selected.threadId} active={activeStatus(selected.status)} onstarted={queuedTaskStarted}/>{/key}{/if}
       {#if selected.taskId}<UserInputPanel {api} task={{id:selected.taskId,provider:"codex",title:selected.title,status:selected.status}}/><BuildBar taskId={selected.taskId}/>{/if}
       {#if selected.canMutate&&selected.ownership==="claudex-workhouse"}
-        <ComposerNote draftKey={followupDraftKey} workspaceId={selected.workspaceId} checking={followupChecking===followupDraftKey} busyElsewhere={sending} hasDraft={Boolean(followup.trim()||msgAttachments.length)}/>
+        <ComposerNote {api} draftKey={followupDraftKey} workspaceId={selected.workspaceId} checking={followupChecking===followupDraftKey} busyElsewhere={sending} hasDraft={Boolean(followup.trim()||msgAttachments.length)}/>
         <SharedComposer id="codex-thread-composer" agent="codex" agentStatus={selected?.status} inert={bottomChromeHidden}
           model={compactModelLabel(selected.requestedModel,[...modelOptions,...(catalog?.models??[])],$t("common.default"),selected.effectiveModel??selected.metadata?.model)}
           effort={selected.requestedReasoningEffort?effortLabel(selected.requestedReasoningEffort):""}

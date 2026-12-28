@@ -178,3 +178,22 @@ describe("a turn whose output did not arrive whole",()=>{
     expect(turnBreak({...row({status:"stopped",...cause}),executionHostId:"local"})).toBe("");
   });
 });
+
+describe("an edited request of a session on another computer",()=>{
+  const FOURTH="2026-12-23T00:20:00.000Z",FIFTH="2026-12-23T00:30:00.000Z";
+  const texts=(events:any)=>events.filter((event:any)=>event.type==="message"||event.type==="message_completed").map((event:any)=>event.content);
+  it("takes the place of the old request, its answer and everything later",()=>{
+    const first=makeTask(),stream=session(first);
+    const turn=(name:string)=>{stream.start();stream.answer(name,`답 ${name}`,10);stream.finish(`답 ${name}`);};
+    turn("1");const second=follow(first,"둘",SECOND,stream.latest());turn("2");const third=follow(second,"셋",THIRD,stream.latest());turn("3");
+    const edited=recordRemoteTurn(third,{prompt:"둘 고침",startedAt:FOURTH,afterSequence:stream.latest()},SECOND);
+    expect(texts(stream.events(edited))).toEqual(["첫 요청","답 1","둘 고침"]);
+    turn("4");expect(texts(stream.events(edited))).toEqual(["첫 요청","답 1","둘 고침","답 4"]);
+    expect(turnCursor(edited as any)).toBeGreaterThan(0);
+    // Editing the edited request, or the opening one, hides all earlier attempts too.
+    const twice=recordRemoteTurn(edited,{prompt:"둘 또 고침",startedAt:FIFTH,afterSequence:stream.latest()},FOURTH);turn("5");
+    expect(texts(stream.events(twice))).toEqual(["첫 요청","답 1","둘 또 고침","답 5"]);
+    const opening=recordRemoteTurn(third,{prompt:"처음 고침",startedAt:FIFTH,afterSequence:stream.latest()},FIRST);turn("6");
+    expect(texts(stream.events(opening))).toEqual(["처음 고침","답 6"]);
+  });
+});

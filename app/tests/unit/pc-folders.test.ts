@@ -27,7 +27,7 @@ beforeEach(()=>{
       return command==="workspace.sync.prepare"?prepareSpaceWorkspace(config,payload,"pc"):host.command(command,JSON.parse(JSON.stringify(payload)));
     }} as any,
     requireWorkspace:async(id,hostId)=>{const item=workspaces.get(id);if(!item||hostId&&item.hostId!==hostId)throw new Error("no workspace");return item;},
-    refresh:async item=>refresh(item),deviceHostId:()=>"pc",live:[path.join(root,"nas","workhouse","data")],mounts:async()=>mounts(),directory:path.join(root,"state"),changed:()=>{},warn:error=>{throw error;},now:()=>now
+    refresh:async item=>refresh(item),deviceHostId:()=>"pc",live:[path.join(root,"nas","workhouse","data")],mounts:async()=>mounts(),directory:path.join(root,"state"),changed:()=>{},warn:error=>{throw error;},now:()=>now,canSetAside:async()=>true
   };
 });
 afterEach(()=>{vi.restoreAllMocks();vi.unstubAllEnvs();fs.rmSync(root,{recursive:true,force:true});});

@@ -58,7 +58,7 @@ import {registerExternalMcpProxy} from "./external-mcp-proxy.js";
 import { expireStreamCache, followStream, createStreamEndCheck, cleanupStreamEvents, mergeStreamAgentLifecycle, readStreamAgentLifecycle, readStreamConversation, readStreamEvents, readStreamFileChanges, sseResumeSequence, staleClaudeTerminalSequences, STREAM_REPLAY_LIMIT } from "./stream-events.js";
 import { openStream } from "./stream-client.js";
 import { WorkerSessionDiscovery } from "./worker-session-discovery.js";
-import {recordRemoteTurn,remoteTurnEvents,settleRemoteOutput,staleRemoteReport,withLatestRemoteTurn} from "./remote-turns.js";
+import {recordRemoteTurn,remoteTurnEvents,sessionTurns,settleRemoteOutput,staleRemoteReport,withLatestRemoteTurn} from "./remote-turns.js";
 import { abnormalWorkerExit, isActiveTaskStatus, latestActivityAt, workerProcessAlive, workerStateFileMtime, workspaceChangeAt, type TaskActivitySnapshot } from "./task-activity.js";
 import {mergePersistedImageOutputs,persistedImageOutputEvents,persistedImageOutputsFromEvents} from "./image-outputs.js";
 import { observedTokenUsage, codexQuotaForModel, mapAntigravityQuotaError, mapClaudeQuota, mapCodexQuota, mapDeepseekBalance, mapGrokQuota, mapOllamaPlan, mapOllamaQuota, quotaCacheDuration, readFreshCodexRateLimits, restorableClaudeQuota, CLAUDE_QUOTA_RESTORE_MAX_AGE_MS, QUOTA_CACHE_OK_MS, type ProviderBalance, type ProviderQuota } from "./quota.js";
@@ -399,6 +399,7 @@ await artifactRegistry.reconcile(await db.listTasks(),await db.listWorkspaces({i
 // task state, workspace, collaboration, or quota writes on the primary worker.
 const historyDb=new DeckDatabase(dbWorker,config.dbPath,{nodeWorkerPath:nodeDbWorker,maxPending:8,label:"history",onSlowOperation:event=>logSlowOperation(event),onRecoveryEvent:logDatabaseRecovery,onWorkerDiagnostic:logDatabaseWorkerDiagnostic});
 await historyDb.ping(60_000);
+db.useBackgroundReader(historyDb);
 const recoveryStartupAt=new Date().toISOString();
 for(const attempt of await db.recoverTaskRecoveryAttempts(recoveryStartupAt)){
   if(attempt.status==="failed")await db.appendAudit({createdAt:recoveryStartupAt,actor:"system",action:"task-recovery-reconcile",provider:null,taskId:attempt.sourceTaskId,projectId:null,outcome:"failed",detail:attempt.error});
@@ -608,7 +609,7 @@ const TASK_STREAM_OPENS_PER_MINUTE = 90;
 const MAX_COLLABORATION_STREAMS = 12;
 let runOnPc:RunOnPc|undefined;
 /** Deleted, or continued on the other computer under its new row. */
-const sessionHidden=(item:Parameters<typeof sessionDeletions.hidden>[0])=>sessionDeletions.hidden(item)||Boolean(runOnPc?.hidden(item));
+const sessionHidden=(item:Parameters<typeof sessionDeletions.hidden>[0]&{metadata?:Record<string,unknown>|null})=>sessionDeletions.hidden(item)||Boolean(runOnPc?.hidden(item))||typeof item.metadata?.movedToTaskId==="string";
 const sessionDeletions=new SessionDeletions({
   load:async()=>(await db.getSystemSetting("sessions.deletions"))?.value?.entries,
   save:entries=>db.putSystemSetting("sessions.deletions",{version:1,entries},new Date().toISOString()),
@@ -817,6 +818,10 @@ const deviceStatusReader=new DeviceStatusReader();
 let deviceStatusSettings=normalizeDeviceStatusSettings((await db.getSystemSetting(DEVICE_STATUS_SETTING_KEY).catch(()=>null))?.value);
 const serverStatusReader=new ServerStatusReader(config.dataRoot);
 let serverStatusSettings=normalizeServerStatusSettings((await db.getSystemSetting(SERVER_STATUS_SETTING_KEY).catch(()=>null))?.value);
+/** Commands a session ran and files it opened, one text for each step. */
+function stepsOf(task:DeckTask):string[]{return(readStreamEvents(config.dataRoot,task.id,0,STREAM_REPLAY_LIMIT).events as AgentEvent[]).flatMap(event=>event.type!=="command_started"&&event.type!=="tool_started"?[]:[typeof event.metadata?.command==="string"?event.metadata.command:event.content??""]).filter(Boolean);}
+/** Files a session has changed so far, as far as its steps show. */
+function changedFilesOf(task:DeckTask):string[]{return mergeLiveTaskGitAttribution(readStreamFileChanges(config.dataRoot,task.id),task.metadata?.gitAttribution,task.updatedAt)?.observedFiles??[];}
 const buildWatcher=new BuildWatcher(config.dataRoot,()=>deviceStatusSettings.sshHost?[deviceStatusSettings.sshHost]:[]);
 const buildStore=new BuildStore(normalizeBuildRecords((await db.getSystemSetting("build.records").catch(()=>null))?.value),records=>{void db.putSystemSetting("build.records",records,new Date().toISOString()).catch(()=>{});});
 pcFolders=await PcFolders.open({
@@ -825,6 +830,8 @@ pcFolders=await PcFolders.open({
   mounts:()=>containerMounts(),
   live:[...["app",".git","config","runtime"].map(name=>path.join(config.appRoot,name)),config.dataDir,config.snapshotDir,config.logDir,config.runDir,config.tempDir,config.cacheDir,path.dirname(config.dbPath),...(config.dataRoot===config.appRoot?[]:[config.dataRoot])],
   canFetch:async hostId=>{const commands=(await db.getHost(hostId))?.capabilities?.commands;return Array.isArray(commands)&&commands.includes("workspace.sync.reference");},
+  canSetAside:async hostId=>{const commands=(await db.getHost(hostId))?.capabilities?.commands;return Array.isArray(commands)&&commands.includes("workspace.sync.aside");},
+  changedFiles:changedFilesOf,steps:stepsOf,
   directory:path.join(config.dataDir,"pc-folders"),changed:()=>liveTopics.changed(topic=>topic==="runs"),warn:(error,message)=>app.log.warn({err:sanitizeSensitiveObject(error)},message)
 });
 const devicePowerSettings=normalizeDevicePowerSettings((await db.getSystemSetting(DEVICE_POWER_SETTING_KEY).catch(()=>null))?.value);
@@ -945,7 +952,7 @@ const handoffs=new HandoffManager(config.dataRoot,db,hostWorkspaces,workerHub,as
   return pcFolders!.deviceTurn(targetWorkspace.id,async()=>{
     const id=`${targetProvider}:${targetHostId===LOCAL_HOST_ID?"worker":"remote"}:${crypto.randomUUID()}`,remote=await workerHub.request(targetHostId,"provider.task.start",{taskId:id,provider:targetProvider,workspaceId:targetWorkspace.id,prompt:providerPrompt,title,model:targetModel,reasoningEffort:targetReasoningEffort,serviceTier:targetServiceTier,permissionProfile,automationLevel:level,...await claudeRemoteExecutionSettings(targetProvider)}) as any;
     return db.upsertTask({id,provider:targetProvider,nativeId:String(remote?.hostTaskId??id),threadId:remote?.threadId??null,projectId:targetWorkspace.projectId,title,prompt,status:remote?.status??"running",createdAt,updatedAt:createdAt,result:null,error:null,log:"Remote handoff task started.",owned:true,pid:null,pgid:null,processStart:null,commandMarker:null,parentThreadId:source.threadId??source.id,ownership:"claudex-workhouse",source:"claudex-workhouse",executionHostId:targetHostId,workspaceId:targetWorkspace.id,remoteWorkerId:targetHostId,hostTaskId:String(remote?.hostTaskId??id),providerSessionId:remote?.threadId??null,sourceSessionId:source.threadId??source.id,requestedModel:targetModel,requestedReasoningEffort:targetReasoningEffort,requestedServiceTier:targetServiceTier,permissionProfile,metadata:{handoffArtifactId:artifactId,handoffKind:kind,automationLevel:level,workspaceInstructionSnapshot,...(remote?.executionPolicy?{requestedAutomation:remote.executionPolicy.requestedAutomation,effectiveSandbox:remote.executionPolicy.effectiveSandbox,effectiveApprovalPolicy:remote.executionPolicy.effectiveApprovalPolicy,executionBackend:remote.executionPolicy.executionBackend,executionUiLabel:remote.executionPolicy.uiLabel}:{})}});
-  });
+  },false,source.workspaceId===targetWorkspace.id?source.id:null);
 });
 const pushManager=new PushManager(config.dataRoot,db);
 workerHub.onHostOffline(async hostId=>{
@@ -1146,7 +1153,7 @@ async function applyPendingTaskLocation(task:DeckTask){
 // the stored updatedAt; stamping "now" made every poll a real row rewrite.
 async function remoteTaskCommand(task:DeckTask,command:"provider.task.status"|"provider.task.stop"|"provider.session.resume"|"provider.session.fork"|"provider.session.compact",payload:Record<string,unknown>={},requestText=typeof payload.prompt==="string"?payload.prompt:"",filesReady=false):Promise<DeckTask>{
   if(!task.executionHostId||!executionHostUsesWorker(task.executionHostId))throw new Error("Worker-backed task expected.");
-  if(command==="provider.session.resume"&&!filesReady&&pcFolders?.onDevice(task.workspaceId))return pcFolders.deviceTurn(task.workspaceId,()=>remoteTaskCommand(task,command,payload,requestText,true));
+  if(command==="provider.session.resume"&&!filesReady&&(pcFolders?.onDevice(task.workspaceId)||pcFolders?.isTree(task.workspaceId)))return pcFolders.deviceTurn(task.workspaceId,()=>remoteTaskCommand(task,command,payload,requestText,true),false,task.id);
   const executionCommand=["provider.session.resume","provider.session.fork","provider.session.compact"].includes(command);
   if(executionCommand&&command!=="provider.session.fork")runOnPc?.assertHere(task);
   if(executionCommand&&task.workspaceId)await hostWorkspaces.requireWorkspace(task.workspaceId,task.executionHostId);
@@ -3257,7 +3264,7 @@ async function createTaskFromBody(body:CreateTaskBody,requestedNativeId?:string,
       const remote=(opening?.adopt??await workerHub.request(selection.hostId,"provider.task.start",{taskId:id,provider:body.provider,workspaceId:selection.workspace.id,prompt:providerPrompt,title:taskTitle,model:body.model,reasoningEffort:body.reasoningEffort,serviceTier:body.serviceTier,permissionProfile,workMode:body.workMode,runtimeProfile:taskRuntimeProfile,automationLevel:level,...boardContext,...await claudeRemoteExecutionSettings(body.provider)})) as any;
       let item=await db.upsertTask({id,provider:body.provider,nativeId:String(remote?.hostTaskId??id),threadId:remote?.threadId??null,projectId:targetProjectId,title:taskTitle,prompt:body.prompt,status:remote?.status??"running",createdAt,updatedAt:createdAt,result:null,error:null,log:"Remote worker task started.",owned:true,pid:null,pgid:null,processStart:null,commandMarker:null,parentThreadId:null,ownership:"claudex-workhouse",source:"claudex-workhouse",cwd:null,executionHostId:selection.hostId,workspaceId:selection.workspace.id,remoteWorkerId:selection.hostId,hostTaskId:String(remote?.hostTaskId??id),providerSessionId:remote?.threadId??null,requestedModel:body.model,requestedReasoningEffort:body.reasoningEffort,requestedServiceTier:body.serviceTier,permissionProfile,workChainId:boardContext?.workChainId??null,metadata:{...(boardContext?.boardRole?{boardRole:boardContext.boardRole}:{}),workMode:body.workMode??"default",automationLevel:level,characterSnapshot:{...characterSnapshot,sourceTaskId:id},workspaceInstructionSnapshot,...taskMetadataExtension,...opening?.metadata,...(remote?.executionPolicy?{requestedAutomation:remote.executionPolicy.requestedAutomation,effectiveSandbox:remote.executionPolicy.effectiveSandbox,effectiveApprovalPolicy:remote.executionPolicy.effectiveApprovalPolicy,executionBackend:remote.executionPolicy.executionBackend,executionUiLabel:remote.executionPolicy.uiLabel}:{})}});await workerHub.taskRegistered(item.id);const confirmed=await workerHub.request(selection.hostId,"provider.task.status",{taskId:item.id}).catch(()=>null) as any;if(confirmed)item=await db.upsertTask({...item,status:confirmed.status??item.status,threadId:confirmed.threadId??item.threadId,providerSessionId:confirmed.threadId??item.providerSessionId,result:typeof confirmed.result==="string"?confirmed.result:item.result,error:typeof confirmed.error==="string"?confirmed.error:item.error,updatedAt:confirmed.updatedAt??item.updatedAt});
       return item;
-    },Boolean(opening));
+    },Boolean(opening),requestedTaskId);
     if(item.workspaceId)await db.upsertWorkspaceLease({id:crypto.randomUUID(),projectId:item.projectId,workspaceId:item.workspaceId,chainId:null,sessionId:item.threadId??item.id,hostId:item.executionHostId??LOCAL_HOST_ID,mode:item.permissionProfile===":read-only"?"read":"write",acquiredAt:item.createdAt,expiresAt:new Date(Date.now()+8*60*60_000).toISOString(),releasedAt:null});
     if((item.provider==="deepseek"||item.provider==="ollama")&&(item.providerSessionId??item.threadId))await claudeProvider.excludeExternalSession((item.providerSessionId??item.threadId)!);
     return publishTaskSnapshot(item);
@@ -3553,7 +3560,7 @@ async function storedConversation(item:Awaited<ReturnType<typeof taskFromParams>
   // The provider's own history is on the other computer, and its one task row
   // spans every turn, so the requests are put back between the streamed turns.
   if(stream&&task.executionHostId&&executionHostUsesWorker(task.executionHostId)){
-    const conversation=remoteTurnEvents(task,mergeStreamAgentLifecycle(providerStreamEvents as StreamEvent[],readStreamConversation(config.dataRoot,task.id)));
+    const conversation=remoteTurnEvents(task,mergeStreamAgentLifecycle(providerStreamEvents as StreamEvent[],readStreamConversation(config.dataRoot,task.id)),task.threadId&&task.owned?sessionTurns(task):undefined);
     if(conversation)return{taskId:task.id,status:task.status,events:mergeHistoricalFileChanges(conversation,currentTaskImageEvents),source:"remote-turns",latestSequence:stream.latestSequence};
   }
   if(task.provider==="codex"&&task.threadId&&!Boolean(task.executionHostId&&executionHostUsesWorker(task.executionHostId))){
@@ -3842,11 +3849,12 @@ runOnPc=await createRunOnPc({
     return publishTaskSnapshot(await db.upsertTask({...next,...(next.id!==task.id?{prompt}:{}),metadata:{...withoutLegacyWorkspaceApprovalMetadata(task.metadata),...withoutLegacyWorkspaceApprovalMetadata(next.metadata)}}));
   }),
   conversation:async task=>{const answer=await taskConversation({task,provider:provider(task.provider),params:{provider:task.provider,taskId:task.id}},{transcriptTurns:24});return{events:answer.events as AgentEvent[],truncated:"truncated" in answer&&Boolean(answer.truncated)};},
-  changedFiles:task=>mergeLiveTaskGitAttribution(readStreamFileChanges(config.dataRoot,task.id),task.metadata?.gitAttribution,task.updatedAt)?.observedFiles??[],
+  changedFiles:changedFilesOf,
+  steps:stepsOf,
   refresh:async task=>task.executionHostId&&executionHostUsesWorker(task.executionHostId)?remoteTaskCommand(task,"provider.task.status"):db.upsertTask(await provider(task.provider).getTask(task)),
   spoke:task=>{const types=new Set<string>(readStreamEvents(config.dataRoot,task.id,0,STREAM_REPLAY_LIMIT).events.map(event=>event.type));return{words:["message_delta","message_completed","message"].some(type=>types.has(type)),tools:["tool_started","command_started","file_change_started"].some(type=>types.has(type))};},
   discard:async task=>{
-    if(task.threadId)await db.deleteTaskSession(task.provider,task.threadId);else await db.deleteTaskRecord(task.provider,task.id);
+    await db.deleteTaskById(task.provider,task.id);
     taskListSnapshot=taskListSnapshot.filter(item=>item.id!==task.id);recordTaskListMutation({kind:"delete-task",provider:task.provider,taskId:task.id});
   },
   sessionMoved:(providerId,threadId)=>{taskListSnapshot=removeProviderSessionRows(taskListSnapshot,providerId,threadId);recordTaskListMutation({kind:"delete-session",provider:providerId as ProviderId,threadId});},
@@ -3905,7 +3913,7 @@ app.post("/api/tasks/:provider/:taskId/take-control",{config:{rateLimit:{max:6,t
   await requirePaidCreditConsent(request,[item.task.provider]);
   if(item.task.owned)throw Object.assign(new Error("Claudex Workhouse already controls this task."),{statusCode:409});if(!item.task.threadId)throw Object.assign(new Error("Provider session ID is unavailable."),{statusCode:409});if(!["completed","failed","stopped"].includes(item.task.status))throw Object.assign(new Error("The external process may still be active. End it before transferring control."),{statusCode:409});
   const hostId=item.task.executionHostId??LOCAL_HOST_ID,workerBacked=executionHostUsesWorker(hostId),workspace=workerBacked&&item.task.workspaceId?await hostWorkspaces.requireWorkspace(item.task.workspaceId,hostId):null;if(workerBacked&&!workspace)throw Object.assign(new Error("The Worker-backed session has no workspace value."),{statusCode:409});const controlPermission=item.task.permissionProfile===":danger-full-access"?":read-only":item.task.permissionProfile??":read-only";let next:DeckTask;
-  if(!workerBacked)next=await item.provider.sendMessage({...item.task,permissionProfile:controlPermission},workspacePromptForTask(item.task,body.prompt));else{if(hostId===LOCAL_HOST_ID)await refreshManagedLocalWorkerConfig();next=await pcFolders!.deviceTurn(workspace!.id,async()=>{const id=`${item.task.provider}:${hostId===LOCAL_HOST_ID?"worker":"remote"}:${crypto.randomUUID()}`,remote=await workerHub.request(hostId,"provider.session.control",{taskId:id,provider:item.task.provider,workspaceId:workspace!.id,threadId:item.task.threadId,prompt:workspacePromptForTask(item.task,body.prompt),permissionProfile:controlPermission,...await claudeRemoteExecutionSettings(item.task.provider)}) as any,createdAt=new Date().toISOString(),title=`${item.task.title} · ${localizedTaskSuffix(await currentUiLocale(),"controlHandoff")}`;return db.upsertTask({id,provider:item.task.provider,nativeId:String(remote?.hostTaskId??id),threadId:remote?.threadId??item.task.threadId,projectId:item.task.projectId,title,prompt:body.prompt,status:remote?.status??"pending",createdAt,updatedAt:createdAt,result:null,error:null,log:"Worker control handoff started.",owned:true,pid:null,pgid:null,processStart:null,commandMarker:null,parentThreadId:item.task.threadId,ownership:"claudex-workhouse",source:"claudex-workhouse",executionHostId:hostId,workspaceId:workspace!.id,remoteWorkerId:hostId,hostTaskId:String(remote?.hostTaskId??id),providerSessionId:remote?.threadId??item.task.threadId,sourceSessionId:item.task.threadId,permissionProfile:controlPermission,metadata:{controlState:"controlled",controlProvenance:"official-resume",externalProcessOwned:false,workspaceInstructionSnapshot:workspaceInstructionSnapshotFromMetadata(item.task.metadata)}});});}
+  if(!workerBacked)next=await item.provider.sendMessage({...item.task,permissionProfile:controlPermission},workspacePromptForTask(item.task,body.prompt));else{if(hostId===LOCAL_HOST_ID)await refreshManagedLocalWorkerConfig();next=await pcFolders!.deviceTurn(workspace!.id,async()=>{const id=`${item.task.provider}:${hostId===LOCAL_HOST_ID?"worker":"remote"}:${crypto.randomUUID()}`,remote=await workerHub.request(hostId,"provider.session.control",{taskId:id,provider:item.task.provider,workspaceId:workspace!.id,threadId:item.task.threadId,prompt:workspacePromptForTask(item.task,body.prompt),permissionProfile:controlPermission,...await claudeRemoteExecutionSettings(item.task.provider)}) as any,createdAt=new Date().toISOString(),title=`${item.task.title} · ${localizedTaskSuffix(await currentUiLocale(),"controlHandoff")}`;return db.upsertTask({id,provider:item.task.provider,nativeId:String(remote?.hostTaskId??id),threadId:remote?.threadId??item.task.threadId,projectId:item.task.projectId,title,prompt:body.prompt,status:remote?.status??"pending",createdAt,updatedAt:createdAt,result:null,error:null,log:"Worker control handoff started.",owned:true,pid:null,pgid:null,processStart:null,commandMarker:null,parentThreadId:item.task.threadId,ownership:"claudex-workhouse",source:"claudex-workhouse",executionHostId:hostId,workspaceId:workspace!.id,remoteWorkerId:hostId,hostTaskId:String(remote?.hostTaskId??id),providerSessionId:remote?.threadId??item.task.threadId,sourceSessionId:item.task.threadId,permissionProfile:controlPermission,metadata:{controlState:"controlled",controlProvenance:"official-resume",externalProcessOwned:false,workspaceInstructionSnapshot:workspaceInstructionSnapshotFromMetadata(item.task.metadata)}});},false,item.task.id);}
   const timestamp=new Date().toISOString(),chainId=item.task.workChainId??crypto.randomUUID();if(!item.task.workChainId)await db.createWorkChain({id:chainId,projectId:item.task.projectId,title:item.task.title,rootSessionId:item.task.threadId??item.task.id,activeSessionId:next.threadId??next.id,createdAt:timestamp,updatedAt:timestamp,archivedAt:null});
   next=await db.upsertTask({...next,owned:true,ownership:"claudex-workhouse",source:"claudex-workhouse",executionHostId:hostId,workspaceId:workspace?.id??item.task.workspaceId??null,sourceSessionId:item.task.threadId??item.task.id,workChainId:chainId,metadata:{...next.metadata,controlState:"controlled",controlProvenance:"official-resume",externalProcessOwned:false}});await db.upsertTask({...item.task,workChainId:chainId,metadata:{...item.task.metadata,controlState:"history",controlledByTaskId:next.id}});await db.upsertSessionLink({id:crypto.randomUUID(),chainId,sourceSessionId:item.task.threadId??item.task.id,targetSessionId:next.threadId??next.id,relationType:"resume",handoffArtifactId:null,sourceHostId:item.task.executionHostId??LOCAL_HOST_ID,targetHostId:hostId,sourceProvider:item.task.provider,targetProvider:next.provider,sourceCommit:null,targetCommit:null,status:"delivered",createdAt:timestamp});await audit(request,"external-control-handoff","success",next,`source=${item.task.id};official-resume=true`);return{task:next,sourceTaskId:item.task.id,processOwnership:"new-claudex-workhouse-process-only"};
 });});
@@ -3914,6 +3922,7 @@ app.post("/api/tasks/:provider/:taskId/fork", async (request) => {
   return idempotent(request, `fork:${item.task.id}`, {}, async () => {
 
     const forked = item.task.executionHostId&&executionHostUsesWorker(item.task.executionHostId)?await remoteTaskCommand(item.task,"provider.session.fork",{}):await item.provider.forkThread(item.task);
+    if(forked.id!==item.task.id)await pcFolders?.follow(item.task,forked);
     const next=publishTaskSnapshot(await db.upsertTask({...forked,metadata:{...withoutLegacyWorkspaceApprovalMetadata(item.task.metadata),...withoutLegacyWorkspaceApprovalMetadata(forked.metadata)}}));
     await audit(request, "fork", "success", next);
     return { task: next };
@@ -3926,7 +3935,7 @@ app.post("/api/tasks/:provider/:taskId/fork", async (request) => {
 const rewindBody=z.object({
   prompt:z.string().trim().min(1).max(config.promptMaxLength),
   mode:z.enum(["replace","branch"]),
-  anchor:z.object({turnId:z.string().min(1).max(200).optional(),taskId:z.string().min(1).max(300).optional(),transcriptUuid:z.string().uuid().optional()}).refine(value=>Boolean(value.turnId||value.taskId||value.transcriptUuid),{message:"An input anchor is required."})
+  anchor:z.object({turnId:z.string().min(1).max(200).optional(),taskId:z.string().min(1).max(300).optional(),transcriptUuid:z.string().uuid().optional(),remoteTurn:z.string().min(1).max(60).optional()}).refine(value=>Boolean(value.turnId||value.taskId||value.transcriptUuid||value.remoteTurn),{message:"An input anchor is required."})
 });
 function rewindError(message:string,code:string,statusCode=409){return Object.assign(new Error(message),{statusCode,code});}
 // Turn-scoped metadata is tagged with the task it describes, because follow-up
@@ -3940,18 +3949,70 @@ function codexMemberTurnId(member:DeckTask){
   }
   return null;
 }
+// A session on another computer is one row for all its turns and its history is
+// on that computer. Its Worker finds the input there: a Codex turn by its ID, a
+// Claude input by its words and time.
+async function rewindOnWorker(source:DeckTask,prompt:string,remoteTurn:string,branch:boolean):Promise<DeckTask>{
+  const hostId=source.executionHostId!;
+  if(!branch)runOnPc?.assertHere(source);
+  if(!source.workspaceId)throw rewindError("Session working directory is unavailable.","REWIND_TRANSCRIPT_UNAVAILABLE");
+  await hostWorkspaces.requireWorkspace(source.workspaceId,hostId);
+  const turns=sessionTurns(source),index=turns.findIndex(turn=>turn.startedAt===remoteTurn),turn=turns[index];
+  if(!turn)throw rewindError("The selected input is not part of the current conversation.","REWIND_TARGET_NOT_FOUND",404);
+  let beforeTurnId:string|null=null;
+  if(source.provider==="codex"){
+    const next=turns[index+1],end=next?.hidesAfter??next?.afterSequence??Number.POSITIVE_INFINITY;
+    for(const event of readStreamEvents(config.dataRoot,source.id,turn.afterSequence,STREAM_REPLAY_LIMIT).events as any[]){
+      if(event.sequence>end)break;
+      const id=event?.turnId??event?.metadata?.turnId;
+      if(event?.type==="turn_started"&&typeof id==="string"&&id&&(!event.threadId||event.threadId===source.threadId)){beforeTurnId=id;break;}
+    }
+    if(!beforeTurnId)throw rewindError("The Codex turn for this input could not be identified.","REWIND_TARGET_NOT_FOUND",404);
+  }
+  if(hostId===LOCAL_HOST_ID)await refreshManagedLocalWorkerConfig();
+  return pcFolders!.deviceTurn(source.workspaceId,async()=>{
+    const newTaskId=`${source.provider}:${hostId===LOCAL_HOST_ID?"worker":"remote"}:${crypto.randomUUID()}`,level=automationLevel(source.metadata?.automationLevel,source.permissionProfile),settings=await claudeRemoteExecutionSettings(source.provider);
+    const send=async(styled:string)=>await workerHub.request(hostId,"provider.session.rewind",{
+      taskId:source.hostTaskId??source.id,provider:source.provider,workspaceId:source.workspaceId,expectedThreadId:source.threadId,branch,...(branch?{newTaskId}:{}),
+      ...(beforeTurnId?{beforeTurnId}:{requests:turns.slice(index).map(item=>item.prompt.slice(0,2_000)),startedAt:turn.startedAt}),
+      model:source.requestedModel,reasoningEffort:source.requestedReasoningEffort,serviceTier:source.requestedServiceTier,permissionProfile:source.permissionProfile,workMode:source.metadata?.workMode??"default",runtimeProfile:source.metadata?.runtimeProfile??"default",automationLevel:level,
+      prompt:workspacePromptForTask(source,styled),...settings
+    }) as any;
+    const startedAt=new Date().toISOString();
+    if(!branch){
+      const previousUpdatedAt=await workerHub.request(hostId,"provider.task.status",{taskId:source.hostTaskId??source.id,provider:source.provider,workspaceId:source.workspaceId}).then((value:any)=>typeof value?.updatedAt==="string"?value.updatedAt:null,()=>null),afterSequence=readStreamEvents(config.dataRoot,source.id,0,1).latestSequence;
+      const result=await sessionTones.dispatch(source,prompt,send),row=recordRemoteTurn(source,{prompt,startedAt,previousUpdatedAt,afterSequence},turn.startedAt);
+      return db.upsertTask({...row,status:result?.status??"pending",result:null,error:null,updatedAt:result?.updatedAt??startedAt,metadata:{...workspaceInstructionFollowUpMetadata(withoutLegacyWorkspaceApprovalMetadata(row.metadata),undefined),interruptionCause:null,interruptionDetectedAt:null}});
+    }
+    const result=await sessionTones.dispatch(source,prompt,send);
+    // Everything that describes a single run belongs to the source session.
+    const {remoteTurns:_turns,turnStartedAt:_started,interruptionCause:_cause,interruptionDetectedAt:_detected,outputUsage:_usage,contextUsage:_context,imageOutputs:_images,errorCategory:_category,movedFrom:_from,movedToTaskId:_to,...metadata}=withoutLegacyWorkspaceApprovalMetadata(source.metadata) as Record<string,unknown>;
+    const created=await db.upsertTask({...source,id:newTaskId,nativeId:newTaskId,hostTaskId:newTaskId,threadId:null,providerSessionId:null,parentThreadId:source.threadId,sourceSessionId:source.threadId,prompt,status:result?.status??"pending",createdAt:startedAt,updatedAt:startedAt,result:null,error:null,log:"Remote worker branch started.",pid:null,pgid:null,processStart:null,commandMarker:null,metadata:{...workspaceInstructionFollowUpMetadata(metadata,undefined),fork:true,rewind:{mode:"branch",sourceTaskId:source.id,sourceThreadId:source.threadId}}});
+    await workerHub.taskRegistered(created.id);
+    return created;
+  },false,source.id);
+}
 app.post("/api/tasks/:provider/:taskId/rewind", async (request) => {
   const body=rewindBody.parse(request.body);
   const item=await taskFromParams(request.params);
   if(item.task.provider!=="codex"&&item.task.provider!=="claude")throw rewindError("Editing an earlier input is available for Codex and Claude sessions.","REWIND_UNSUPPORTED_PROVIDER");
   if(!item.task.owned||item.task.ownership==="external")throw rewindError("External sessions require an explicit control handoff before an input can be edited.","CONTROL_HANDOFF_REQUIRED");
-  if(item.task.executionHostId&&executionHostUsesWorker(item.task.executionHostId))throw rewindError("Editing an earlier input is not available for Worker-hosted sessions yet.","REWIND_REMOTE_UNSUPPORTED");
+  const workerHosted=Boolean(item.task.executionHostId&&executionHostUsesWorker(item.task.executionHostId));
+  if(workerHosted){
+    const commands=(await db.getHost(item.task.executionHostId!))?.capabilities?.commands;
+    if(!Array.isArray(commands)||!commands.includes("provider.session.rewind"))throw rewindError("The Worker on this device must be updated before an earlier input can be edited.","REWIND_REMOTE_UNSUPPORTED");
+  }
   if(!item.task.threadId)throw rewindError("The provider session ID is unavailable.","REWIND_SESSION_UNCONFIRMED");
   await requirePaidCreditConsent(request,[item.task.provider]);
   return idempotent(request,`rewind:${item.task.id}`,body,async()=>{
     const source=await applyPendingTaskLocation(item.task),branch=body.mode==="branch";
     return withThreadTurn(source.provider,source.threadId,async()=>{
       let next:DeckTask,superseded:DeckTask[]=[];
+      if(workerHosted){
+        next=publishTaskSnapshot(await rewindOnWorker(source,body.prompt,body.anchor.remoteTurn??"",branch));
+        await audit(request,branch?"rewind-branch":"rewind-replace","success",next,`source=${source.id};thread=${source.threadId};host=${source.executionHostId}`);
+        return{task:next,mode:body.mode};
+      }
       if(source.provider==="codex"){
         const members=(await db.listThreadTasks("codex",source.threadId!).catch(()=>[] as DeckTask[])).filter(member=>member.owned&&member.threadId===source.threadId);
         let beforeTurnId=body.anchor.turnId??null,anchorTask:DeckTask|null=null;

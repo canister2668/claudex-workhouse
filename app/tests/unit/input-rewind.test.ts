@@ -2,9 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { claudeRewindPoint, claudeTranscriptEvents, pruneAbandonedTranscriptBranches } from "../../src/server/claude-transcript.js";
+import { claudeInputUuid, claudeRewindPoint, claudeTranscriptEvents, pruneAbandonedTranscriptBranches } from "../../src/server/claude-transcript.js";
 import { rewoundThreadMember, supersededByRewind } from "../../src/server/events.js";
-import { eventsBeforeInput, inputRewindAnchor } from "../../src/web/input-rewind.js";
+import { eventsBeforeInput, inputRewindAnchor, typedInput } from "../../src/web/input-rewind.js";
+import { mergeTerminalSnapshot } from "../../src/web/live-events.js";
 import type { AgentEvent } from "../../src/web/events.js";
 
 const created: string[] = [];
@@ -118,5 +119,62 @@ describe("web input anchors", () => {
     const events = [input("one", {}, { turnId: "t1" }), { type: "message_completed", content: "ONE" } as AgentEvent, input("two", {}, { turnId: "t2" }), { type: "message_completed", content: "TWO" } as AgentEvent];
     expect(eventsBeforeInput(events, { turnId: "t2" }, "codex").map(event => event.content)).toEqual(["one", "ONE"]);
     expect(eventsBeforeInput(events, { turnId: "missing" }, "codex")).toBe(events);
+  });
+});
+
+// Local Codex sessions open in CodexSessions and every other session in App.
+// The edit button shows only where the view passes the handler.
+describe("session views that offer input editing", () => {
+  it.each(["App.svelte", "CodexSessions.svelte"])("%s passes the edit handler to its conversation", file => {
+    const source = fs.readFileSync(path.resolve(import.meta.dirname, "../../src/web", file), "utf8");
+    expect(source).toMatch(/<Conversation [^\n]*oneditinput=\{inputEditAvailable\?rewindInput:null\}/);
+    expect(source).toContain("/rewind`");
+  });
+});
+
+// The browser adds the request before Claude writes it to the transcript. When
+// the turn ends, the two copies merge and the row must stay editable.
+describe("an input sent while the session stays open", () => {
+  const sent = (content: string): AgentEvent => ({ type: "message", content, timestamp: at(1), taskId: "claude:a", metadata: { role: "user", section: "request" } });
+  const stored = (content: string, taskId?: string): AgentEvent => ({ type: "message", content, timestamp: at(3), ...(taskId ? { taskId } : {}), metadata: { role: "user", transcriptUuid: ids.one } });
+  const wrapped = "[CLAUDEX WORKSPACE INSTRUCTIONS]\nrules\n[END CLAUDEX WORKSPACE INSTRUCTIONS]\n\n[CURRENT USER REQUEST]\nhi";
+  it("keeps the transcript identity after the turn ends", () => {
+    const rows = mergeTerminalSnapshot([stored("hi", "claude:a")], [sent("hi")]);
+    expect(rows).toHaveLength(1);
+    expect(inputRewindAnchor(rows[0]!, "claude")).toEqual({ transcriptUuid: ids.one });
+  });
+  it("joins a first input that is stored behind workspace instructions", () => {
+    const rows = mergeTerminalSnapshot([stored(wrapped)], [sent("hi")]);
+    expect(rows.map(row => row.content)).toEqual(["hi"]);
+    expect(inputRewindAnchor(rows[0]!, "claude")).toEqual({ transcriptUuid: ids.one });
+  });
+  it("edits only the words the user typed", () => {
+    expect(typedInput(wrapped)).toBe("hi");
+    expect(typedInput("plain [CURRENT USER REQUEST]\ntext")).toBe("plain [CURRENT USER REQUEST]\ntext");
+  });
+});
+
+describe("an input of a session on another computer", () => {
+  it("is found by its words from the end of the live branch", () => {
+    const again = "00000000-0000-4000-8000-0000000000aa";
+    const file = transcript([...linear, user(again, ids.threeEnd, "[CLAUDEX WORKSPACE INSTRUCTIONS]\nrules\n\n[CURRENT USER REQUEST]\nSay TWO", 10)]);
+    expect(claudeInputUuid(file, ["Say TWO", "Say THREE", "Say TWO"], at(4))).toBe(ids.two);
+    expect(claudeInputUuid(file, ["Say TWO"], at(10))).toBe(again);
+    // A later request that never reached the transcript does not shift the search.
+    expect(claudeInputUuid(file, ["Say THREE", "never sent"], at(7))).toBe(ids.three);
+  });
+  it("is refused when the words or the time do not fit", () => {
+    const file = transcript(linear);
+    expect(() => claudeInputUuid(file, ["Say NINE"], at(4))).toThrow(/not found/);
+    expect(() => claudeInputUuid(file, ["Say TWO"], "2026-11-04T05:00:00.000Z")).toThrow(/not found/);
+    expect(() => claudeInputUuid(transcript(rewound), ["Say THREE"], at(7))).toThrow(/not found/);
+  });
+  it("is named by the start of its turn", () => {
+    const row = (remoteTurn?: string): AgentEvent => ({ type: "message", content: "계속", taskId: "claude:remote:a", metadata: { role: "user", ...(remoteTurn ? { remoteTurn } : {}) } } as AgentEvent);
+    const events = [row(at(1)), row(at(2)), row(at(3))];
+    expect(inputRewindAnchor(events[1]!, "claude", "pc")).toEqual({ remoteTurn: at(2) });
+    expect(inputRewindAnchor(row(), "claude", "pc")).toBeNull();
+    expect(inputRewindAnchor(events[1]!, "antigravity", "pc")).toBeNull();
+    expect(eventsBeforeInput(events, { remoteTurn: at(2) }, "claude", "pc")).toEqual([events[0]]);
   });
 });

@@ -1,3 +1,4 @@
+import { typedInput } from "./input-rewind";
 import type { AgentEvent } from "./events";
 
 function anonymousLifecycleSignature(event:AgentEvent){
@@ -170,6 +171,14 @@ function deduplicateUserMessages(events:AgentEvent[]){
     if(!isUserMessage(event)||!event.content.trim()){kept.push(event);continue;}
     const content=event.content.trim(),turnId=eventIdentity(event,"turnId");
     let match=-1;
+    const transcriptUuid=event.metadata?.transcriptUuid,typed=transcriptUuid?typedInput(event.content).trim():content;
+    // The transcript stores a session's first input behind the workspace
+    // instructions, so the browser's own copy differs in words. Keep the copy
+    // the user typed and give it the transcript identity.
+    if(typed!==content){
+      const own=kept.findIndex(candidate=>isUserMessage(candidate)&&Boolean(candidate.taskId)&&!candidate.metadata?.transcriptUuid&&candidate.content.trim()===typed);
+      if(own>=0){kept[own]={...kept[own]!,metadata:{...kept[own]!.metadata,transcriptUuid}};continue;}
+    }
     for(let index=kept.length-1;index>=0;index--){
       const candidate=kept[index]!;
       if(!isUserMessage(candidate)||candidate.content.trim()!==content)continue;
@@ -198,6 +207,9 @@ function deduplicateUserMessages(events:AgentEvent[]){
     if(!previousTurn&&turnId)kept[match]=event;
     else if(previousTurn===turnId&&(event.eventId||event.threadId))kept[match]=event;
     else if(!previousTurn&&!turnId&&!previous.timestamp&&event.timestamp)kept[match]=event;
+    // Editing an input needs its transcript identity, whichever copy stays.
+    const identity=transcriptUuid??previous.metadata?.transcriptUuid;
+    if(identity&&!kept[match]!.metadata?.transcriptUuid)kept[match]={...kept[match]!,metadata:{...kept[match]!.metadata,transcriptUuid:identity}};
   }
   return kept;
 }

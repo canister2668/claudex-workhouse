@@ -25,6 +25,20 @@ describe("the folder a session is about",()=>{
     expect((await ask({files:["앱/샘플 앱/그림/a.png"],chosen:["앱/샘플 앱","tool-a"]})).folder).toBe("앱/샘플 앱");
     expect((await ask({files:["앱/샘플 앱/그림/a.png","tool-b/x.txt"],chosen:["앱/샘플 앱"]})).folder).toBeNull();
   });
+  it("is the folder most commands of the session were about",async()=>{
+    put("work/game-a/src/a.lua","work/game-b/b.lua","docs/x.md","scripts/y.sh");
+    const steps=["cd work/game-a; sed -n 1,5p src/a.lua","ls docs",`cat ${root}/work/game-a/src/a.lua`,"/bin/sh -lc \"grep -n x work/game-a/src/a.lua\"","echo done"];
+    expect(await ask({steps})).toEqual({folder:"work/game-a",candidates:[{folder:"work/game-a",reason:"used"}]});
+    expect((await ask({steps:["cat src/a.lua","ls src/","cat src/a.lua"],cwd:path.join(root,"work/game-a")})).folder).toBe("work/game-a");
+    expect((await ask({steps:Array(4).fill("cat '앱/샘플 앱/설명.md'"),chosen:["앱/샘플 앱"]})).folder).toBe("앱/샘플 앱");
+    // Files in a folder without a project mark are enough together with the commands.
+    expect((await ask({steps,files:["work/game-a/src/a.lua"]})).folder).toBe("work/game-a");
+  });
+  it("still asks when the commands do not settle it, or the request names another folder",async()=>{
+    put("work/game-a/a.lua","work/game-b/b.lua","docs/x.md");const a="cat work/game-a/a.lua",b="cat work/game-b/b.lua";
+    for(const steps of [[a,a],[a,b,a,b],[`${a} work/game-b/b.lua`,`${a} work/game-b/b.lua`,`${a} work/game-b/b.lua`],["cat docs/x.md","ls docs/","cat docs/x.md"],["cat /etc/passwd","cat ../x/a","cat .ssh/id","cat none/a"]])expect((await ask({steps})).folder).toBeNull();
+    expect((await ask({steps:[a,a,a],prompt:"game-b를 고쳐 줘"})).folder).not.toBe("work/game-a");
+  });
   it("is the one the request names, and the longer name wins",async()=>{
     expect((await ask({prompt:"shop의 결제 화면을 고쳐 줘"})).folder).toBe("shop");
     put("앱/샘플 앱/AGENTS.md","앱/샘플 앱 2/AGENTS.md");

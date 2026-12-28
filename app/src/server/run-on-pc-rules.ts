@@ -13,7 +13,9 @@ export type PcFolderView={
   /** Could not be looked at the last time; left alone on both sides. */
   unread:{server:string[];device:string[]};
   /** Large files that are only on the server until the task asks for them. */
-  held?:{files:number;bytes:number}|null;history:FolderHistory[];
+  held?:{files:number;bytes:number}|null;
+  /** Changes on the PC that belonged to no session. They lie in `place` until the owner removes them. */
+  aside?:Array<{runId:string;at:string;count:number;files:string[];place:string}>;history:FolderHistory[];
 };
 export type RunOnPcStatus={device:RunOnPcDevice|null;folders:PcFolderView[]};
 export const RUN_ON_PC_PROVIDERS=["claude","codex","antigravity"];

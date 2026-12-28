@@ -5,13 +5,13 @@ export const WORKER_UPDATER_PROTOCOL_VERSION = 1;
 export const WORKER_MAX_MESSAGE_BYTES = 1024 * 1024;
 export const WORKER_COMMANDS = [
   "host.capabilities.read","host.diagnostics.read","host.credential.rotate","host.update.apply","provider.status.read","provider.binary.select","provider.sessions.list","provider.capabilities.read","provider.thread.command",
-  "provider.task.start","provider.task.stop","provider.task.status","provider.session.resume","provider.session.fork","provider.session.compact","provider.session.delete","provider.userInput.list","provider.userInput.respond",
+  "provider.task.start","provider.task.stop","provider.task.status","provider.session.resume","provider.session.fork","provider.session.rewind","provider.session.compact","provider.session.delete","provider.userInput.list","provider.userInput.respond",
   "provider.approvals.list","provider.approval.respond","provider.session.control",
   "attachment.receive.begin","attachment.receive.chunk","attachment.receive.complete",
   "task.image-output.prepare","task.image-output.chunk","task.image-output.cancel",
   "git.host.status","git.host.identity","git.github.repositories",
   "workspace.list","workspace.browse","workspace.create","workspace.register","workspace.update","workspace.git.clone","workspace.git.worktree","workspace.git.status","workspace.git.diff","workspace.git.diff-path","workspace.git.operation","workspace.git.log","workspace.git.branches","workspace.github.pr.preview","workspace.github.pr.create","workspace.files.browse","workspace.files.resolve","workspace.files.edit.read","workspace.files.write","workspace.files.read","workspace.files.download.prepare","workspace.files.download.chunk","workspace.files.download.cancel","workspace.unregister","workspace.delete",
-  "workspace.sync.prepare","workspace.sync.scan","workspace.sync.hash","workspace.sync.gone","workspace.sync.read","workspace.sync.write","workspace.sync.change","workspace.sync.settle","workspace.sync.undo","workspace.sync.reference","provider.signin.read","workspace.leftovers",
+  "workspace.sync.prepare","workspace.sync.scan","workspace.sync.hash","workspace.sync.gone","workspace.sync.read","workspace.sync.write","workspace.sync.change","workspace.sync.settle","workspace.sync.undo","workspace.sync.reference","workspace.sync.aside","provider.signin.read","workspace.leftovers",
   "handoff.receive","handoff.receive.begin","handoff.receive.chunk","handoff.receive.complete","handoff.patch.prepare","handoff.patch.chunk"
 ] as const;
 /** Offered by the server when it accepts a Worker. A Worker sends nothing the server did not offer. */

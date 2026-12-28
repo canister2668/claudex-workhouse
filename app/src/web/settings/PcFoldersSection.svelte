@@ -39,6 +39,7 @@
       {#if link.held?.files}<small>{$t("runOnPc.heldNow",{count:link.held.files,size:formatFileSize(link.held.bytes,currentLocale())})}</small>{/if}
       {#if link.unread?.device.length}<small class="failed">{$t("runOnPc.unreadPc",{names:short(link.unread.device)})}</small>{/if}
       {#if link.unread?.server.length}<small class="failed">{$t("runOnPc.unreadServer",{names:short(link.unread.server)})}</small>{/if}
+      {#if link.aside?.length}<div class="aside" role="status"><span>{$t("runOnPc.aside",{count:link.aside.reduce((sum,item)=>sum+item.count,0)})}</span>{#each link.aside as item (item.runId)}<small>{item.place}<br/>{short(item.files)}</small>{/each}<Button size="sm" disabled={Boolean(busy)} loading={busy===`seen:${link.id}`} onclick={()=>act(`seen:${link.id}`,()=>folderAction(api,link.id,"seen"))}>{$t("runOnPc.asideSeen")}</Button></div>{/if}
       <div class="actions">
         {#if link.onDevice&&!link.released}<Button size="sm" disabled={Boolean(busy)} loading={busy===`release:${link.id}`} onclick={()=>act(`release:${link.id}`,()=>folderAction(api,link.id,"release"))}>{$t("runOnPc.release")}</Button>
         {:else}<Button size="sm" disabled={Boolean(busy)||!device?.online||Boolean(link.progress)||asks(link)} loading={busy===`sync:${link.id}`} onclick={()=>act(`sync:${link.id}`,()=>folderAction(api,link.id,"sync"))}>{$t("runOnPc.syncNow")}</Button>
@@ -58,5 +59,6 @@
 <style>
   p{margin:0;color:var(--muted);font-size:var(--text-sm)}small{display:block;color:var(--muted);font-size:var(--text-xs);overflow-wrap:anywhere}strong{font-size:var(--text-sm);font-weight:600;overflow-wrap:anywhere}.failed{color:var(--err)}
   article{display:grid;gap:var(--space-2);min-width:0;padding:var(--space-3) 0;border-bottom:1px solid var(--line)}.actions{display:flex;flex-wrap:wrap;gap:var(--space-2)}article :global(.ui-btn),.general :global(.ui-btn){flex:none;min-height:36px}
+  .aside{display:grid;justify-items:start;gap:var(--space-2);font-size:var(--text-sm)}
   summary{min-height:36px;align-content:center;color:var(--muted);font-size:var(--text-sm)}ul{display:grid;margin:0;padding:0;list-style:none}li,.general{display:flex;align-items:center;justify-content:space-between;gap:var(--space-3);min-height:48px;font-size:var(--text-sm)}li span,.general>span{min-width:0}
 </style>

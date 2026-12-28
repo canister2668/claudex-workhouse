@@ -740,6 +740,12 @@ try:
     db.execute("CREATE INDEX IF NOT EXISTS tasks_history_owned_provider_cursor_idx ON tasks(provider,updated_at DESC,id DESC) WHERE ownership='claudex-workhouse' OR owned=1")
     db.execute("CREATE INDEX IF NOT EXISTS tasks_history_owned_workspace_cursor_idx ON tasks(workspace_id,updated_at DESC,id DESC) WHERE ownership='claudex-workhouse' OR owned=1")
     db.execute("CREATE INDEX IF NOT EXISTS tasks_history_owned_status_cursor_idx ON tasks(status,updated_at DESC,id DESC) WHERE ownership='claudex-workhouse' OR owned=1")
+    # Background passes read a few short columns of every row. Without a
+    # covering index SQLite visits each (large) task row on disk, which took
+    # up to 16 s once the page cache had dropped them.
+    db.execute("CREATE INDEX IF NOT EXISTS tasks_refresh_rows_idx ON tasks(provider,owned,ownership,provider_session_id,thread_id,status,updated_at,id)")
+    db.execute("CREATE INDEX IF NOT EXISTS tasks_open_status_idx ON tasks(status,updated_at DESC) WHERE status IN ('pending','queued','starting','running','waiting','stopping','unknown')")
+    db.execute("CREATE INDEX IF NOT EXISTS audit_log_proven_task_idx ON audit_log(task_id,action,outcome) WHERE outcome='success' AND action IN ('create','message','fork','codex-message','codex-fork') AND task_id IS NOT NULL")
     for name,declaration in [("execution_host_id","TEXT"),("workspace_id","TEXT"),("work_chain_id","TEXT")]: ensure_column("codex_threads",name,declaration)
     for name,declaration in [("host_id","TEXT"),("workspace_id","TEXT")]: ensure_column("audit_log",name,declaration)
     ensure_column("idempotency","owner_token","TEXT")
@@ -1211,6 +1217,11 @@ def handle(op, p):
         columns="id,thread_id,status,updated_at,provider_session_id,owned,ownership" if p["provider"]=="claude" else "id,thread_id,title,status,updated_at"
         query="SELECT "+columns+" FROM tasks WHERE provider=?"
         params=[p["provider"]]
+        if p["provider"]=="claude" and p.get("ids") is None:
+            # An owned row only says which session it owns, so one row per
+            # session is enough: 12,598 rows (3.6 MB) became 1,080.
+            query="SELECT id,thread_id,status,updated_at,provider_session_id,owned,ownership FROM tasks WHERE provider=? AND NOT (owned=1 OR ownership='claudex-workhouse') UNION ALL SELECT MAX(id) AS id,thread_id,status,updated_at,provider_session_id,owned,ownership FROM tasks WHERE provider=? AND (owned=1 OR ownership='claudex-workhouse') GROUP BY COALESCE(provider_session_id,thread_id)"
+            params=[p["provider"],p["provider"]]
         if p.get("ids") is not None:
             query+=" AND id IN (SELECT value FROM json_each(?))"
             params.append(json.dumps(p["ids"]))
@@ -1252,6 +1263,9 @@ def handle(op, p):
         return result.rowcount
     if op == "delete_task_record":
         result=db.execute("DELETE FROM tasks WHERE provider=? AND id=? AND thread_id IS NULL",(p["provider"],p["id"]))
+        return result.rowcount
+    if op == "delete_task_by_id":
+        result=db.execute("DELETE FROM tasks WHERE provider=? AND id=?",(p["provider"],p["id"]))
         return result.rowcount
     if op == "enqueue_session_message":
         x=p["item"]
@@ -1441,7 +1455,10 @@ def handle(op, p):
     if op == "append_audit":
         db.execute("INSERT INTO audit_log(created_at,actor,action,provider,task_id,project_id,outcome,detail,host_id,workspace_id) VALUES(?,?,?,?,?,?,?,?,?,?)",(p["createdAt"],p["actor"],p["action"],p.get("provider"),p.get("taskId"),p.get("projectId"),p["outcome"],p.get("detail"),p.get("hostId"),p.get("workspaceId")))
         return True
-    if op == "proven_task_ids": return [r[0] for r in db.execute("SELECT DISTINCT task_id FROM audit_log WHERE outcome='success' AND action IN ('create','message','fork','codex-message','codex-fork') AND task_id IS NOT NULL")]
+    if op == "proven_task_ids":
+        query="SELECT DISTINCT task_id FROM audit_log WHERE outcome='success' AND action IN ('create','message','fork','codex-message','codex-fork') AND task_id IS NOT NULL"
+        if p.get("ids") is None: return [r[0] for r in db.execute(query)]
+        return [r[0] for r in db.execute(query+" AND task_id IN (SELECT value FROM json_each(?))",(json.dumps(p["ids"]),))]
     if op == "upsert_codex_thread":
         t=preserve_newer_thread_settings(p["thread"])
         columns=["thread_id","session_id","project_id","cwd","title","preview","source","ownership","status","archived","parent_thread_id","forked_from_id","model_provider","requested_model","effective_model","requested_reasoning_effort","effective_reasoning_effort","requested_service_tier","effective_service_tier","permission_profile","settings_updated_at","created_at","updated_at","last_seen_at","metadata_json","execution_host_id","workspace_id","work_chain_id"]
@@ -1578,7 +1595,9 @@ def handle(op, p):
             if db.in_transaction: db.execute("ROLLBACK")
             raise
     if op == "get_system_setting":
-        row=db.execute("SELECT value_json,updated_at FROM system_settings WHERE setting_key=?",(p["key"],)).fetchone(); return None if row is None else {"value":json.loads(row["value_json"]),"updatedAt":row["updated_at"]}
+        row=db.execute("SELECT value_json,updated_at FROM system_settings WHERE setting_key=?",(p["key"],)).fetchone()
+        if row is not None and p.get("knownUpdatedAt")==row["updated_at"]: return {"unchanged":True}
+        return None if row is None else {"value":json.loads(row["value_json"]),"updatedAt":row["updated_at"]}
     if op == "update_application_update_attempt": pass
     if op in ("create_application_update_attempt","update_application_update_attempt"):
         x=p["attempt"]

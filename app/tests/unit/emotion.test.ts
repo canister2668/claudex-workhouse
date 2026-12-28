@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EmotionWatcher, PROVIDER_EMOTION_OUTFITS } from "../../src/server/emotion.js";
@@ -77,6 +78,28 @@ describe("bundled emotion runtime",()=>{
     await codex.setOutfit("Gpt-Sol");
     expect(codex.get().outfit).toBe("Gpt-Sol");
     expect(codex.taskStates()["codex:task-1"]).toMatchObject({emotion:"happy",outfit:"Gpt-Codex"});
+  });
+
+  it("looks only at changed task files, including files another process wrote",async()=>{
+    const x=fixture(),watcher=new EmotionWatcher(x.state,x.assets),directory=path.join(x.data,"tasks","claude");
+    for(let index=0;index<5;index++)await watcher.setState({emotion:"happy",taskId:`claude:${index}`});
+    expect(Object.keys(watcher.taskStates())).toHaveLength(5);
+    const stat=vi.spyOn(fs,"statSync"),read=vi.spyOn(fs,"readFileSync");
+    expect(Object.keys(watcher.taskStates())).toHaveLength(5);
+    expect(stat).not.toHaveBeenCalled();expect(read).not.toHaveBeenCalled();
+    stat.mockRestore();read.mockRestore();
+    await watcher.setState({emotion:"proud",taskId:"claude:1"});
+    expect(watcher.taskStates()["claude:1"]?.emotion).toBe("proud");
+    // What a hook does: temporary file, then rename over the old one.
+    const file=path.join(directory,`${crypto.createHash("sha256").update("claude:2").digest("hex")}.json`);
+    fs.writeFileSync(`${file}.tmp`,JSON.stringify({emotion:"thinking",taskId:"claude:2",timestamp:1}));fs.renameSync(`${file}.tmp`,file);
+    await vi.waitFor(()=>expect(watcher.taskStates()["claude:2"]?.emotion).toBe("thinking"));
+    fs.rmSync(file);
+    await vi.waitFor(()=>expect(watcher.taskStates()["claude:2"]).toBeUndefined());
+    // A lost watch event is found by the slow recheck.
+    [...(watcher as any).taskFiles.values()][0].mtime=1;
+    (watcher as any).taskFilesCheckedAt=0;watcher.taskStates();
+    await vi.waitFor(()=>{watcher.taskStates();expect([...(watcher as any).taskFiles.values()].every((entry:any)=>entry.mtime>1)).toBe(true);});
   });
 
   it("serializes Windows writes and atomically preserves concurrent patches without flock",async()=>{

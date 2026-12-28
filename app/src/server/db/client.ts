@@ -105,6 +105,13 @@ const readProc=(file:string)=>{try{return fs.readFileSync(file,"utf8").trim()||n
 // while those run) into the 2026-11-06 outages.
 const DEFAULT_HANG_TIMEOUT_MS=60_000;
 
+// Large reads that only feed background refreshes and list polls. They run on
+// the second worker when there is one, so opening a session does not wait
+// behind them. A read there still sees every write that was already answered.
+const BACKGROUND_READS=new Set(["list_provider_task_refresh_rows","list_provider_task_ids","list_provider_quota_rows","proven_task_ids","list_codex_threads","list_collaboration_sessions","poll_collaboration_list"]);
+// Leaves room in the second worker's queue for history searches.
+const BACKGROUND_MAX_PENDING=4;
+
 export type DatabaseWorkerLaunch={command:string;args:string[];kind:"python"|"node"};
 export function databaseWorkerLaunch(workerPath:string,dbPath:string,options:{platform?:NodeJS.Platform;nodeBinary?:string;nodeWorkerPath?:string;pythonBinary?:string}={}):DatabaseWorkerLaunch{
   const platform=options.platform??process.platform;
@@ -147,6 +154,8 @@ export class DeckDatabase {
   private lastWorkerStderr:string|null=null;
   private abandonedId:number|null=null;
   private hangTimer:NodeJS.Timeout|null=null;
+  private backgroundReader:DeckDatabase|null=null;
+  private sharedSettings=new Map<string,{value:any;updatedAt:string}>();
 
   constructor(workerPath: string, dbPath: string, private options: {/** Runs after every successful operation, reads included. */onApplied?:(operation:string,params:Record<string,unknown>)=>void;defaultTimeoutMs?:number;maxPending?:number;platform?:NodeJS.Platform;nodeBinary?:string;nodeWorkerPath?:string;pythonBinary?:string;hangTimeoutMs?:number;recoveryBackoffMs?:number[];workerExitWaitMs?:number;label?:string;slowOperationMs?:number;onSlowOperation?:(event:SlowOperation)=>void;onRecoveryEvent?:(event:{label:string;reason:string;restartCount:number;consecutiveRestarts:number;nextRetryAt:string|null;workerStderr:string|null})=>void;onWorkerDiagnostic?:(event:DatabaseWorkerDiagnostic)=>void;hangDumpWaitMs?:number} = {}) {
     this.workerPath=workerPath;this.dbPath=dbPath;this.startWorker();
@@ -315,7 +324,19 @@ export class DeckDatabase {
     fallbackTimer=setTimeout(finish,this.options.workerExitWaitMs??DEFAULT_WORKER_EXIT_WAIT_MS);fallbackTimer.unref?.();
   }
 
+  useBackgroundReader(reader:DeckDatabase){this.backgroundReader=reader;}
+
   request<T>(op: string, params: Record<string, unknown> = {}, timeoutMs?:number): Promise<T> {
+    const reader=this.backgroundReader;
+    if(!this.closed&&reader?.available&&BACKGROUND_READS.has(op)&&reader.pending.size<BACKGROUND_MAX_PENDING)
+      return reader.request<T>(op,params,timeoutMs).catch(error=>{
+        if(error instanceof DatabaseRequestError&&error.kind==="worker_unavailable")return this.requestHere<T>(op,params,timeoutMs);
+        throw error;
+      });
+    return this.requestHere<T>(op,params,timeoutMs);
+  }
+
+  private requestHere<T>(op:string,params:Record<string,unknown>,timeoutMs?:number):Promise<T>{
     if(!this.available)return Promise.reject(new DatabaseRequestError("worker_unavailable",op,"Database worker is unavailable."));
     const maxPending=this.options.maxPending??256;
     if(this.pending.size>=maxPending)return Promise.reject(new DatabaseRequestError("overload",op,"Database request queue is full."));
@@ -374,6 +395,8 @@ export class DeckDatabase {
   deleteExternalTaskMirror(provider:string,id:string,threadId:string){return this.request<boolean>("delete_external_task_mirror",{provider,id,threadId});}
   /** For a task that ended before it got a session; a task with one goes through deleteTaskSession. */
   deleteTaskRecord(provider:string,id:string){return this.request<number>("delete_task_record",{provider,id});}
+  /** Removes only one task row (for rolling back a failed move startup without touching sibling turns or queued messages). */
+  deleteTaskById(provider:string,id:string){return this.request<number>("delete_task_by_id",{provider,id});}
   deleteTaskSession(provider:string,threadId:string){return this.request<number>("delete_task_session",{provider,threadId});}
   enqueueSessionMessage(item:Record<string,unknown>){return this.request<any>("enqueue_session_message",{item});}
   updateSessionMessage(id:string,prompt:string,updatedAt:string){return this.request<any|null>("update_session_message",{id,prompt,updatedAt});}
@@ -416,7 +439,7 @@ export class DeckDatabase {
     try{return await this.request<boolean>("append_audit",safeParams);}
     catch(error){if(!(error instanceof DatabaseRequestError))throw error;const retry=setTimeout(()=>{void this.request<boolean>("append_audit",safeParams).catch(()=>{});},1000);retry.unref?.();return true;}
   }
-  provenTaskIds() { return this.request<string[]>("proven_task_ids"); }
+  provenTaskIds(ids?:string[]) { return this.request<string[]>("proven_task_ids",{ids}); }
   upsertCodexThread(thread: Record<string, unknown>) { return this.request<any>("upsert_codex_thread", { thread:sanitizeSensitiveObject(thread,{preserveSourceIdentifiers:true}) }); }
   applyTaskThreadSettings(tasks:DeckTask[],thread:Record<string,unknown>){return this.request<{tasks:DeckTask[];thread:any}>("apply_task_thread_settings",{tasks:tasks.map(sanitizeTaskForPersistence),thread:sanitizeSensitiveObject(thread,{preserveSourceIdentifiers:true})});}
   getCodexThread(threadId: string) { return this.request<any | null>("get_codex_thread", { threadId }); }
@@ -444,6 +467,17 @@ export class DeckDatabase {
     let pending=memo.get(key);
     if(!pending){pending=this.request<{value:any;updatedAt:string}|null>("get_system_setting",{key});memo.set(key,pending);pending.catch(()=>{if(memo.get(key)===pending)memo.delete(key);});}
     return pending.then((value:{value:any;updatedAt:string}|null)=>value===null?null:structuredClone(value));
+  }
+  // For settings of about a megabyte that are read far more often than written.
+  // The worker sends the value only when it changed, and every caller gets the
+  // same object, so callers must copy it before changing anything. Writers of
+  // such a key must give every write a newer updatedAt.
+  async getSharedSystemSetting(key:string):Promise<{value:any;updatedAt:string}|null>{
+    const known=this.sharedSettings.get(key);
+    const stored=await this.request<{value:any;updatedAt:string}|{unchanged:true}|null>("get_system_setting",{key,...(known?{knownUpdatedAt:known.updatedAt}:{})});
+    if(stored&&"unchanged" in stored)return known!;
+    if(stored)this.sharedSettings.set(key,stored);else this.sharedSettings.delete(key);
+    return stored;
   }
   listExternalAccessProfiles(){return this.request<any[]>("list_external_access_profiles");}
   getExternalAccessProfile(id:string){return this.request<any|null>("get_external_access_profile",{id});}

@@ -2,6 +2,7 @@ export type MenuPoint={top:number;bottom:number;left:number;right:number};
 export type SessionMenuTarget={
   provider:string;taskId:string|null;threadId:string|null;title:string;status:string;
   executionHostId:string|null;workspaceId:string|null;
+  moved?:boolean;
 };
 
 const LIVE=new Set(["pending","queued","running","waiting"]);

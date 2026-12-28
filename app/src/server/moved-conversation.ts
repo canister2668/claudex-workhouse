@@ -18,27 +18,46 @@ export const WINDOWS_PROMPT_BYTES=28_000;
 const bytes=(value:string)=>Buffer.byteLength(value,"utf8");
 const clean=(value:string)=>sanitizeSensitiveText(value).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,"").trim();
 
-export function earlierLines(task:Pick<DeckTask,"prompt"|"result"|"createdAt"|"updatedAt">,events:readonly AgentEvent[]):EarlierLine[]{
-  const lines:EarlierLine[]=[];
+function clipLine(value:string){
+  return value.length>LINE_CHARS?{content:value.slice(0,LINE_CHARS),truncated:true}:{content:value,truncated:false};
+}
+
+export function collectEarlierLines(task:Pick<DeckTask,"prompt"|"result"|"createdAt"|"updatedAt">,events:readonly AgentEvent[]):{lines:EarlierLine[];truncated:boolean}{
+  const lines:EarlierLine[]=[];let truncated=false;
+  const clip=(value:string)=>{const cut=clipLine(value);if(cut.truncated)truncated=true;return cut.content;};
   const add=(role:EarlierLine["role"],text:string,timestamp:string|null)=>{
-    const content=clean(role==="user"?writtenRequest(text):text),last=lines.at(-1);
+    const raw=clean(role==="user"?writtenRequest(text):text),content=raw?clip(raw):"",last=lines.at(-1);
     // A provider can report the same answer as a message and as the turn's result.
-    if(content&&!(last?.role===role&&last.content===content))lines.push({role,content:content.slice(0,LINE_CHARS),timestamp});
+    if(content&&!(last?.role===role&&last.content===content))lines.push({role,content,timestamp});
   };
   for(const event of events){
     if(event.type!=="message"&&event.type!=="message_completed")continue;
     if(typeof event.content!=="string"||["reasoning","thinking"].includes(String(event.metadata?.section??"")))continue;
     add(event.metadata?.role==="user"?"user":"assistant",event.content,event.timestamp??null);
   }
-  if(lines[0]?.role!=="user"&&task.prompt){const first=clean(task.prompt);if(first&&!lines.some(line=>line.role==="user"&&line.content===first))lines.unshift({role:"user",content:first.slice(0,LINE_CHARS),timestamp:task.createdAt});}
-  if(task.result&&!lines.some(line=>line.role==="assistant"&&(line.content===clean(task.result!)||line.content.includes(clean(task.result!)))))add("assistant",task.result,task.updatedAt);
-  return lines;
+  if(lines[0]?.role!=="user"&&task.prompt){
+    const raw=clean(task.prompt),first=raw?clipLine(raw):null;
+    if(first&&!lines.some(line=>line.role==="user"&&line.content===first.content)){
+      if(first.truncated)truncated=true;
+      lines.unshift({role:"user",content:first.content,timestamp:task.createdAt});
+    }
+  }
+  if(task.result){
+    const raw=clean(task.result),result=raw?clipLine(raw):null;
+    if(result&&!lines.some(line=>line.role==="assistant"&&(line.content===result.content||line.content.includes(result.content))))add("assistant",task.result,task.updatedAt);
+  }
+  return{lines,truncated};
+}
+
+export function earlierLines(task:Pick<DeckTask,"prompt"|"result"|"createdAt"|"updatedAt">,events:readonly AgentEvent[]):EarlierLine[]{
+  return collectEarlierLines(task,events).lines;
 }
 
 /** Drops the oldest lines first, and says so. */
 export function joinConversation(before:EarlierConversation|null,part:EarlierPart,cut=false):EarlierConversation{
-  const parts=[...before?.parts??[],part].map(item=>({...item,lines:[...item.lines]}));
-  let size=parts.reduce((sum,item)=>sum+item.lines.reduce((total,line)=>total+bytes(line.content)+80,0),0),truncated=cut||Boolean(before?.truncated);
+  let truncated=cut||Boolean(before?.truncated);
+  const parts=[...before?.parts??[],part].map(item=>({...item,lines:item.lines.map(line=>{const clipped=clipLine(line.content);if(clipped.truncated)truncated=true;return clipped.truncated?{...line,content:clipped.content}:line;})}));
+  let size=parts.reduce((sum,item)=>sum+item.lines.reduce((total,line)=>total+bytes(line.content)+80,0),0);
   for(const item of parts)while(size>STORED_BYTES&&item.lines.length){size-=bytes(item.lines.shift()!.content)+80;truncated=true;}
   return{version:1,parts:parts.filter(item=>item.lines.length||item===parts.at(-1)),truncated};
 }

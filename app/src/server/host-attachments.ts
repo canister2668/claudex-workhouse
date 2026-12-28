@@ -9,7 +9,7 @@ export const ATTACHMENT_CHUNK_BYTES=512*1024;
 /** The server drops a worker that answers more than 1200 messages a minute. */
 const CHUNKS_PER_MINUTE=500;
 /** Commands whose prompt a model on the worker's own disk will read. */
-export const PROMPT_COMMANDS:ReadonlySet<WorkerCommand>=new Set<WorkerCommand>(["provider.task.start","provider.session.resume","provider.session.fork","provider.session.control"]);
+export const PROMPT_COMMANDS:ReadonlySet<WorkerCommand>=new Set<WorkerCommand>(["provider.task.start","provider.session.resume","provider.session.fork","provider.session.rewind","provider.session.control"]);
 
 type Send=(hostId:string,command:WorkerCommand,payload:unknown)=>Promise<unknown>;
 const failure=(code:string,message:string,statusCode:number)=>Object.assign(new Error(message),{code,statusCode});

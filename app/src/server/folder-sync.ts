@@ -28,6 +28,9 @@ export type SyncInput={
   counts?:Record<SideName,SyncCounts>;
   /** Chooses files of the server that stay there for now, among those the PC never had. */
   hold?(files:ReadonlyMap<string,FileStat>):Map<string,number>;
+  /** The server's version counts, and nothing goes there. Files that differ on the PC are set aside first.
+      `before` hears their names while they are still in place; `moved` fills up as they go. */
+  serverFirst?:{before(files:string[]):Promise<void>;moved:string[]}|null;
   /** Throws when the server folder may no longer be written. Asked before the first change there and again during a long copy. */
   guard?():Promise<void>;
 };
@@ -89,8 +92,8 @@ export async function planSync(input:Pick<SyncInput,"server"|"device"|"base"|"ch
   for(const file of both){
     const old=base.get(file)??null,server=scans.server.files.get(file)??null,device=scans.device.files.get(file)??null,serverHash=serverHashes.get(file)??null,deviceHash=deviceHashes.get(file)??null;
     if(server&&device&&(alike(file)||serverHash&&serverHash===deviceHash)){plan.adopt.push({path:file,entry:{server,device,hash:deviceHash}});continue;}
-    if(old?.hash&&server&&serverHash===old.hash){if(device)copy("server",file,device,server);else plan.removals.server.push({path:file,expect:server});continue;}
-    if(old?.hash&&device&&deviceHash===old.hash){if(server)copy("device",file,server,device);else plan.removals.device.push({path:file,expect:device});continue;}
+    if(old?.hash&&server&&serverHash===old.hash){if(device)copy("server",file,device,server);else if(input.deleted==="restore")copy("device",file,server,null);else plan.removals.server.push({path:file,expect:server});continue;}
+    if(old?.hash&&device&&deviceHash===old.hash){if(server)copy("device",file,server,device);else if(input.deleted==="restore")copy("server",file,device,null);else plan.removals.device.push({path:file,expect:device});continue;}
     const choice=choices.get(file);
     // An answer counts only for the two versions that were shown.
     if(choice&&sameStat(choice.server,server)&&sameStat(choice.device,device)){
@@ -99,6 +102,25 @@ export async function planSync(input:Pick<SyncInput,"server"|"device"|"base"|"ch
     }else plan.conflicts.push({path:file,server,device});
   }
   return plan;
+}
+
+/** Turns everything that would change the server into the opposite. Gives the files of the PC that have to make room. */
+function leadWithServer(plan:Plan,scans:Record<SideName,Scan>,base:SyncBase,restore:boolean):Remove[]{
+  const aside:Remove[]=[],kept:Copy[]=[];
+  const take=(file:string)=>{
+    const server=scans.server.files.get(file),device=scans.device.files.get(file);
+    if(device)aside.push({path:file,expect:device});
+    if(server)plan.copies.device.push({path:file,from:server,expect:null});else plan.forget.push(file);
+  };
+  for(const item of plan.copies.server){
+    // The owner has just asked to bring back what was deleted on the server.
+    if(restore&&!scans.server.files.has(item.path)&&sameStat(base.get(item.path)?.device,item.from))kept.push(item);else take(item.path);
+  }
+  for(const item of plan.removals.server)take(item.path);
+  for(const item of plan.conflicts)take(item.path);
+  for(const{path}of plan.modes.server)plan.modes.device.push({path,expect:scans.device.files.get(path)!,mode:scans.server.files.get(path)!.mode});
+  plan.copies.server=kept;plan.removals.server=[];plan.modes.server=[];plan.conflicts=[];
+  return aside;
 }
 
 export async function syncFolders(input:SyncInput):Promise<SyncResult>{
@@ -112,6 +134,7 @@ export async function syncFolders(input:SyncInput):Promise<SyncResult>{
   let held=new Map<string,number>();
   if(input.hold){const never=new Map<string,FileStat>();for(const[file,stat]of server.files)if(!device.files.has(file)&&!base.has(file))never.set(file,stat);held=input.hold(never);}
   const plan=await planSync(input,{server,device},held);check();
+  const aside=input.serverFirst?leadWithServer(plan,{server,device},base,input.deleted==="restore"):[];
   if(plan.conflicts.length)throw new SyncStop("CONFLICT",plan.conflicts.map(item=>item.path),plan.conflicts);
   if(!input.deleted)for(const side of ["server","device"] as const){
     const count=plan.removals[side].length;
@@ -130,11 +153,19 @@ export async function syncFolders(input:SyncInput):Promise<SyncResult>{
   const record=(to:SideName,file:string,from:FileStat,there:FileStat,hash:string|null)=>{base.set(file,to==="server"?{server:there,device:from,hash}:{server:from,device:there,hash});};
   let stop:unknown=null;
   const unread={server:[...server.skipped.unread],device:[...device.skipped.unread]};
-  const nothing=device.linkId===input.linkId&&!totalFiles&&!plan.adopt.length&&!plan.forget.length&&(["server","device"] as const).every(side=>!plan.removals[side].length&&!plan.modes[side].length);
+  const nothing=device.linkId===input.linkId&&!totalFiles&&!aside.length&&!plan.adopt.length&&!plan.forget.length&&(["server","device"] as const).every(side=>!plan.removals[side].length&&!plan.modes[side].length);
   if(nothing)return{runId,toServer:counts.server,toDevice:counts.device,server,device,unread,held};
   let guardedAt=0;
   const guard=async(to:SideName)=>{if(to==="server"&&Date.now()-guardedAt>GUARD_EVERY_MS){await input.guard?.();guardedAt=Date.now();}};
   try{
+    if(aside.length){
+      if(!input.device.aside)throw Object.assign(new Error("The PC cannot set files aside yet."),{code:"WORKER_OUTDATED",statusCode:409});
+      await input.serverFirst!.before(aside.map(item=>item.path));
+      for(let index=0;index<aside.length;index+=BATCH_FILES){
+        check();const part=aside.slice(index,index+BATCH_FILES);
+        (await input.device.aside(runId,part)).forEach((answer,at)=>{const file=part[at]!.path;if("code" in answer)problem(answer.code,file);else{base.delete(file);input.serverFirst!.moved.push(file);}});
+      }
+    }
     // Removals first: a folder may take the place of a file, or the other way round.
     for(const to of ["device","server"] as const){
       const removals=plan.removals[to],modes=plan.modes[to];

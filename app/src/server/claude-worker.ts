@@ -91,7 +91,7 @@ function atomicWrite(value: unknown) {
   fs.renameSync(temp, statePath);
 }
 
-const state: any = { marker, pid: process.pid, pgid: process.pid, processStart: procStart(process.pid), sessionId: requestedSessionId || sessionId || null, status: "running", startedAt, updatedAt: startedAt, result: null, error: null, log: "" };
+const state: any = { marker, pid: process.pid, pgid: process.pid, processStart: procStart(process.pid), sessionId: requestedSessionId || (mode === "fork" ? "" : sessionId) || null, status: "running", startedAt, updatedAt: startedAt, result: null, error: null, log: "" };
 let stateWriteTimer:ReturnType<typeof setTimeout>|null=null,stateWritePending=false;
 function flushStateWrite(){if(stateWriteTimer)clearTimeout(stateWriteTimer);stateWriteTimer=null;if(!stateWritePending)return;stateWritePending=false;atomicWrite(state);}
 function scheduleStateWrite(){stateWritePending=true;if(stateWriteTimer)return;stateWriteTimer=setTimeout(flushStateWrite,100);stateWriteTimer.unref?.();}

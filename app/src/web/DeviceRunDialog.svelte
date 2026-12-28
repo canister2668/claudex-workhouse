@@ -16,7 +16,9 @@
   // A closed dialog returns when its run needs an answer or ends.
   const shown=$derived([...$runOnPc?.runs??[]].reverse().find(run=>ownRun($followed,run)&&(waits(run)||!old?.has(run.id))&&!["stayed","cancelled"].includes(run.state)&&$followed.closed[run.id]!==run.state)??null);
   const asks=(link:{problem:{code:string}|null}|undefined)=>link?.problem?.code==="CONFLICT"||link?.problem?.code==="MANY_DELETED";
-  const link=$derived($runOnPc?.folders.find(item=>item.id===shown?.linkId)),question=$derived(shown?.state==="asking"&&asks(link)?link:undefined);
+  const taken=$derived(($runOnPc?.folders??[]).filter(item=>(shown?.links??[shown?.linkId]).includes(item.id))),question=$derived(shown?.state==="asking"?taken.find(asks):undefined);
+  // Set aside by this run or by an earlier one, and not confirmed yet.
+  const aside=$derived(taken.flatMap(item=>item.aside??[]));
   // Work that came back from the PC can meet a change on the server without any move.
   const returned=$derived(shown?undefined:$runOnPc?.folders.find(item=>item.onDevice&&asks(item)&&hidden[item.id]!==item.problem!.at));
   const target=$derived(shown?hostName(shown.to.hostId):""),source=$derived(shown?hostName(shown.from.hostId):"");
@@ -48,6 +50,7 @@
       {#if closable}<button type="button" class="icon-button" aria-label={$t("a11y.closeDialog")} onclick={close}><X size={20}/></button>{/if}
     </header>
     <p class="device-run-way"><span>{source}</span><ArrowRight size={15}/><strong>{target}</strong></p>
+    {#if taken.length}<small>{$t("runOnPc.previewTogether",{names:taken.map(item=>item.path||$t("runOnPc.wholeWorkspace")).join(", ")})}</small>{/if}
     {#if shown.state==="running"}
       <ol>{#each steps as step}{@const index=STEPS.indexOf(step)}<li class:now={index===at} class:past={index<at} aria-current={index===at?"step":undefined}>{#if index<at}<Check size={15}/>{:else if index===at}<LoaderCircle class="spin" size={15}/>{:else}<i></i>{/if}{$t(`runOnPc.step.${step}`,place)}</li>{/each}</ol>
       {#if shown.progress&&shown.step==="copying"}<PcFolderProgress value={shown.progress}/><small>{$t("runOnPc.resumes")}</small>{/if}
@@ -60,6 +63,7 @@
       {#if question}<PcFolderQuestion {api} link={question} onanswered={()=>answer("retry")}/>{/if}
     {/if}
     {#if shown.state==="done"&&shown.copied}<p>{$t("runOnPc.copied",{count:shown.copied})}</p>{/if}
+    {#if aside.length}<div class="device-run-note" role="status"><strong>{$t("runOnPc.aside",{count:aside.reduce((sum,item)=>sum+item.count,0)})}</strong>{#each aside as item (item.runId)}<small>{item.place}</small>{/each}</div>{/if}
     {#if shown.excluded.length}<div class="device-run-note"><strong>{$t("runOnPc.excluded",{count:shown.excluded.length})}</strong><small>{names(shown.excluded)}</small></div>{/if}
     {#if shown.truncated}<p class="device-run-note">{$t("runOnPc.truncated")}</p>{/if}
     {#if failure}<p class="device-run-failed" role="alert">{failure}</p>{/if}

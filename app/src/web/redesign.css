@@ -527,7 +527,8 @@ button{font-variant-numeric:tabular-nums}
 :root:not([data-skin]) .bubble.agent{box-shadow:none;border-radius:0}
 
 .home-ask-start{white-space:nowrap}
-@media(max-width:760px){.work-status-copy>strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.home-ask-workspace select{max-width:84px}}
+.home-ask-workspace>svg{flex:none}
+@media(max-width:760px){.home-ask-workspace>small{display:none}.work-status-copy>strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.home-ask-workspace select{max-width:84px}}
 .settings-page .settings-provider-switch{padding:0 24px;max-width:808px}
 @media(max-width:760px){
   .settings-page .settings-provider-switch{padding:0 12px}

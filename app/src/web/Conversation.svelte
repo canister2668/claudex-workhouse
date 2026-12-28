@@ -30,7 +30,7 @@
   import { providerDisplayName } from "./provider-display";
   import { relativeTime } from "./session-ui";
   import { quotaForProviderModel, type WebProviderQuota } from "./quota-retry";
-  import { inputRewindAnchor, type InputRewindAnchor, type InputRewindMode } from "./input-rewind";
+  import { inputRewindAnchor, typedInput, type InputRewindAnchor, type InputRewindMode } from "./input-rewind";
 
   export let events: AgentEvent[] = [];
   export let provider:"codex"|"claude"|"deepseek"|"ollama"|"antigravity"|"grok"="codex";
@@ -81,7 +81,7 @@
   // "branch" sends the edited text in a new session forked at that point.
   export let oneditinput:((anchor:InputRewindAnchor,prompt:string,mode:InputRewindMode)=>Promise<boolean>)|null=null;
   let editingInputId:string|null=null,editInputDraft="",editInputSubmitting:InputRewindMode|null=null;
-  function startInputEdit(cardId:string,content:string){editingInputId=cardId;editInputDraft=content;editInputSubmitting=null;}
+  function startInputEdit(cardId:string,content:string){editingInputId=cardId;editInputDraft=typedInput(content);editInputSubmitting=null;}
   function cancelInputEdit(){if(editInputSubmitting)return;editingInputId=null;editInputDraft="";}
   async function submitInputEdit(anchor:InputRewindAnchor,mode:InputRewindMode){
     if(!oneditinput||editInputSubmitting||!editInputDraft.trim())return;
@@ -739,23 +739,24 @@
     {@const grounding=googleGrounding(event)}
     {@const finalOutput=finalOutputResolver(event as DisplayEvent)}
     {@const liveWriting=liveWritingEventKey===eventAnchorIdentity(event)}
-    {@const editAnchor=oneditinput&&presentation.className==="user"?inputRewindAnchor(event,provider):null}
-    {@const editingInput=Boolean(editAnchor&&editingInputId===cardId)}
+    {@const editAnchor=oneditinput&&presentation.className==="user"?inputRewindAnchor(event,provider,executionHostId):null}
+    {@const inputEditable=Boolean(oneditinput&&presentation.className==="user"&&(editAnchor||busy))}
+    {@const editingInput=Boolean(oneditinput&&presentation.className==="user"&&editingInputId===cardId)}
     {#if preview}
       <button type="button" class="conversation-image-card" aria-haspopup="dialog" aria-label={$t("outcome.openImage",{file:preview.path})} title={$t("outcome.openImage",{file:preview.path})} data-event-type={event.type} data-scroll-anchor={eventAnchorIdentity(event)} onclick={()=>openImagePreview=preview}><span><ImageIcon size={15}/><strong>{$t("conversation.image")}</strong><code>{preview.path.split(/[\\/]/).at(-1)}</code><Eye size={14}/></span><img src={preview.href} alt={preview.path} loading="lazy" onerror={(event)=>void explainFailedImage(event.currentTarget as HTMLImageElement)}/></button>
     {:else}
     <article class="bubble {presentation.className}" class:has-card-copy={Boolean(event.content)} class:final-output-card={finalOutput} class:final-output-reveal={revealingFinalEventKeys.has(eventAnchorIdentity(event))} class:live-writing-card={liveWriting} data-event-type={event.type} data-scroll-anchor={eventAnchorIdentity(event)}>
       {#if event.content}<span class="bubble-copy-anchor"><button class="copy-btn" class:copied={copiedIndex===cardId} aria-label={$t("a11y.copyContent")} title={$t("common.copy")} onclick={()=>copyEventContent(event,cardId)}>{#if copiedIndex===cardId}<Check size={15}/>{:else}<Copy size={15}/>{/if}</button></span>{/if}
-      <span class="bubble-card-head"><span class:final-output-badge={finalOutput}>{#if finalOutput}<Sparkles size={12}/>{$t("conversation.finalAnswer")}{:else}{presentation.label}{/if}</span>{#if editAnchor&&!editingInput&&!busy}<button type="button" class="copy-btn input-edit-btn" aria-label={$t("conversation.editInput")} title={$t("conversation.editInput")} onclick={()=>startInputEdit(cardId,event.content)}><Pencil size={14}/></button>{/if}{#if timestamp&&(presentation.className==="user"||presentation.className==="agent")}<time class="bubble-card-time" datetime={timestamp}>{formatCardDateTime(timestamp,$locale)}</time>{/if}</span>
+      <span class="bubble-card-head"><span class:final-output-badge={finalOutput}>{#if finalOutput}<Sparkles size={12}/>{$t("conversation.finalAnswer")}{:else}{presentation.label}{/if}</span>{#if inputEditable&&!editingInput}<button type="button" class="copy-btn input-edit-btn" aria-label={$t("conversation.editInput")} title={$t("conversation.editInput")} onclick={()=>startInputEdit(cardId,event.content)}><Pencil size={14}/></button>{/if}{#if timestamp&&(presentation.className==="user"||presentation.className==="agent")}<time class="bubble-card-time" datetime={timestamp}>{formatCardDateTime(timestamp,$locale)}</time>{/if}</span>
       {#if event.serverName || event.toolName}<small>{[event.serverName, event.toolName].filter(Boolean).join(" · ")}</small>{/if}
-      {#if editingInput&&editAnchor}
+      {#if editingInput}
         <div class="input-editor">
-          <textarea aria-label={$t("conversation.editInputLabel")} bind:value={editInputDraft} rows="4" disabled={Boolean(editInputSubmitting)} use:focusInputEditor onkeydown={(keyEvent)=>{if(keyEvent.key==="Escape"){keyEvent.preventDefault();cancelInputEdit();}else if(keyEvent.key==="Enter"&&(keyEvent.metaKey||keyEvent.ctrlKey)&&!keyEvent.isComposing){keyEvent.preventDefault();void submitInputEdit(editAnchor,"replace");}}}></textarea>
-          <p class="input-editor-notice">{$t("conversation.editInputNotice")}</p>
+          <textarea aria-label={$t("conversation.editInputLabel")} bind:value={editInputDraft} rows="4" disabled={Boolean(editInputSubmitting)} use:focusInputEditor onkeydown={(keyEvent)=>{if(keyEvent.key==="Escape"){keyEvent.preventDefault();cancelInputEdit();}else if(keyEvent.key==="Enter"&&(keyEvent.metaKey||keyEvent.ctrlKey)&&!keyEvent.isComposing){keyEvent.preventDefault();if(editAnchor&&!busy)void submitInputEdit(editAnchor,"replace");}}}></textarea>
+          <p class="input-editor-notice">{$t(busy?"conversation.editInputBusy":"conversation.editInputNotice")}</p>
           <div class="input-editor-actions">
             <button type="button" class="input-editor-cancel" disabled={Boolean(editInputSubmitting)} onclick={cancelInputEdit}><X size={14}/>{$t("common.cancel")}</button>
-            <button type="button" disabled={Boolean(editInputSubmitting)||!editInputDraft.trim()||busy} onclick={()=>submitInputEdit(editAnchor,"branch")}>{#if editInputSubmitting==="branch"}<LoaderCircle size={14} class="spin"/>{:else}<GitBranch size={14}/>{/if}{$t("conversation.editInputBranch")}</button>
-            <button type="button" class="input-editor-primary" disabled={Boolean(editInputSubmitting)||!editInputDraft.trim()||busy} onclick={()=>submitInputEdit(editAnchor,"replace")}>{#if editInputSubmitting==="replace"}<LoaderCircle size={14} class="spin"/>{:else}<Send size={14}/>{/if}{$t("conversation.editInputReplace")}</button>
+            <button type="button" disabled={Boolean(editInputSubmitting)||!editInputDraft.trim()||busy||!editAnchor} onclick={()=>editAnchor&&submitInputEdit(editAnchor,"branch")}>{#if editInputSubmitting==="branch"}<LoaderCircle size={14} class="spin"/>{:else}<GitBranch size={14}/>{/if}{$t("conversation.editInputBranch")}</button>
+            <button type="button" class="input-editor-primary" disabled={Boolean(editInputSubmitting)||!editInputDraft.trim()||busy||!editAnchor} onclick={()=>editAnchor&&submitInputEdit(editAnchor,"replace")}>{#if editInputSubmitting==="replace"}<LoaderCircle size={14} class="spin"/>{:else}<Send size={14}/>{/if}{$t("conversation.editInputReplace")}</button>
           </div>
         </div>
       {:else if event.content}

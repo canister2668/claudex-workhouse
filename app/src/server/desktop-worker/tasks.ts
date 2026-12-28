@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { CodexAppServerClient } from "../codex/app-server.js";
 import { runCommand } from "../process.js";
 import { readStreamBacklog, readStreamEvents,streamStamp, STREAM_REPLAY_LIMIT, streamFile } from "../stream-events.js";
-import { resolveTranscriptFile } from "../claude-transcript.js";
+import { claudeInputUuid, claudeRewindPoint, resolveTranscriptFile } from "../claude-transcript.js";
 import type { WorkerConfig, WorkerTask } from "./config.js";
 import { saveWorkerConfig, workerHome } from "./config.js";
 import { requireWorkerExecutionWorkspace } from "./workspaces.js";
@@ -167,6 +167,7 @@ export class RemoteTaskManager {
       return this.start({...payload,provider:task.provider,workspaceId:payload.workspaceId??task.workspaceId,threadId:expected},"resume",task);
     }
     if(command==="provider.session.fork")return this.start({...payload,provider:task.provider,workspaceId:payload.workspaceId??task.workspaceId,threadId:task.threadId,prompt:payload.prompt??"Continue this branch from the inherited context."},"fork",task);
+    if(command==="provider.session.rewind")return this.rewind(task,payload);
     if(command==="provider.session.compact")return this.start({...payload,provider:task.provider,workspaceId:payload.workspaceId??task.workspaceId,threadId:task.threadId,prompt:"/compact"},task.provider==="codex"?"compact":"resume",task);
     throw new Error("Unsupported provider task command.");
   }
@@ -211,7 +212,33 @@ export class RemoteTaskManager {
     try{return{operation,result:await client.request(method,payload?.params??{},30000)};}
     finally{await client.close();}
   }
-  private async start(payload:any,mode:"new"|"resume"|"fork"|"compact",existing?:WorkerTask){
+  /**
+   * Runs an edited earlier input. In place, the same session goes back to just
+   * before that input; as a branch, a new task starts from there and the
+   * source session is left alone. Files in the workspace never change here.
+   */
+  private async rewind(task:WorkerTask,payload:any){
+    const fail=(message:string,code:string,statusCode=409)=>Object.assign(new Error(message),{code,statusCode});
+    if(task.provider!=="claude"&&task.provider!=="codex")throw fail("Editing an earlier input is available for Codex and Claude sessions.","REWIND_UNSUPPORTED_PROVIDER");
+    this.status(task);
+    if(["pending","running","waiting"].includes(task.status))throw fail("Task is still running.","SESSION_STILL_ACTIVE");
+    if(!task.threadId||payload.expectedThreadId!==task.threadId)throw fail("The provider session does not match the confirmed source thread.","TASK_RECOVERY_THREAD_MISMATCH");
+    const branch=payload.branch===true,workspaceId=payload.workspaceId??task.workspaceId;
+    if(branch&&(typeof payload.newTaskId!=="string"||!payload.newTaskId||this.config.tasks.some(item=>item.id===payload.newTaskId)))throw fail("Invalid task ID.","REWIND_TARGET_NOT_FOUND",400);
+    const base={...payload,provider:task.provider,workspaceId,threadId:task.threadId,...(branch?{taskId:payload.newTaskId}:{})},target=branch?undefined:task;
+    if(task.provider==="codex"){
+      if(typeof payload.beforeTurnId!=="string"||!payload.beforeTurnId)throw fail("The Codex turn for this input could not be identified.","REWIND_TARGET_NOT_FOUND",404);
+      return this.start(base,"resume",target,{beforeTurnId:payload.beforeTurnId,branch});
+    }
+    const workspace=this.config.workspaces.find(item=>item.id===task.workspaceId);
+    if(!workspace)throw fail("The requested Workspace is not registered on this host.","WORKSPACE_NOT_FOUND",404);
+    const file=resolveTranscriptFile(workspace.canonicalPath,task.threadId),requests=Array.isArray(payload.requests)?payload.requests.map(String):[];
+    const point=claudeRewindPoint(file,claudeInputUuid(file,requests,String(payload.startedAt??"")));
+    if(point.resumeAt)return this.start(base,branch?"fork":"rewind",target,{resumeAt:point.resumeAt,branch});
+    if(!branch)throw fail("The first input of a Claude session cannot be replaced in place. Send it as a new branch instead.","REWIND_FIRST_INPUT_UNSUPPORTED");
+    return this.start({...base,threadId:null},"new");
+  }
+  private async start(payload:any,mode:"new"|"resume"|"fork"|"compact"|"rewind",existing?:WorkerTask,cut?:{resumeAt?:string;beforeTurnId?:string;branch:boolean}){
     if(!(WORKER_PROVIDERS as readonly string[]).includes(payload.provider))throw Object.assign(new Error("Unsupported provider."),{code:"PROVIDER_UNSUPPORTED",statusCode:400});
     // The capability table decides, so a launch can never succeed for a
     // provider the same table told the UI was unavailable — nor be refused for
@@ -225,8 +252,9 @@ export class RemoteTaskManager {
     if(payload.provider==="claude"){
       const profile=payload.workMode==="plan"?":read-only":payload.permissionProfile??":read-only",model=payload.model??"default",effort=payload.reasoningEffort??"default",workMode=payload.workMode==="plan"?"plan":payload.workMode==="default"?"default":profile===":read-only"?"plan":"default";
       const requestedAutomation=payload.automationLevel??(profile===":danger-full-access"?"full":profile===":read-only"?"read":"auto");selectedPolicy=resolveExecutionPolicy({provider:"claude",requestedAutomation,hostId:this.config.hostId??"unpaired",workspaceId:payload.workspaceId,sandboxCapability:null,hostFallbackPolicy:{trustedHost:false,isolatedWorker:false},providerCapabilities:{automatic:true,confirm:false,fullAccess:true,readOnly:true},runtimeVersion:null});if(!selectedPolicy.allowed)throw Object.assign(new Error(`Remote Claude execution blocked: ${selectedPolicy.reason}.`),{code:"AUTOMATIC_EXECUTION_BLOCKED",policy:selectedPolicy});
-      args=[this.runner("claude-worker.js"),file,id,requiredProviderBinary(this.config,"claude"),mode==="compact"?"resume":mode,found.real,marker,profile,model,effort,workMode,payload.threadId??"",payload.prompt];
+      args=[this.runner("claude-worker.js"),file,id,requiredProviderBinary(this.config,"claude"),mode==="compact"?"resume":mode,found.real,marker,profile,model,effort,workMode,cut?.resumeAt?`${payload.threadId}#${cut.resumeAt}`:payload.threadId??"",payload.prompt];
     }else if(payload.provider!=="codex"){
+      if(mode==="rewind")throw new Error("Editing an earlier input is available for Codex and Claude sessions.");
       // DeepSeek, Ollama, Gemini and Grok. Each keeps its own runtime and its
       // own settings; the shared piece is only the state file, marker and
       // process identity handling below.
@@ -252,7 +280,7 @@ export class RemoteTaskManager {
       const automationLevel=payload.automationLevel??(payload.permissionProfile===":danger-full-access"?"full":payload.permissionProfile&&payload.permissionProfile!==":read-only"?"auto":"read"),sandboxCapability:SandboxCapability|null=automationLevel!=="full"?(this.nativeCapability??=probeNativeSandbox(found.real,requiredProviderBinary(this.config,"codex"),WORKER_VERSION,10000,this.config.hostId??"unpaired")):null;
       const executionPolicy=resolveExecutionPolicy({provider:"codex",requestedAutomation:automationLevel,hostId:this.config.hostId??"unpaired",workspaceId:payload.workspaceId,sandboxCapability,hostFallbackPolicy:{trustedHost:false,isolatedWorker:false},providerCapabilities:{automatic:true,confirm:true,fullAccess:true,readOnly:true},runtimeVersion:sandboxCapability?.codexVersion??null});selectedPolicy=executionPolicy;
       if(!executionPolicy.allowed)throw Object.assign(new Error(`Remote execution blocked before first command: ${executionPolicy.reason} (${sandboxCapability?.status??"not-probed"}: ${sandboxCapability?.reason??"none"}).`),{code:executionPolicyErrorCode(executionPolicy,sandboxCapability),policy:executionPolicy,capability:sandboxCapability});
-      const runtimeProfile=payload.runtimeProfile==="conversation"||payload.runtimeProfile==="browser"?payload.runtimeProfile:"default",settings={model:payload.model??null,reasoningEffort:payload.reasoningEffort??null,serviceTier:payload.serviceTier??null,permissionProfile:payload.permissionProfile??":read-only",workMode:payload.workMode==="plan"?"plan":"default",runtimeProfile,automationLevel,executionPolicy,sandboxCapability,executionHostId:this.config.hostId,workspaceId:payload.workspaceId,taskTempDir:path.dirname(file)};
+      const runtimeProfile=payload.runtimeProfile==="conversation"||payload.runtimeProfile==="browser"?payload.runtimeProfile:"default",settings={model:payload.model??null,reasoningEffort:payload.reasoningEffort??null,serviceTier:payload.serviceTier??null,permissionProfile:payload.permissionProfile??":read-only",workMode:payload.workMode==="plan"?"plan":"default",runtimeProfile,automationLevel,executionPolicy,sandboxCapability,executionHostId:this.config.hostId,workspaceId:payload.workspaceId,taskTempDir:path.dirname(file),...(cut?.beforeTurnId?{rewind:{beforeTurnId:cut.beforeTurnId,branch:cut.branch}}:{})};
       args=[this.runner("codex-worker.js"),file,id,mode==="compact"?"compact":payload.threadId?"resume":"new",found.real,marker,payload.threadId??"",payload.prompt,JSON.stringify(settings)];
     }
     const workhouseRoot=this.home,codexBinary=workerProviderBinary(this.config,"codex"),claudeSwitchModels=String(payload.claudeSwitchModelsOnFlag!==false),runtimeProfile=payload.runtimeProfile==="conversation"||payload.runtimeProfile==="browser"?payload.runtimeProfile:"default";
@@ -267,7 +295,7 @@ export class RemoteTaskManager {
       // task metadata, or written to the state file.
       ...(providerPlan?.environment??{}),...(access?.environment??{}),
       ...workFolderEnvironment({workspace:found.real,taskId:id,permissionProfile:payload.automationLevel==="read"?":read-only":payload.permissionProfile,workMode:payload.workMode,runtimeProfile}),
-      [BUILD_PROGRESS_FILE_ENV]:progressFile,CLAUDEX_WORKHOUSE_CONVERSATION_ATTACHMENTS:JSON.stringify(attached),CLAUDEX_WORKHOUSE_ATTACHMENT_ROOT:fs.existsSync(uploads)?uploads:""}});child.unref();const identity=await this.captureIdentity(child.pid??null),timestamp=now();const task:WorkerTask=existing??{id,provider:payload.provider,workspaceId:payload.workspaceId,stateFile:file,pid:child.pid??null,marker,processStart:identity.processStart,executablePath:identity.executablePath,createdAt:timestamp,updatedAt:timestamp,status:"pending",threadId:payload.threadId??null,lastForwardedSequence:0};Object.assign(task,{workspaceId:payload.workspaceId,pid:child.pid??null,marker,processStart:identity.processStart,executablePath:identity.executablePath,updatedAt:timestamp,status:"pending",threadId:payload.threadId??task.threadId,interruptionCause:null,interruptionDetectedAt:null,relay:access?.grant??null});if(!existing)this.config.tasks.push(task);this.persist();
+      [BUILD_PROGRESS_FILE_ENV]:progressFile,CLAUDEX_WORKHOUSE_CONVERSATION_ATTACHMENTS:JSON.stringify(attached),CLAUDEX_WORKHOUSE_ATTACHMENT_ROOT:fs.existsSync(uploads)?uploads:""}});child.unref();const identity=await this.captureIdentity(child.pid??null),timestamp=now();const task:WorkerTask=existing??{id,provider:payload.provider,workspaceId:payload.workspaceId,stateFile:file,pid:child.pid??null,marker,processStart:identity.processStart,executablePath:identity.executablePath,createdAt:timestamp,updatedAt:timestamp,status:"pending",threadId:cut?.branch?null:payload.threadId??null,lastForwardedSequence:0};Object.assign(task,{workspaceId:payload.workspaceId,pid:child.pid??null,marker,processStart:identity.processStart,executablePath:identity.executablePath,updatedAt:timestamp,status:"pending",threadId:cut?.branch?null:payload.threadId??task.threadId,interruptionCause:null,interruptionDetectedAt:null,relay:access?.grant??null});if(!existing)this.config.tasks.push(task);this.persist();
     // `backend` names what actually answered the request. For DeepSeek and
     // Ollama that is a third-party endpoint reached through the Claude Code
     // engine, and the UI has to be able to say so rather than implying a

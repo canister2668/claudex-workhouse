@@ -43,11 +43,12 @@ describe("background load shedding",()=>{
   });
 
   it("returns stored Codex tasks immediately and keeps refresh single-flight",async()=>{
-    let provenCalls=0,release:()=>void=()=>{};const gate=new Promise<void>(resolve=>{release=resolve;});
-    const db={listProviderTasks:async()=>[],provenTaskIds:async()=>{provenCalls++;await gate;return[];}};
-    const directory=root(),provider=new CodexProvider({dataDir:directory,root:directory,projects:[]} as any,db as any);
+    let listCalls=0,release:()=>void=()=>{};const gate=new Promise<void>(resolve=>{release=resolve;});
+    const db={listProviderTasks:async()=>[],provenTaskIds:async()=>[]};
+    const directory=root(),provider=new CodexProvider({dataDir:directory,root:directory,projects:[{id:"p",realPath:directory,enabled:true}]} as any,db as any);
+    (provider as any).cx=async()=>{listCalls++;await gate;return{exitCode:1,stdout:""};};
     await Promise.all([provider.listTasks(),provider.listTasks(),provider.listTasks()]);
-    expect(provenCalls).toBe(1);release();await (provider as any).taskListRefresh;
+    expect(listCalls).toBe(1);release();await (provider as any).taskListRefresh;
   });
 
   it("serves the primed Codex thread snapshot with filters and pagination while native metadata is cold",async()=>{

@@ -216,6 +216,12 @@ run("CREATE INDEX IF NOT EXISTS tasks_history_owned_cursor_idx ON tasks(updated_
 run("CREATE INDEX IF NOT EXISTS tasks_history_owned_provider_cursor_idx ON tasks(provider,updated_at DESC,id DESC) WHERE ownership='claudex-workhouse' OR owned=1");
 run("CREATE INDEX IF NOT EXISTS tasks_history_owned_workspace_cursor_idx ON tasks(workspace_id,updated_at DESC,id DESC) WHERE ownership='claudex-workhouse' OR owned=1");
 run("CREATE INDEX IF NOT EXISTS tasks_history_owned_status_cursor_idx ON tasks(status,updated_at DESC,id DESC) WHERE ownership='claudex-workhouse' OR owned=1");
+// Background passes read a few short columns of every row. Without a
+// covering index SQLite visits each (large) task row on disk, which took
+// up to 16 s once the page cache had dropped them.
+run("CREATE INDEX IF NOT EXISTS tasks_refresh_rows_idx ON tasks(provider,owned,ownership,provider_session_id,thread_id,status,updated_at,id)");
+run("CREATE INDEX IF NOT EXISTS tasks_open_status_idx ON tasks(status,updated_at DESC) WHERE status IN ('pending','queued','starting','running','waiting','stopping','unknown')");
+run("CREATE INDEX IF NOT EXISTS audit_log_proven_task_idx ON audit_log(task_id,action,outcome) WHERE outcome='success' AND action IN ('create','message','fork','codex-message','codex-fork') AND task_id IS NOT NULL");
 
 const replaceValue=(table:string,column:string,from:string,to:string,where="")=>{
   run(`UPDATE ${table} SET ${column}=REPLACE(${column},?,?) WHERE ${column} IS NOT NULL${where}`,[from,to]);
@@ -459,6 +465,8 @@ function handle(op:string,p:Row):any{
   if(op==="list_provider_task_refresh_rows"){
     const columns=p.provider==="claude"?"id,thread_id,status,updated_at,provider_session_id,owned,ownership":"id,thread_id,title,status,updated_at";
     const scoped=Array.isArray(p.ids);
+    // An owned row only says which session it owns: one row per session is enough.
+    if(p.provider==="claude"&&!scoped)return all("SELECT id,thread_id,status,updated_at,provider_session_id,owned,ownership FROM tasks WHERE provider=? AND NOT (owned=1 OR ownership='claudex-workhouse') UNION ALL SELECT MAX(id) AS id,thread_id,status,updated_at,provider_session_id,owned,ownership FROM tasks WHERE provider=? AND (owned=1 OR ownership='claudex-workhouse') GROUP BY COALESCE(provider_session_id,thread_id)",[p.provider,p.provider]).map(row=>objectRow({...row,owned:Boolean(row.owned)}));
     const where=scoped?" AND id IN (SELECT value FROM json_each(?))":"";
     return all("SELECT "+columns+" FROM tasks WHERE provider=?"+where,scoped?[p.provider,stringify(p.ids)]:[p.provider]).map(row=>objectRow("owned" in row?{...row,owned:Boolean(row.owned)}:row));
   }
@@ -468,6 +476,7 @@ function handle(op:string,p:Row):any{
   if(op==="delete_external_task_mirror")return run("DELETE FROM tasks WHERE provider=? AND id=? AND thread_id=? AND owned=0 AND ownership='external'",[p.provider,p.id,p.threadId]).changes===1;
   if(op==="delete_task_session"){run("DELETE FROM session_message_queue WHERE provider=? AND thread_id=?",[p.provider,p.threadId]);return run("DELETE FROM tasks WHERE provider=? AND thread_id=?",[p.provider,p.threadId]).changes;}
   if(op==="delete_task_record")return run("DELETE FROM tasks WHERE provider=? AND id=? AND thread_id IS NULL",[p.provider,p.id]).changes;
+  if(op==="delete_task_by_id")return run("DELETE FROM tasks WHERE provider=? AND id=?",[p.provider,p.id]).changes;
   if(op==="enqueue_session_message"){const x=p.item;run("INSERT INTO session_message_queue(id,provider,thread_id,source_task_id,prompt,status,created_at,updated_at,dispatched_task_id,error) VALUES(?,?,?,?,?,'queued',?,?,NULL,?)",[x.id,x.provider,x.threadId,x.sourceTaskId,x.prompt,x.createdAt,x.updatedAt,x.error]);return objectRow(one("SELECT * FROM session_message_queue WHERE id=?",[x.id]));}
   if(op==="update_session_message"){if(run("UPDATE session_message_queue SET prompt=?,updated_at=? WHERE id=? AND status='queued'",[p.prompt,p.updatedAt,p.id]).changes!==1)return null;return objectRow(one("SELECT * FROM session_message_queue WHERE id=?",[p.id]));}
   if(op==="list_session_messages")return all("SELECT * FROM session_message_queue WHERE provider=? AND thread_id=? AND status IN ('queued','dispatching','delivery-uncertain','failed') ORDER BY created_at,id",[p.provider,p.threadId]).map(row=>objectRow(row));
@@ -512,7 +521,7 @@ function handle(op:string,p:Row):any{
   if(op==="get_idempotency"){const row=one("SELECT state,response_json,owner_token FROM idempotency WHERE key=? ORDER BY updated_at DESC LIMIT 1",[p.key]);return row?{state:row.state,response:row.response_json?json(row.response_json,null):null,ownerToken:row.owner_token}:null;}
   if(op==="finish_idempotency")return run("UPDATE idempotency SET state=?,response_json=?,updated_at=? WHERE key=? AND action=? AND (owner_token=? OR (owner_token IS NULL AND ? IS NULL))",[p.state,stringify(p.response,null),p.now,p.key,p.action,p.ownerToken,p.ownerToken]).changes===1;
   if(op==="append_audit"){run("INSERT INTO audit_log(created_at,actor,action,provider,task_id,project_id,outcome,detail,host_id,workspace_id) VALUES(?,?,?,?,?,?,?,?,?,?)",[p.createdAt,p.actor,p.action,p.provider,p.taskId,p.projectId,p.outcome,p.detail,p.hostId,p.workspaceId]);return true;}
-  if(op==="proven_task_ids")return all("SELECT DISTINCT task_id FROM audit_log WHERE outcome='success' AND action IN ('create','message','fork','codex-message','codex-fork') AND task_id IS NOT NULL").map(row=>row.task_id);
+  if(op==="proven_task_ids"){const ids=Array.isArray(p.ids);return all("SELECT DISTINCT task_id FROM audit_log WHERE outcome='success' AND action IN ('create','message','fork','codex-message','codex-fork') AND task_id IS NOT NULL"+(ids?" AND task_id IN (SELECT value FROM json_each(?))":""),ids?[stringify(p.ids)]:[]).map(row=>row.task_id);}
   if(op==="upsert_codex_thread")return upsertThread(p.thread);
   if(op==="apply_task_thread_settings")return transaction(()=>({tasks:(p.tasks??[]).map(writeTask),thread:upsertThread(p.thread)}));
   if(op==="get_codex_thread")return threadRow(one("SELECT * FROM codex_threads WHERE thread_id=?",[p.threadId]));
@@ -542,7 +551,7 @@ function handle(op:string,p:Row):any{
   if(op==="reconcile_proton_upload_operations")return run("UPDATE proton_upload_operations SET status='delivery-uncertain',stage='delivery-uncertain',safe_error_code='SERVER_RESTARTED',interrupted=1,updated_at=?,finished_at=? WHERE status IN ('running','verifying')",[p.now,p.now]).changes;
   if(op==="put_system_setting"){run("INSERT INTO system_settings(setting_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(setting_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",[p.key,stringify(p.value),p.updatedAt]);return true;}
   if(op==="put_system_setting_if_updated")return transaction(()=>{const row=one("SELECT value_json,updated_at FROM system_settings WHERE setting_key=?",[p.key]),current=row?{value:json(row.value_json),updatedAt:row.updated_at}:null;if((row?.updated_at??null)!==(p.expectedUpdatedAt??null))return{updated:false,current};run("INSERT INTO system_settings(setting_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(setting_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",[p.key,stringify(p.value),p.updatedAt]);return{updated:true,current:{value:p.value,updatedAt:p.updatedAt}};});
-  if(op==="get_system_setting"){const row=one("SELECT value_json,updated_at FROM system_settings WHERE setting_key=?",[p.key]);return row?{value:json(row.value_json),updatedAt:row.updated_at}:null;}
+  if(op==="get_system_setting"){const row=one("SELECT value_json,updated_at FROM system_settings WHERE setting_key=?",[p.key]);if(row&&p.knownUpdatedAt===row.updated_at)return{unchanged:true};return row?{value:json(row.value_json),updatedAt:row.updated_at}:null;}
   if(op==="update_application_update_attempt"){/* handled by the shared branch below */}
   if(op==="create_application_update_attempt"||op==="update_application_update_attempt"){
     const x=p.attempt,columns=["id","state","source_version","target_version","manifest_sha256","install_method","platform","architecture","snapshot_id","request_path","rollback_performed","error","created_at","updated_at","completed_at"],mapping:Record<string,string>={source_version:"sourceVersion",target_version:"targetVersion",manifest_sha256:"manifestSha256",install_method:"installMethod",snapshot_id:"snapshotId",request_path:"requestPath",rollback_performed:"rollbackPerformed",created_at:"createdAt",updated_at:"updatedAt",completed_at:"completedAt"},values=columns.map(column=>column==="rollback_performed"?(x.rollbackPerformed?1:0):x[mapping[column]??column]);

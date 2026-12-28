@@ -214,14 +214,14 @@ export class CodexProvider implements AgentProvider {
 
   private async refreshTaskList(stored:DeckTask[]) {
     const tasks = new Map(stored.map((task) => [task.id, task]));
-    const proven=new Set(await this.db.provenTaskIds().catch(()=>[]));
     for (const project of this.config.projects.filter((item) => item.enabled)) {
       const result = await this.cx(["ls", project.realPath, "--json"], project.realPath).catch(()=>null);
       if(!result)continue;
       if (result.exitCode !== 0) continue;
       const payload = JSON.parse(result.stdout);
       const listed=payload.result??[];
-      const missingIds=listed.map((item:{jobId:string})=>`codex:${item.jobId}`).filter((id:string)=>!tasks.has(id));
+      const listedIds:string[]=listed.map((item:{jobId:string})=>`codex:${item.jobId}`),missingIds=listedIds.filter(id=>!tasks.has(id));
+      const proven=new Set(listedIds.length?await this.db.provenTaskIds(listedIds).catch(()=>[]):[]);
       const knownRows=missingIds.length?await this.db.listProviderTaskRefreshRows?.(this.id,missingIds).catch(()=>[]):[];
       const known=new Map((knownRows??[]).map(task=>[task.id,task]));
       for (const item of listed) {

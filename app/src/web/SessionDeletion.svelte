@@ -66,7 +66,7 @@
     <div class="modal session-delete" role="alertdialog" aria-modal="true" aria-labelledby="session-delete-title" aria-describedby="session-delete-body" aria-busy={busy}>
       <h2 id="session-delete-title">{$t(running ? "session.deleteRunningAsk" : "session.deleteAsk")}</h2>
       <p class="session-delete-name">{target.title || $t("session.untitled")}</p>
-      <p id="session-delete-body">{$t("session.deleteKeepsFiles")}{#if !deviceOnline(target.executionHostId)}{" "}{$t("session.deleteDeviceAway", { device: deviceName(target.executionHostId) })}{/if}</p>
+      <p id="session-delete-body">{$t("session.deleteKeepsFiles")}{#if target.moved}{" "}{$t("session.deleteMovedOrigin")}{/if}{#if !deviceOnline(target.executionHostId)}{" "}{$t("session.deleteDeviceAway", { device: deviceName(target.executionHostId) })}{/if}</p>
       {#if failure}<p class="session-delete-error" role="alert">{failure}</p>{/if}
       <div class="session-delete-actions">
         <button type="button" class="ui-btn" onclick={close} disabled={busy}>{$t("common.cancel")}</button>

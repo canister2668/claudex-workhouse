@@ -19,12 +19,13 @@
   import DeviceChip from "./DeviceChip.svelte";
   import DeviceStatusSection from "./settings/DeviceStatusSection.svelte";
   import PcFoldersSection from "./settings/PcFoldersSection.svelte";
+  import PcProjectsSection from "./settings/PcProjectsSection.svelte";
   import DeviceRunDialog from "./DeviceRunDialog.svelte";
   import WaitingRuns from "./WaitingRuns.svelte";
   import RunOnPcField from "./RunOnPcField.svelte";
   import PcFolderChooser from "./PcFolderChooser.svelte";
   import Switch from "./ui/Switch.svelte";
-  import { noteRun, runOnPc, runOnPcReason, startRunOnPc, stopRunOnPc, viewSession, withEarlier, type DeviceRunView, type EarlierView } from "./run-on-pc";
+  import { noteRun, readRunOnPc, runOnPc, runOnPcReason, setAlwaysOnPc, startRunOnPc, stopRunOnPc, viewSession, withEarlier, type DeviceRunView, type EarlierView } from "./run-on-pc";
   import { startLiveUpdates, stopLiveUpdates, watchLive, type LiveNotice, type LiveWatch } from "./live-updates";
   import { followBuilds, noticeBuildCommand, stopBuilds } from "./builds";
   import { pollingPaused, startPolling, type Poller } from "./polling";
@@ -134,7 +135,7 @@
   import WorkspaceChips from "./WorkspaceChips.svelte";
   import { collectChangedFiles, readSessionPanelOpen, sessionPanelAvailable, SESSION_PANEL_ROW_LIMIT, writeSessionPanelOpen, type ChangedFileEntry } from "./session-panel";
   import { ALL_WORKSPACES, groupPanelItems, isFresh, markAllSeen, markSeen, previewRows, readPanelPrefs, savePanelPrefs, workspaceChips, type PanelMode } from "./panel-groups";
-  import { CheckCheck, Pin } from "@lucide/svelte";
+  import { CheckCheck, Monitor, Pin } from "@lucide/svelte";
   import { ChevronRight, FolderGit2, Server, Star, TriangleAlert } from "@lucide/svelte";
   import Button from "./ui/Button.svelte";
   import ModelPicker from "./ModelPicker.svelte";
@@ -969,6 +970,7 @@
   }
   onDestroy(onDraftDelivered((key,text)=>{
     if(key===followupDraftKey)followup=withoutSentText(followup,text);
+    if(key==="home"){homePrompt=withoutSentText(homePrompt,text);return;}
     if(key!=="create")return;
     createPrompt=withoutSentText(createPrompt,text);
     // A task started from the home input went through the same form.
@@ -1296,13 +1298,22 @@
   $: createSelectedWorkspace=workspaces.find(item=>item.id===createWorkspace)??null;
   $: createLocationBlocked=locationBlock(createSelectedWorkspace,hosts);
   // Offered on the server's folder; a folder on the PC already runs there.
-  let createOnPc=false,createPcFolder="",createPcReady=false;
-  $: createPcUndecided=createOnPc&&createOnPcOffered&&!createPcReady;
+  // A choice counts for its workspace; without one the workspace decides.
+  let createPcChoice:Record<string,boolean>={},createPcFolder="",createPcPicked=false,createPcFresh:string|null=null,createPcStays=false,createPcAsked:string|null=null,createAlwaysSaving=false;
+  $: alwaysOnPc=$runOnPc?.always??[];
+  $: homeOnPc=alwaysOnPc.includes(homeWorkspaceId)&&!runOnPcReason($runOnPc,homeAgent);
   $: createOnPcOffered=createKind==="single"&&Boolean($runOnPc?.device)&&createSelectedWorkspace?.hostId==="local";
   $: createOnPcReason=createOnPcOffered?runOnPcReason($runOnPc,createProvider):null;
-  $: if(createOnPcReason||!createOnPcOffered)createOnPc=false;
+  $: createOnPc=createOnPcOffered&&!createOnPcReason&&(createPcChoice[createWorkspace]??alwaysOnPc.includes(createWorkspace));
+  $: createPcGoes=createOnPc&&!createPcStays;
+  async function saveAlwaysOnPc(always:boolean){
+    if(createAlwaysSaving)return;createAlwaysSaving=true;createError="";const id=createWorkspace;
+    // Turning it off changes the later sessions; this one still goes where the switch says.
+    try{await setAlwaysOnPc(api,id,always);createPcChoice={...createPcChoice,[id]:true};}
+    catch(e){createError=e instanceof Error?e.message:String(e);}finally{createAlwaysSaving=false;}
+  }
   $: createPlace=createSelectedWorkspace;
-  $: createTarget=createPlace?`${createOnPc?$runOnPc?.device?.name??"PC":hosts.find(item=>item.id===createPlace?.hostId)?.displayName??createPlace.hostId} · ${createPlace.displayName||projectName(createPlace.projectId)}${createOnPc&&createPcFolder?` - ${createPcFolder}`:""}`:"";
+  $: createTarget=createPlace?`${createPcGoes?$runOnPc?.device?.name??"PC":hosts.find(item=>item.id===createPlace?.hostId)?.displayName??createPlace.hostId} · ${createPlace.displayName||projectName(createPlace.projectId)}${createPcGoes&&createPcFolder?` - ${createPcFolder}`:""}`:"";
   $: createPriorityAvailable=tracked(createProvider,createModel,createClaudeModel,catalog)?createHasPriority():false;
   $: createPickerEfforts=tracked(createModel,catalog,claudeEfforts,globalModelSettings)?createEffortsFor(createProvider):[];
   // The branch is whatever the workspace is on: the create payload has no
@@ -1484,6 +1495,7 @@
   $: saveDraft("create",createPrompt);
   let createDraftChecking=Boolean(createPrompt);
   if(createPrompt)void draftAlreadySent("create").then(sent=>{if(sent)refreshVisibleTaskLists();}).finally(()=>{createDraftChecking=false;});
+  if(homePrompt)void draftAlreadySent("home").then(sent=>{if(sent)refreshVisibleTaskLists();});
   $: homeAgent=homeProvider&&providerConnected(providerConnections,homeProvider)?homeProvider:fallbackProvider(globalDefaultProvider,providerConnections);
   $: homeWorkspaceId=workspaces.some(item=>item.id===homeWorkspace)?homeWorkspace:(newestSessionWorkspace(tasks,workspaces)||workspaces[0]?.id||"");
   $: homeModelLabel=(()=>{
@@ -1500,18 +1512,42 @@
   async function openCreateFromHome(start:boolean){
     if(homeStarting||createOpening)return;
     const text=homePrompt.trim(),workspace=workspaces.find(item=>item.id===homeWorkspaceId),agent=homeAgent;
+    const existingDraft=createPrompt;
+    if(!start&&text&&existingDraft.trim()&&existingDraft.trim()!==text&&!confirm($t("home.replaceCreateDraft")))return;
     homeStarting=start;
     try{
-      if(text)createPrompt=homePrompt;
       if(workspace)setCreateLocation(workspace);
       const revision=createLocationRevision;
       await openCreate();
-      chooseCreateKind("single");createProvider=fallbackProvider(agent,providerConnections);
+      chooseCreateKind("single");
+      const availability=liveProviderAvailability();
+      const agentConnected=providerConnected(availability,agent);
       if(workspace&&revision===createLocationRevision)setCreateLocation(workspace);
+      if(!start){
+        createProvider=fallbackProvider(agent,availability);
+        if(text){createPrompt=homePrompt;createAttachments=[];homePrompt="";}
+        return;
+      }
+      if(!text)return;
+      if(!agentConnected){
+        createOpen=false;
+        error=$t("home.providerDisconnected",{provider:providerDisplayName(agent)});
+        return;
+      }
+      createProvider=agent;
       await tick();
-      if(!start||!text||createPermissionFor(createProvider)===":danger-full-access"&&!dangerConfirmed||isConnectionAuthProvider(createProvider)&&attemptIn(authAttempts,createProvider)){if(text)homePrompt="";return;}
-      await createTask();
-      if(!createOpen||createError)homePrompt="";
+      if(createPermissionFor(createProvider)===":danger-full-access"&&!dangerConfirmed||isConnectionAuthProvider(createProvider)&&attemptIn(authAttempts,createProvider)||Boolean(createLocationBlocked)||createConnectionBlocked){
+        if(!existingDraft.trim()||existingDraft.trim()===text||confirm($t("home.replaceCreateDraft"))){
+          createPrompt=homePrompt;createAttachments=[];homePrompt="";
+        }else{
+          createOpen=false;
+        }
+        return;
+      }
+      const started=await createTask({prompt:homePrompt,attachments:[],draftKey:"home"});
+      if(started){homePrompt="";}
+      else if(!existingDraft.trim()||existingDraft.trim()===text||createPcAsked===homePrompt&&confirm($t("home.replaceCreateDraft"))){createPrompt=homePrompt;createAttachments=[];homePrompt="";}
+      else{createOpen=false;error=createError||error;createError="";}
     }finally{homeStarting=false;}
   }
   function homePromptKey(event:KeyboardEvent){if(event.key==="Enter"&&(event.metaKey||event.ctrlKey)&&!event.isComposing){event.preventDefault();void openCreateFromHome(true);}}
@@ -1575,12 +1611,13 @@
   // The session menu works the same from the open session and from any list row.
   let sessionDeletion:ReturnType<typeof SessionDeletion>|null=null,rowMenu:ReturnType<typeof Menu>|null=null;
   let rowMenuEntry:BrowserListItem|null=null,rowMenuTarget:SessionMenuTarget|null=null;
-  const taskMenuTarget=(task:Task):SessionMenuTarget=>({provider:task.provider,taskId:task.id,threadId:task.threadId??null,title:task.title,status:task.status,executionHostId:task.executionHostId??null,workspaceId:task.workspaceId??null});
+  const sessionHasMoved=(target:Pick<SessionMenuTarget,"provider"|"taskId"|"threadId">)=>tasks.some(item=>sameSession({provider:item.provider,taskId:item.id,threadId:item.threadId},target)&&Boolean(item.metadata?.movedFrom));
+  const taskMenuTarget=(task:Task):SessionMenuTarget=>({provider:task.provider,taskId:task.id,threadId:task.threadId??null,title:task.title,status:task.status,executionHostId:task.executionHostId??null,workspaceId:task.workspaceId??null,moved:Boolean(task.metadata?.movedFrom)||sessionHasMoved({provider:task.provider,taskId:task.id,threadId:task.threadId??null})});
   const localCodexSession=(task:Task)=>task.provider==="codex"&&Boolean(task.threadId)&&(!task.executionHostId||task.executionHostId==="local");
   function openRowMenu(entry:BrowserListItem,point:MenuPoint){rowMenuEntry=entry;rowMenuTarget=entry.kind==="task"?taskMenuTarget(entry.task):null;rowMenu?.openAt(point);}
   function openCodexRowMenu(target:SessionMenuTarget,point:MenuPoint){
     const task=tasks.find(item=>sameSession({provider:item.provider,taskId:item.id,threadId:item.threadId},target));
-    rowMenuEntry=task?{kind:"task",id:task.id,updatedAt:task.updatedAt,task:latestThreadMember(tasks,task)} as BrowserListItem:null;rowMenuTarget=target;rowMenu?.openAt(point);
+    rowMenuEntry=task?{kind:"task",id:task.id,updatedAt:task.updatedAt,task:latestThreadMember(tasks,task)} as BrowserListItem:null;rowMenuTarget={...target,moved:Boolean(target.moved)||sessionHasMoved(target)};rowMenu?.openAt(point);
   }
   // Fork, handoff and review belong to an open session, so its row opens it first.
   async function rowMenuAction(kind:"fork"|"handoff"|"assist"|"board"){
@@ -2381,14 +2418,14 @@
   function updateAvatarTaskStatus(provider:ProviderId,taskId:string,status:"completed"|"failed"|"stopped"){
     taskState.patchStatus(provider,taskId,status);
   }
-  function currentCreatePayload(){
+  function currentCreatePayload(promptText=createPrompt,attachments=createAttachments){
     const workMode=createWorkModeFor(createProvider);
     const automationLevel=createAutomationFor(createProvider);
     const compatibleModel=compatibleCreateProvider(createProvider)?compatibleCreateModel():null;
-    return{provider:createProvider,projectId:createProject,executionHostId:createHost,workspaceId:createWorkspace||undefined,prompt:withAttachments(createPrompt,createAttachments),workMode,automationLevel,...(createProvider==="claude"&&createClaudeTier==="priority"&&claudeFastModeModel(createClaudeModel)?{serviceTier:"priority"}:{}),...(createProvider==="antigravity"?{googleSearchMode:createGoogleSearchMode}:{}),...(createProvider==="codex"?{model:createModel,reasoningEffort:createEffort,serviceTier:createTier,permissionProfile:createPermission,dangerConfirmation:dangerConfirmed,fullAccessAcknowledged:dangerConfirmed,acknowledgementVersion:dangerConfirmed?1:undefined}:{permissionProfile:createPermissionFor(createProvider),model:createProvider==="claude"?(createClaudeModel==="default"?null:createClaudeModel):compatibleModel,reasoningEffort:createProvider==="claude"?(createClaudeEffort==="default"?null:createClaudeEffort):(createCompatibleEfforts[createProvider as CompatibleExecutionProvider]==="default"?null:createCompatibleEfforts[createProvider as CompatibleExecutionProvider]),dangerConfirmation:dangerConfirmed,fullAccessAcknowledged:dangerConfirmed,acknowledgementVersion:dangerConfirmed?1:undefined})};
+    return{provider:createProvider,projectId:createProject,executionHostId:createHost,workspaceId:createWorkspace||undefined,prompt:withAttachments(promptText,attachments),workMode,automationLevel,...(createProvider==="claude"&&createClaudeTier==="priority"&&claudeFastModeModel(createClaudeModel)?{serviceTier:"priority"}:{}),...(createProvider==="antigravity"?{googleSearchMode:createGoogleSearchMode}:{}),...(createProvider==="codex"?{model:createModel,reasoningEffort:createEffort,serviceTier:createTier,permissionProfile:createPermission,dangerConfirmation:dangerConfirmed,fullAccessAcknowledged:dangerConfirmed,acknowledgementVersion:dangerConfirmed?1:undefined}:{permissionProfile:createPermissionFor(createProvider),model:createProvider==="claude"?(createClaudeModel==="default"?null:createClaudeModel):compatibleModel,reasoningEffort:createProvider==="claude"?(createClaudeEffort==="default"?null:createClaudeEffort):(createCompatibleEfforts[createProvider as CompatibleExecutionProvider]==="default"?null:createCompatibleEfforts[createProvider as CompatibleExecutionProvider]),dangerConfirmation:dangerConfirmed,fullAccessAcknowledged:dangerConfirmed,acknowledgementVersion:dangerConfirmed?1:undefined})};
   }
   // The sent text already left the prompt; anything typed meanwhile stays a draft.
-  function finishCreateForm(files:Attachment[]){createOpen=false;createAttachments=createAttachments.filter(file=>!files.includes(file));vscodeContext=null;}
+  function finishCreateForm(files:Attachment[]){createOpen=false;createPcAsked=null;createPcPicked=false;createPcFresh=null;if(alwaysOnPc.includes(createWorkspace)){const{[createWorkspace]:_,...others}=createPcChoice;createPcChoice=others;}createAttachments=createAttachments.filter(file=>!files.includes(file));vscodeContext=null;}
   // Recomputed from raw state rather than the reactive snapshot so a keyboard or
   // programmatic caller cannot slip through on a stale derivation.
   function liveProviderAvailability(){return providerAvailability<ProviderId>(conversationProviders,providerAccounts,providerAccountsLoaded);}
@@ -2441,39 +2478,50 @@
     try{const data=await api(`/api/quota-reservations/${item.id}/retry`,{method:"POST",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({confirm:true})});quotaReservations=quotaReservations.map(row=>row.id===item.id?data.reservation:row);}
     catch(e){error=e instanceof Error?e.message:String(e);}finally{reservationBusy=null;}
   }
-  async function createTask() {
-    if(!createPrompt.trim()||!createWorkspace||createOpening||sending||createDraftChecking||createConnectionBlocked)return;
-    if(createKind!=="single")return createCollaboration();
-    if(createPcUndecided){createError=$t("runOnPc.folderFirst");return;}
-    if(blockCreateOnConnection()||blockCreateOnLocation())return;
+  async function createTask(overrides?:{prompt:string;attachments:Attachment[];draftKey:"home"|"create"}) {
+    const prompt=overrides?overrides.prompt:createPrompt,files=overrides?overrides.attachments:createAttachments,draftKey=overrides?overrides.draftKey:"create";
+    if(!prompt.trim()||!createWorkspace||createOpening||sending||(!overrides&&createDraftChecking)||createConnectionBlocked)return false;
+    if(!overrides&&createKind!=="single"){await createCollaboration();return !createOpen;}
+    if(blockCreateOnConnection()||blockCreateOnLocation())return false;
     sending=true;createError="";
-    let sendKey="";const prompt=createPrompt,files=createAttachments;
+    let sendKey="";
     try {
-      const payload=currentCreatePayload();
+      if(!$runOnPc&&createSelectedWorkspace?.hostId==="local"){await readRunOnPc(api).catch(()=>{});await tick();}
+      // Only what the owner chose is sent as a folder. Otherwise the server finds it in the very text it gets, or asks.
+      let toPc=createOnPc;const chosen=!overrides&&createPcPicked;
+      const payload=currentCreatePayload(prompt,files);
       const automationLevel=createAutomationFor(createProvider);
-      const submit=()=>{sendKey=uuid();markDraftSending("create",prompt,sendKey);return api(createOnPc?"/api/run-on-pc/tasks":"/api/tasks",{method:"POST",headers:{"Idempotency-Key":sendKey},body:JSON.stringify(createOnPc?{...payload,folder:createPcFolder}:payload)});};
+      const submit=()=>{sendKey=uuid();markDraftSending(draftKey,prompt,sendKey);return api(toPc?"/api/run-on-pc/tasks":"/api/tasks",{method:"POST",headers:{"Idempotency-Key":sendKey},body:JSON.stringify(!toPc?payload:chosen?{...payload,folder:createPcFolder,folderPicked:true,...(createPcFresh?{fresh:createPcFresh}:{})}:{...payload,auto:true})});};
       let data:any;
-      try{data=await submit();}
+      const send=async()=>{
+        try{return await submit();}
+        catch(cause){
+          if(!toPc||(cause as any)?.code!=="RUN_ON_PC_STAYS")throw cause;
+          draftSendFailed(draftKey,sendKey,cause);toPc=false;const started=await submit();taskSettingsNotice=$t("runOnPc.staysNote");return started;
+        }
+      };
+      try{data=await send();}
       catch(cause){
         const recoverable=(cause as any)?.code==="AUTOMATIC_EXECUTION_BLOCKED"&&createProvider==="codex"&&createHost==="local"&&automationLevel==="auto";
         if(!recoverable)throw cause;
         const accepted=confirm($t("host.trustedAutoTaskConfirm"));
-        if(!accepted){createError=$t("host.trustedAutoTaskRequired");return;}
+        if(!accepted){createError=$t("host.trustedAutoTaskRequired");return false;}
         await api("/api/hosts/local/trusted-auto",{method:"PUT",headers:{"Idempotency-Key":uuid()},body:JSON.stringify({enabled:true,provider:"codex",confirmNoSandbox:true,version:1})});
         data=await submit();
       }
-      settleDraftSending("create",sendKey,true);
+      settleDraftSending(draftKey,sendKey,true);
       // A new task starts its own spool at sequence 1. Carrying the previously
       // viewed task's high-water mark makes the SSE subscription ask for
       // `after=<old sequence>` and makes canApplyLiveSnapshot reject the first
       // snapshots, so the new session rendered nothing until a reload reset it.
       if(createSelectedWorkspace)rememberWorkspace(createSelectedWorkspace);
-      if(data.run){noteRun(data.run);finishCreateForm(files);return;}
+      if(data.run){noteRun(data.run);finishCreateForm(files);return true;}
       stopLive();discardLive();lastLiveSequence=0;liveIds.clear();taskState.upsert(data.task);selected=data.task;overviewOpen=false;events=[];finishCreateForm(files);
       if(rememberLast)try{localStorage.setItem("deck-create-prefs",JSON.stringify({provider:createProvider,claudeModel:createClaudeModel,claudeEffort:createClaudeEffort,claudePermission:createClaudePermission,claudeWorkMode:createClaudeWorkMode,claudeAutomation:createClaudeAutomation,codexModel:createModel,codexEffort:createEffort,codexTier:createTier,codexPermission:createPermission,codexWorkMode:createCodexWorkMode,codexAutomation:createCodexAutomation,grokModel:createGrokModel,deepseekModel:createDeepseekModel,ollamaModel:createOllamaModel,antigravityModel:createAntigravityModel,...Object.fromEntries(compatibleProviders.flatMap(provider=>[[`${provider}Effort`,createCompatibleEfforts[provider]],[`${provider}WorkMode`,createCompatibleWorkModes[provider]],[`${provider}Automation`,createCompatibleAutomation[provider]],[`${provider}Permission`,permissionForAutomation(provider,createCompatibleAutomation[provider])]]))}));}catch{}
       startLive();
       await loadThreadEvents(data.task,true,true);
-    } catch(e) { createError=e instanceof Error?e.message:String(e);draftSendFailed("create",sendKey,e); }
+      return true;
+    } catch(e) { if((e as any)?.code==="RUN_ON_PC_ASK")createPcAsked=prompt;createError=e instanceof Error?e.message:String(e);draftSendFailed(draftKey,sendKey,e);return false; }
     finally { sending=false; }
   }
   async function createCollaboration(){
@@ -2576,8 +2624,8 @@
       if(mode==="branch"){taskState.upsert(data.task);await openTask(data.task);return true;}
       flushLive();stopLive();discardLive();
       const next={...data.task,metadata:{...current.metadata,...data.task.metadata}};taskState.upsert(next);selected=next;
-      events=[...eventsBeforeInput(events,anchor,current.provider),{type:"message",content:prompt,timestamp:next.createdAt,taskId:next.id,metadata:{role:"user",section:"request"}} as AgentEvent];
-      lastLiveSequence=0;liveIds.clear();startLive();
+      events=[...eventsBeforeInput(events,anchor,current.provider,current.executionHostId),{type:"message",content:prompt,timestamp:turnStartedAt(next),taskId:next.id,metadata:{role:"user",section:"request",...(next.metadata?.turnStartedAt?{remoteTurn:next.metadata.turnStartedAt}:{})}} as AgentEvent];
+      lastLiveSequence=next.id===current.id?turnCursor(next):0;liveIds.clear();startLive();
       return true;
     }catch(e){
       error=e instanceof Error?e.message:String(e);
@@ -2586,7 +2634,7 @@
   }
   // Reads repeat by themselves; the connection indicator already covers them.
   $: if(error&&isReadFailureMessage(error))error="";
-  $: inputEditAvailable=Boolean(selected&&(selected.provider==="codex"||selected.provider==="claude")&&selected.owned&&selected.ownership!=="external"&&selected.threadId&&(selected.executionHostId??"local")==="local");
+  $: inputEditAvailable=Boolean(selected&&(selected.provider==="codex"||selected.provider==="claude")&&selected.owned&&selected.ownership!=="external"&&selected.threadId&&((selected.executionHostId??"local")==="local"||hosts.find(host=>host.id===selected?.executionHostId)?.capabilities?.commands?.includes?.("provider.session.rewind")));
   async function sendFollowup(){
     if(!selected||sessionLocked()||followupChecking===followupDraftKey||(!followup.trim()&&!msgAttachments.length))return;
     if(!active.has(selected.status))return action("message");
@@ -2935,7 +2983,7 @@
           <div class="home-ask-box">
             <textarea bind:value={homePrompt} rows="2" maxlength="20000" placeholder={$t("home.askPlaceholder")} aria-label={$t("home.askTitle")} disabled={providerConnectionPhase==="none"||homeStarting} onkeydown={homePromptKey}></textarea>
             <div class="home-ask-bar">
-              {#if workspaces.length}<label class="home-ask-workspace"><FolderGit2 size={15}/><select value={homeWorkspaceId} aria-label={$t("home.askWorkspace")} onchange={(event)=>homeWorkspace=event.currentTarget.value}>{#each workspaces as workspace (workspace.id)}<option value={workspace.id}>{workspace.displayName}</option>{/each}</select></label>{/if}
+              {#if workspaces.length}<label class="home-ask-workspace" title={homeOnPc?$t("runOnPc.homeAlways"):undefined}>{#if homeOnPc}<Monitor size={15}/>{:else}<FolderGit2 size={15}/>{/if}<select value={homeWorkspaceId} aria-label={$t("home.askWorkspace")} onchange={(event)=>homeWorkspace=event.currentTarget.value}>{#each workspaces as workspace (workspace.id)}<option value={workspace.id}>{workspace.displayName}</option>{/each}</select>{#if homeOnPc}<small>{$t("runOnPc.homeMark")}</small>{/if}</label>{/if}
               <button type="button" class="home-ask-model" title={$t("home.askOptions")} aria-label={`${homeModelLabel}, ${$t("home.askOptions")}`} disabled={homeStarting} onclick={()=>void openCreateFromHome(false)}>{homeModelLabel}<ChevronDown size={14}/></button>
               <button type="button" class="home-ask-start" disabled={!homePrompt.trim()||!homeWorkspaceId||homeStarting||providerConnectionPhase!=="ready"} onclick={()=>void openCreateFromHome(true)}>{#if homeStarting}<LoaderCircle class="spin" size={16}/>{/if}{$t("create.start")}</button>
             </div>
@@ -3405,7 +3453,7 @@
       <BuildBar taskId={selected.id}/>
       {#if canContinue()&&selected.owned}
         {@const detailTask=selected}
-        <ComposerNote draftKey={followupDraftKey} workspaceId={selected.workspaceId} checking={followupChecking===followupDraftKey} busyElsewhere={sending} hasDraft={Boolean(followup.trim()||msgAttachments.length)}/>
+        <ComposerNote {api} draftKey={followupDraftKey} workspaceId={selected.workspaceId} checking={followupChecking===followupDraftKey} busyElsewhere={sending} hasDraft={Boolean(followup.trim()||msgAttachments.length)}/>
         <SharedComposer id="task-followup" agent={selected.provider} agentStatus={selected.status} inert={bottomChromeHidden}
           model={compactModelLabel(selected.requestedModel,composerModelCatalog,$t("common.default"),selected.effectiveModel??selected.metadata?.model)}
           effort={selected.requestedReasoningEffort?effortLabel(selected.requestedReasoningEffort):$t("common.default")}
@@ -3623,6 +3671,7 @@
         <GeneralDisplayPage {theme} {palette} {skin} {sessionTextSize} {conversationTextSize} {applyTheme} {applyPalette} {applySkin} {applySessionTextSize} {applyConversationTextSize} {paletteSwatches} {localeSaving} {localeNotice} {chooseLocale} avatarDisplay={characterSettings.avatarDisplay} {updateAvatarDisplay} bind:showAvatars bind:showSpeech bind:avatarAutoCollapse bind:avatarCollapseDelayMs {avatarTrayShape} {changeAvatarTrayShape} bind:scrollAutoSwitch bind:immersiveScroll bind:enterToSend bind:rememberLast bind:hideLocalPaths/>
         <DeviceStatusSection {api} {hosts}/>
         <PcFoldersSection {api} onworkspace={async()=>applyWorkspaceCatalog(await loadWorkspaceCatalog())}/>
+        <PcProjectsSection {api} workspaces={workspaces}/>
       {:else if globalTab==="notifications"}
         <NotificationsPage {notifications} bind:pushPreferences {pushState} bind:vibration {handleCompletionNotificationsChange} {disableAllPush}/>
       {:else if globalTab==="policy"}
@@ -3864,7 +3913,7 @@
               <label class="create-settings-field" class:danger={createAutomationNow==="full"}><span>{$t("automation.level")}</span><span class="ui-select ui-select-sm"><select id="create-automation" aria-label={$t("automation.level")} value={createAutomationNow} onchange={(event)=>chooseCreateAutomation(createProvider,(event.currentTarget as HTMLSelectElement).value as AutomationLevel)}>{#each AUTOMATION_ORDER as level}<option value={level} disabled={createProvider==="claude"&&level==="confirm"}>{automationLabel(level)}</option>{/each}</select><ChevronDown class="ui-select-chevron" size={14}/></span></label>
             {/if}
           </div>
-          {#if createOnPcOffered}<div class="create-on-pc"><span><strong>{$t("runOnPc.title")}</strong><small>{createOnPcReason?$t(`runOnPc.reason.${createOnPcReason}`):$t("runOnPc.createBody")}</small></span><Switch bind:checked={createOnPc} disabled={Boolean(createOnPcReason)||createOpening||sending} label={$t("runOnPc.title")}/></div>{#if createOnPc}<PcFolderChooser {api} workspaceId={createWorkspace} bind:folder={createPcFolder} bind:ready={createPcReady} prompt={createPrompt} disabled={sending}/>{/if}{/if}
+          {#if createOnPcOffered}<div class="create-on-pc"><span><strong>{$t("runOnPc.title")}</strong><small>{createOnPcReason?$t(`runOnPc.reason.${createOnPcReason}`):$t("runOnPc.createBody")}</small></span><Switch checked={createOnPc} onchange={(on)=>createPcChoice={...createPcChoice,[createWorkspace]:on}} disabled={Boolean(createOnPcReason)||createOpening||sending} label={$t("runOnPc.title")}/></div>{#if createOnPc}<div class="create-on-pc"><span><small>{$t("runOnPc.always")}</small></span><Switch checked={alwaysOnPc.includes(createWorkspace)} onchange={(on)=>void saveAlwaysOnPc(on)} disabled={createAlwaysSaving||createOpening||sending} label={$t("runOnPc.always")}/></div><PcFolderChooser {api} workspaceId={createWorkspace} bind:folder={createPcFolder} bind:picked={createPcPicked} bind:fresh={createPcFresh} bind:stays={createPcStays} always={alwaysOnPc.includes(createWorkspace)} onanswer={createPcAsked!==null&&createPcAsked===createPrompt?async()=>{await tick();void createTask();}:undefined} canFresh prompt={createPrompt} disabled={sending}/>{/if}{/if}
           {#if createRestartFrom}<small class="create-restart-from">{$t("session.restartFrom",{place:createRestartFrom})}</small>{/if}
           <small class="composer-path">{createSelectedWorkspace?.canonicalPath??""}{#if createKind==="single"} · {automationDescription(createAutomationNow)}{/if}</small>
           {#if createKind==="single"&&createAutomationNow==="full"}{@render createDangerBand()}{/if}
@@ -4055,7 +4104,7 @@
         <small class="create-target" class:unset={createLocationBlocked} title={createTarget} aria-live="polite">{createTarget||$t("create.chooseWorkspace")}{createLocationBlocked==="offline"?` · ${$t("status.offline")}`:""}</small>
         <div class="create-footer-actions">
           {#if providerConnectionPhase!=="none"}<Button size="sm" variant="ghost" onclick={()=>{createOpen=false;vscodeContext=null;}}>{$t("common.cancel")}</Button>{/if}
-          <Button size="sm" variant="primary" title={$t("create.submitShortcut")} aria-keyshortcuts="Meta+Enter Control+Enter" onclick={()=>createTask()} disabled={!createPrompt.trim()||createPcUndecided||Boolean(createLocationBlocked)||createOpening||sending||createConnectionBlocked||(createKind==="single"&&isConnectionAuthProvider(createProvider)&&Boolean(attemptIn(authAttempts,createProvider)))||(createKind==="single"&&createPermissionFor(createProvider)===":danger-full-access"&&!dangerConfirmed)||((createKind==="parallel"||createKind==="review")&&reviewFullAutoSelected()&&!dangerConfirmed)||(createKind==="conversation"&&(!conversationUserNickname.trim()||debateUnlimited&&!debateUnlimitedConfirmed||compatibleProviders.some(provider=>conversationEnabled[provider]&&!conversationCompatibleModels[provider])))||(createProvider==="grok"&&!createGrokModel)||(createProvider==="ollama"&&!createOllamaModel)||(createProvider==="antigravity"&&!createAntigravityModel)}><Plus size={14}/>{sending?$t("task.creating"):createKind==="single"?$t("create.start"):createKind==="conversation"?$t("conversation.start"):$t("collaboration.startReview")}</Button>
+          <Button size="sm" variant="primary" title={$t("create.submitShortcut")} aria-keyshortcuts="Meta+Enter Control+Enter" onclick={()=>createTask()} disabled={!createPrompt.trim()||Boolean(createLocationBlocked)||createOpening||sending||createConnectionBlocked||(createKind==="single"&&isConnectionAuthProvider(createProvider)&&Boolean(attemptIn(authAttempts,createProvider)))||(createKind==="single"&&createPermissionFor(createProvider)===":danger-full-access"&&!dangerConfirmed)||((createKind==="parallel"||createKind==="review")&&reviewFullAutoSelected()&&!dangerConfirmed)||(createKind==="conversation"&&(!conversationUserNickname.trim()||debateUnlimited&&!debateUnlimitedConfirmed||compatibleProviders.some(provider=>conversationEnabled[provider]&&!conversationCompatibleModels[provider])))||(createProvider==="grok"&&!createGrokModel)||(createProvider==="ollama"&&!createOllamaModel)||(createProvider==="antigravity"&&!createAntigravityModel)}><Plus size={14}/>{sending?$t("task.creating"):createKind==="single"?$t("create.start"):createKind==="conversation"?$t("conversation.start"):$t("collaboration.startReview")}</Button>
         </div>
       </footer>
     </div>

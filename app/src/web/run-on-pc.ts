@@ -12,11 +12,11 @@ export type DeviceRunView={
   id:string;kind:"create"|"move";state:"running"|"asking"|"uncertain"|"done"|"stayed"|"cancelled";
   step:"waking"|"connecting"|"checking"|"copying"|"starting"|null;code:string|null;detail:string|null;files:string[];
   provider:string;title:string;from:{hostId:string;workspaceId:string};to:{hostId:string;workspaceId:string};sourceTaskId:string|null;threadId?:string|null;taskId:string|null;
-  copied:number;excluded:string[];truncated:boolean;linkId:string|null;progress:FolderProgress|null;createdAt:string;updatedAt:string;queued:boolean;prompt:string|null;
+  copied:number;excluded:string[];truncated:boolean;linkId:string|null;links?:string[];progress:FolderProgress|null;createdAt:string;updatedAt:string;queued:boolean;prompt:string|null;
 };
-export type RunOnPcView=RunOnPcStatus&{runs:DeviceRunView[]};
+export type RunOnPcView=RunOnPcStatus&{runs:DeviceRunView[];/** Workspaces whose new sessions go to the PC unless the owner says otherwise. */always?:string[]};
 export type TaskDevice={device:RunOnPcStatus["device"];reason:RunOnPcReason|"session"|null;here:boolean;onDevice:boolean;folder:string;workspaceId:string|null;movedTo:string|null};
-export type FolderPreview={files:number;bytes:number;held?:{files:number;bytes:number;names:string[]};secrets:{count:number;names:string[]};service:{count:number;names:string[]};unread?:{count:number;names:string[]};readBy?:{count:number;names:string[]};lastSyncedAt:string|null};
+export type FolderPreview={files:number;bytes:number;held?:{files:number;bytes:number;names:string[]};secrets:{count:number;names:string[]};service:{count:number;names:string[]};unread?:{count:number;names:string[]};readBy?:{count:number;names:string[]};lastSyncedAt:string|null;/** The folders this work changes, when they are not just the chosen one, and those it only reads. */together?:string[];reads?:string[]};
 
 const state=writable<RunOnPcView|null>(null);
 export const runOnPc=readonly(state);
@@ -34,6 +34,9 @@ export function startRunOnPc(api:Api){
   live=watchLive("runs",value=>{answers++;show(value);},()=>poller?.reschedule());
   poller=startPolling(async()=>{const before=answers,value=await api("/api/run-on-pc");if(before===answers)show(value);},()=>live?.covered()?null:busy?2_000:30_000);
 }
+/** For a start before the first answer came, so that it does not go to the wrong computer. */
+export async function readRunOnPc(api:Api){const before=answers,value=await api("/api/run-on-pc");if(before===answers)show(value);}
+export async function setAlwaysOnPc(api:Api,workspaceId:string,always:boolean){const value=await api(`/api/run-on-pc/always/${encodeURIComponent(workspaceId)}`,write("PUT",{always}));answers++;show(value);poller?.reschedule();}
 export function stopRunOnPc(){live?.stop();poller?.stop();live=null;poller=null;}
 type Followed={runs:string[];open:Record<string,string|null>};
 export const waits=(run:DeviceRunView)=>run.state==="asking"||run.state==="uncertain";
@@ -60,11 +63,15 @@ const write=(method:string,body:unknown):RequestInit=>({method,headers:{"Idempot
 export async function answerRun(api:Api,id:string,answer:"stay"|"retry"|"cancel"){const data=await api(`/api/run-on-pc/runs/${id}/answer`,write("POST",{answer}));noteRun(data.run);return data.run as DeviceRunView;}
 export const readTaskDevice=(api:Api,provider:string,taskId:string)=>api(`/api/tasks/${provider}/${encodeURIComponent(taskId)}/device`) as Promise<TaskDevice>;
 export const setTaskDevice=(api:Api,provider:string,taskId:string,onDevice:boolean,folder="")=>api(`/api/tasks/${provider}/${encodeURIComponent(taskId)}/device`,write("PUT",{onDevice,folder})) as Promise<TaskDevice>;
-export type FolderSuggestion={folder:string|null;candidates:Array<{folder:string;reason:"session"|"request"|"recent"}>};
+export type FolderSuggestion={folder:string|null;server?:boolean;project?:string;fresh?:{project:string;label:string};candidates:Array<{folder:string;reason:"session"|"used"|"project"|"request"|"recent"|"workspace"}>};
 /** Works out which folder a session or a request is about. A null folder means that the owner has to choose. */
 export const suggestFolder=(api:Api,workspaceId:string,prompt:string,task:{provider:string;taskId:string}|null)=>api("/api/run-on-pc/suggest",{method:"POST",body:JSON.stringify({workspaceId,prompt:prompt.slice(0,20_000),task})}) as Promise<FolderSuggestion>;
-export const previewFolder=(api:Api,workspaceId:string,folder:string)=>api("/api/run-on-pc/preview",{method:"POST",body:JSON.stringify({workspaceId,folder})}) as Promise<FolderPreview>;
-export async function folderAction(api:Api,linkId:string,action:"resolve"|"release"|"sync"|"undo"|"forget"|"whole",body:object={}){
+export const previewFolder=(api:Api,workspaceId:string,folder:string,prompt="")=>api("/api/run-on-pc/preview",{method:"POST",body:JSON.stringify({workspaceId,folder,...(prompt?{prompt:prompt.slice(0,20_000)}:{})})}) as Promise<FolderPreview>;
+export type PcProject={id:string;name:string;aliases:string[];folders:string[];reads:string[];copies:string[];ask:boolean;joins:boolean;fresh:{label:string;prefix:string;command:string}|null};
+export type PcProjectList={revision:number;projects:PcProject[];serverWords:string[]};
+export const readPcProjects=(api:Api,workspaceId:string)=>api(`/api/run-on-pc/projects/${encodeURIComponent(workspaceId)}`) as Promise<PcProjectList>;
+export const savePcProjects=(api:Api,workspaceId:string,value:PcProjectList)=>api(`/api/run-on-pc/projects/${encodeURIComponent(workspaceId)}`,write("PUT",value)) as Promise<PcProjectList>;
+export async function folderAction(api:Api,linkId:string,action:"resolve"|"release"|"sync"|"undo"|"forget"|"whole"|"seen",body:object={}){
   const data=await api(`/api/run-on-pc/folders/${linkId}/${action}`,write("POST",body));
   answers++;state.update(current=>current&&Array.isArray(data?.folders)?{...current,folders:data.folders}:current);poller?.reschedule();return data;
 }

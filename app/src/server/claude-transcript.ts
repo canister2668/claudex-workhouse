@@ -217,6 +217,37 @@ export function claudeRewindPoint(file:string,targetUuid:string):ClaudeRewindPoi
   return{sessionId:path.basename(file,path.extname(file)),targetUuid,resumeAt:transcriptParent(entry),prompt,timestamp:typeof entry.timestamp==="string"?entry.timestamp:null};
 }
 
+const promptText=(entry:any)=>{const content=entry?.message?.content;return typeof content==="string"?content:(Array.isArray(content)?content:[]).filter((part:any)=>part?.type==="text"&&typeof part.text==="string").map((part:any)=>part.text).join("\n");};
+// What a request looks like in the transcript: instructions may surround it and
+// attachment paths differ per computer, so its first line stands for it.
+const requestKey=(text:string)=>(text.split("\n").map(line=>line.trim()).find(Boolean)??"").slice(0,80);
+const REQUEST_TIME_TOLERANCE_MS=10*60_000;
+
+/**
+ * Finds an input by what was asked instead of by its transcript entry, for a
+ * session on another computer whose transcript the server cannot read.
+ * `requests` holds that input and every later one, oldest first. They are
+ * matched from the end, so equal words asked twice stay apart.
+ */
+export function claudeInputUuid(file:string,requests:string[],startedAt:string):string{
+  const fail=(message:string,code:string,statusCode=409)=>Object.assign(new Error(message),{statusCode,code});
+  let raw:string;
+  try{raw=fs.readFileSync(file,"utf8");}catch{throw fail("The Claude session transcript could not be read.","REWIND_TRANSCRIPT_UNAVAILABLE");}
+  const inputs=pruneAbandonedTranscriptBranches(parseLines(raw)).map(item=>item.entry).filter(entry=>entry&&!entry.isSidechain&&entry.isMeta!==true&&typeof entry.uuid==="string"&&userTurn(entry));
+  const notFound=()=>fail("The selected input was not found in the Claude session on that computer.","REWIND_TARGET_NOT_FOUND",404);
+  let end=inputs.length;
+  for(let index=requests.length-1;index>=0;index--){
+    const key=requestKey(requests[index]!);let at=end-1;
+    while(at>=0&&!(key&&promptText(inputs[at]).includes(key)))at--;
+    if(index>0){if(at>=0)end=at;continue;}
+    if(at<0)throw notFound();
+    const apart=Math.abs(Date.parse(inputs[at].timestamp??"")-Date.parse(startedAt));
+    if(Number.isFinite(apart)&&apart>REQUEST_TIME_TOLERANCE_MS)throw notFound();
+    return inputs[at].uuid;
+  }
+  throw notFound();
+}
+
 export function claudeTranscriptEvents(file: string, cwd: string | null, options:{turns?:number}={}):ClaudeTranscriptResult {
   const requestedTurns=Math.max(CLAUDE_TRANSCRIPT_MIN_TURNS,Math.min(CLAUDE_TRANSCRIPT_MAX_TURNS,Math.floor(options.turns??CLAUDE_TRANSCRIPT_MIN_TURNS)));
   const cacheKey=`${file}\0${cwd??""}\0${requestedTurns}`;let descriptor:number|undefined,raw="",rawStart=0,parsedWindow:ReturnType<typeof parseLines>=[],stat:fs.Stats|undefined,start=0;

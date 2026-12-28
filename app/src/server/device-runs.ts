@@ -19,6 +19,10 @@ export type DeviceRun={
   /** Fixed before the start is sent, so a lost answer can be looked up. */
   nativeId:string;taskId:string|null;startSentAt:number|null;
   linkId:string;progress:SyncProgress|null;
+  /** All folders this run takes, when there are several, and those that go along for reading. */
+  links?:string[];reads?:string[];
+  /** For reading, but could not go. */
+  missing?:string[];
   copied:number;excluded:string[];truncated:boolean;
   createdAt:string;updatedAt:string;
 };
@@ -39,7 +43,7 @@ export type DeviceRunDependencies={
   /** Null when the CLI could not say. */
   signedIn(hostId:string,provider:string):Promise<boolean|null>;
   /** Makes both folders equal, and gives the folder this run goes to. */
-  sync(run:DeviceRun,watch:{signal:AbortSignal;progress(value:SyncProgress):void}):Promise<{to:RunPlace;copied:number;excluded:string[]}>;
+  sync(run:DeviceRun,watch:{signal:AbortSignal;progress(value:SyncProgress):void}):Promise<{to:RunPlace;copied:number;excluded:string[];missing?:string[]}>;
   busy(place:RunPlace,exceptTaskId:string|null,linkId:string):Promise<boolean>;
   usesWorker(hostId:string):boolean;
   /** Throws when the start failed. `adopt` holds what the probe found, so nothing is started twice. */
@@ -59,6 +63,8 @@ export type DeviceRunDependencies={
 };
 
 const CONNECT_LIMIT_MS=2*60_000,ASK_EVERY_MS=2_000,PROBE_EVERY_MS=5_000,START_SETTLES_MS=2*60_000,PROBE_LIMIT_MS=150_000,SHOW_EVERY_MS=500,CLOSED_KEPT_MS=24*60*60_000,CLOSED_KEPT=20,MOVES_KEPT=2_000;
+/** Every folder whose files belong to the run. */
+export const runLinks=(run:Pick<DeviceRun,"linkId"|"links">)=>run.links?.length?run.links:[run.linkId];
 const open=(run:DeviceRun)=>run.state==="running"||run.state==="asking"||run.state==="uncertain";
 const working=(run:DeviceRun)=>run.state==="running"||run.state==="uncertain";
 const session=(provider:string,threadId:string)=>`${provider}:${threadId}`;
@@ -94,10 +100,10 @@ export class DeviceRuns{
   /** The PC must not be put to sleep during these. */
   active(){return this.state.runs.filter(working).length;}
   /** While true, the files of this folder belong to a run. */
-  moving(linkId:string){return this.state.runs.some(run=>working(run)&&run.linkId===linkId);}
+  moving(linkId:string){return this.state.runs.some(run=>working(run)&&runLinks(run).includes(linkId));}
   settled(id:string){return this.work.get(id)??Promise.resolve();}
 
-  async create(input:Pick<DeviceRun,"kind"|"provider"|"title"|"prompt"|"body"|"from"|"to"|"sourceTaskId"|"threadId"|"queueId"|"linkId">):Promise<DeviceRun>{
+  async create(input:Pick<DeviceRun,"kind"|"provider"|"title"|"prompt"|"body"|"from"|"to"|"sourceTaskId"|"threadId"|"queueId"|"linkId"|"links"|"reads">):Promise<DeviceRun>{
     if(input.kind==="move"&&(!input.threadId||this.holds(input.provider,input.threadId)))throw Object.assign(new Error("This session is already being moved."),{statusCode:409,code:"SESSION_MOVING"});
     const at=new Date(this.now()).toISOString();
     const run:DeviceRun={...input,id:crypto.randomUUID(),state:"running",step:null,code:null,detail:null,files:[],nativeId:crypto.randomUUID(),taskId:null,startSentAt:null,progress:null,copied:0,excluded:[],truncated:false,createdAt:at,updatedAt:at};
@@ -158,15 +164,17 @@ export class DeviceRuns{
     }
 
     await this.step(run,"checking");
-    if(await deps.busy(run.from,run.sourceTaskId,run.linkId))throw new RunError("SOURCE_BUSY");
-    if(await deps.busy(run.to,run.sourceTaskId,run.linkId)||this.state.runs.some(other=>other!==run&&working(other)&&other.linkId===run.linkId))throw new RunError("TARGET_BUSY");
+    for(const id of runLinks(run)){
+      if(await deps.busy(run.from,run.sourceTaskId,id))throw new RunError("SOURCE_BUSY");
+      if(await deps.busy(run.to,run.sourceTaskId,id)||this.state.runs.some(other=>other!==run&&working(other)&&runLinks(other).includes(id)))throw new RunError("TARGET_BUSY");
+    }
     const abort=new AbortController();this.aborts.set(run.id,abort);if(this.stopping.has(run.id))throw new Stopped();
     let shown=0;
     const synced=await deps.sync(run,{signal:abort.signal,progress:value=>{
       run.progress=value;if(value.phase==="copying"&&value.totalFiles)run.step="copying";
       if(this.now()-shown>SHOW_EVERY_MS){shown=this.now();deps.changed();}
     }});
-    run.to=synced.to;run.copied=synced.copied;run.excluded=synced.excluded;run.progress=null;
+    run.to=synced.to;run.copied=synced.copied;run.excluded=synced.excluded;run.missing=synced.missing??[];run.progress=null;
 
     await this.step(run,"starting");
     if(run.queueId){const claim=await deps.claimMessage(run);if(claim!=="claimed")throw new RunError(claim==="gone"?"MESSAGE_GONE":"MESSAGE_BLOCKED");}
@@ -263,5 +271,5 @@ class Stopped extends Error{}
 /** What the browser needs to follow and answer a run. */
 export function deviceRunView(run:DeviceRun){
   const{id,kind,state,step,code,detail,files:names,provider,title,from,to,sourceTaskId,threadId,queueId,taskId,copied,excluded,truncated,linkId,progress,createdAt,updatedAt}=run;
-  return{id,kind,state,step,code,detail,files:names,provider,title,from,to,sourceTaskId,threadId,taskId,copied,excluded,truncated,linkId:linkId??null,progress:progress??null,createdAt,updatedAt,queued:Boolean(queueId),prompt:queueId?null:run.prompt};
+  return{id,kind,state,step,code,detail,files:names,provider,title,from,to,sourceTaskId,threadId,taskId,copied,excluded,truncated,linkId:linkId??null,links:runLinks(run),progress:progress??null,createdAt,updatedAt,queued:Boolean(queueId),prompt:queueId?null:run.prompt};
 }

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { EARLIER_CONTEXT_BYTES, earlierContext, earlierLines, EarlierConversations, joinConversation, WINDOWS_PROMPT_BYTES } from "../../src/server/moved-conversation.js";
+import { collectEarlierLines, EARLIER_CONTEXT_BYTES, earlierContext, earlierLines, EarlierConversations, joinConversation, WINDOWS_PROMPT_BYTES } from "../../src/server/moved-conversation.js";
 import { visibleMovedRequest } from "../../src/server/moved-prompt.js";
 import { folderOnDevice, runOnPcReason, type RunOnPcStatus } from "../../src/server/run-on-pc-rules.js";
 import { promptWithWorkspaceInstructions } from "../../src/server/workspace-instructions.js";
@@ -47,6 +47,20 @@ describe("the conversation that travels",()=>{
     fs.rmSync(path.dirname(directory),{recursive:true});
   });
   it("hides secrets in the copied text",()=>{expect(JSON.stringify(earlierLines({...task,result:null},[event("message",`key sk-ant-${"a".repeat(40)}`)]))).not.toContain("a".repeat(40));});
+  it("marks conversations truncated when an individual message exceeds the per-line limit",()=>{
+    const oversized="x".repeat(65_000);
+    const collected=collectEarlierLines({...task,result:oversized},[event("message",oversized)]);
+    expect(collected.truncated).toBe(true);
+    expect(collected.lines.filter(item=>item.role==="assistant")).toHaveLength(1);
+    expect(collected.lines.find(item=>item.role==="assistant")!.content).toHaveLength(60_000);
+    const stored=joinConversation(null,part(collected.lines),collected.truncated);
+    expect(stored.truncated).toBe(true);
+    expect(earlierContext(stored,"다음").truncated).toBe(true);
+    // Direct joinConversation with an oversized line also sets truncated.
+    const direct=joinConversation(null,part([line("user",oversized)]));
+    expect(direct.truncated).toBe(true);
+    expect(direct.parts[0]!.lines[0]!.content).toHaveLength(60_000);
+  });
 });
 
 describe("when the switch can be used",()=>{

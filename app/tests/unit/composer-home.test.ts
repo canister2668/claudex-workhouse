@@ -124,12 +124,24 @@ describe("home", () => {
     expect(home).toContain("<UserInputPanel {api} {task}/>");
   });
 
-  it("starts from the ask box through the create form, and leaves full access to its confirmation", () => {
+  it("starts from the ask box through the create form, leaves full access to its confirmation, and isolates modal drafts/attachments and provider choice", () => {
     expect(home).toContain("openCreateFromHome(true)");
     const at = app.indexOf("async function openCreateFromHome("), start = app.slice(at, app.indexOf("function homePromptKey(", at));
     expect(start).toContain("await openCreate();");
+    expect(start).toContain('confirm($t("home.replaceCreateDraft"))');
+    expect(start).toContain("providerConnected(availability,agent)");
+    expect(start).toContain('error=$t("home.providerDisconnected",{provider:providerDisplayName(agent)})');
+    expect(start).toContain('await createTask({prompt:homePrompt,attachments:[],draftKey:"home"})');
     expect(start.indexOf('":danger-full-access"&&!dangerConfirmed')).toBeGreaterThan(-1);
-    expect(start.indexOf('":danger-full-access"&&!dangerConfirmed')).toBeLessThan(start.indexOf("await createTask();"));
+    expect(start.indexOf('":danger-full-access"&&!dangerConfirmed')).toBeLessThan(start.indexOf("await createTask("));
+  });
+
+  it("explains that deleting a moved session also removes its pre-move origin", () => {
+    const deletion = web("SessionDeletion.svelte");
+    expect(deletion).toContain('{#if target.moved}{" "}{$t("session.deleteMovedOrigin")}{/if}');
+    expect(en["session.deleteMovedOrigin"]).toBeTruthy();
+    expect(ko["session.deleteMovedOrigin"]).toBeTruthy();
+    expect(ja["session.deleteMovedOrigin"]).toBeTruthy();
   });
 
   it("shows the agent, place and activity on each compact task row", () => {

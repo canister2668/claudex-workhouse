@@ -35,12 +35,16 @@ export interface SyncFolder{
   change(runId:string,items:ChangeItem[]):Promise<ChangeAnswer[]>;
   /** Everything written so far is on the disk, and old copies are gone. */
   settle(linkId:string):Promise<void>;
+  /** Moves files out of the way into a place that is never compared and never cleaned up. */
+  aside?(runId:string,items:ChangeItem[]):Promise<ChangeAnswer[]>;
   undo(runId:string,undoId:string):Promise<UndoAnswer>;
 }
 
 export const KEPT_MS=7*24*60*60_000;
 /** Copies of files outside the folder. The place is never compared, so nothing in it goes back. */
 export const REFERENCE_FOLDER="reference";
+/** Changes found in the copy that belong to no work of a session. Only the owner deletes them. */
+export const ASIDE_FOLDER="set-aside";
 /** A part is on the disk for certain up to a multiple of this. */
 const SURE_BYTES=16*1024*1024;
 const IGNORE_TEXT="# Made by Claudex Workhouse. Keeps this folder out of Git.\n*\n";
@@ -215,7 +219,7 @@ export class FolderFiles implements SyncFolder{
     try{
       if(!allowedPath(item.path))throw new FileProblem("NOT_ALLOWED");
       const state=path.join(this.stateFolder(),"parts"),part=path.join(state,crypto.createHash("sha256").update(`reference\0${item.path}`).digest("hex").slice(0,40));this.folder(state);
-      if(item.offset===0)fs.rmSync(part,{force:true});
+      if(item.offset===0){fs.rmSync(part,{force:true});this.purge();}
       if((lstat(part)?.size??0)!==item.offset)return{code:"OFFSET"};
       if(item.offset+item.data.length>item.size)throw new FileProblem("CHANGED");
       const descriptor=fs.openSync(part,fs.constants.O_CREAT|fs.constants.O_WRONLY|fs.constants.O_APPEND|(fs.constants.O_NOFOLLOW??0),0o600);
@@ -240,6 +244,21 @@ export class FolderFiles implements SyncFolder{
         if(!found||!sameStat(statOf(found),item.expect))throw new FileProblem("CHANGED");
         if(item.mode!==undefined){fs.chmodSync(target,item.mode&0o777);return{stat:statOf(fs.lstatSync(target))};}
         this.keep(runId,item.path,"deleted",null,statOf(found),copy=>move(target,copy));this.prune(target);return{stat:null};
+      }catch(error){return{code:codeOf(error)};}
+    });
+  }
+
+  async aside(runId:string,items:ChangeItem[]):Promise<ChangeAnswer[]>{
+    if(!RUN_ID.test(runId))throw new Error("Invalid sync run.");
+    return items.map(item=>{
+      try{
+        const target=this.place(item.path,false),found=lstat(target);
+        if(!found)return{stat:null};
+        if(!found.isFile())throw new FileProblem("BLOCKED");
+        if(!sameStat(statOf(found),item.expect))throw new FileProblem("CHANGED");
+        const to=path.join(this.home,SYNC_CONTAINER,ASIDE_FOLDER,runId,...item.path.split("/"));
+        this.folder(path.dirname(to));if(lstat(to))throw new FileProblem("BLOCKED");
+        move(target,to);this.prune(target);return{stat:null};
       }catch(error){return{code:codeOf(error)};}
     });
   }

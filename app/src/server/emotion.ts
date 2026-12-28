@@ -38,7 +38,15 @@ const translationKey = (value: unknown) => {
   return /^avatar\.[a-z]+\.[a-zA-Z0-9_]+$/.test(clean) ? clean : undefined;
 };
 
+type TaskFile={mtime:number;raw?:unknown};
+const TASK_FILE_RECHECK_MS=10*60_000;
+
 export class EmotionWatcher {
+  private taskFiles:Map<string,TaskFile>|null=null;
+  private taskFileOrder:string[]|null=null;
+  private taskFileWatcher:fs.FSWatcher|null=null;
+  private taskFilesCheckedAt=0;
+  private changedTaskFiles=new Set<string>();
   private state: EmotionState = DEFAULT_STATE;
   private listeners = new Set<(state: EmotionState) => void>();
   private debounce: NodeJS.Timeout | null = null;
@@ -104,13 +112,59 @@ export class EmotionWatcher {
     if(!state.taskId)return;
     const directory=this.taskStateDirectory(),file=path.join(directory,`${crypto.createHash("sha256").update(state.taskId).digest("hex")}.json`),temporary=`${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
     fs.mkdirSync(directory,{recursive:true,mode:0o700});fs.writeFileSync(temporary,`${JSON.stringify(state)}\n`,{encoding:"utf8",mode:0o600});fs.renameSync(temporary,file);
+    this.changedTaskFiles.add(path.basename(file));
+  }
+  // One file per task, forever: 21,400 of them in December 2026. Checking each
+  // one on every /api/emotion call held the whole server for seconds whenever
+  // the disk was busy, so the times are kept and only changed files are looked
+  // at again. Hooks and Workers write here too; the folder watch reports those.
+  private stopTaskFileWatch(){this.taskFileWatcher?.close();this.taskFileWatcher=null;this.taskFiles=null;this.changedTaskFiles.clear();}
+  private readTaskFileTime(files:Map<string,TaskFile>,directory:string,name:string){
+    const stat=fs.statSync(path.join(directory,name),{throwIfNoEntry:false});
+    if(stat)files.set(name,{mtime:stat.mtimeMs});else files.delete(name);
+  }
+  private newestTaskFiles(directory:string,limit:number){
+    if(!this.taskFileWatcher){
+      this.taskFiles=null;
+      try{
+        // Watch first, list second: a file written in between is seen twice, not missed.
+        const watcher=fs.watch(directory,(_event,name)=>{if(!name)this.taskFiles=null;else if(String(name).endsWith(".json"))this.changedTaskFiles.add(String(name));});
+        watcher.on("error",()=>{if(this.taskFileWatcher===watcher)this.stopTaskFileWatch();});watcher.unref?.();
+        this.taskFileWatcher=watcher;
+      }catch{/* no watch available: every call lists the folder again */}
+    }
+    let files=this.taskFiles;
+    if(!files){
+      files=new Map();this.changedTaskFiles.clear();
+      for(const name of fs.readdirSync(directory))if(name.endsWith(".json"))this.readTaskFileTime(files,directory,name);
+      this.taskFiles=files;this.taskFileOrder=null;this.taskFilesCheckedAt=Date.now();
+    }else if(this.changedTaskFiles.size){
+      const changed=[...this.changedTaskFiles];this.changedTaskFiles.clear();
+      for(const name of changed)this.readTaskFileTime(files,directory,name);
+      this.taskFileOrder=null;
+    }
+    if(Date.now()-this.taskFilesCheckedAt>TASK_FILE_RECHECK_MS){this.taskFilesCheckedAt=Date.now();void this.recheckTaskFiles(directory,files).catch(()=>{});}
+    this.taskFileOrder??=[...files].sort((a,b)=>b[1].mtime-a[1].mtime).map(([name])=>name);
+    return this.taskFileOrder.slice(0,limit).map(name=>({name,file:files.get(name)!}));
+  }
+  // The system can drop watch events under load. This looks at every file
+  // again without holding the server and marks only the ones that differ.
+  private async recheckTaskFiles(directory:string,files:Map<string,TaskFile>){
+    const names=new Set((await fs.promises.readdir(directory)).filter(name=>name.endsWith(".json"))),list=[...names];
+    for(let index=0;index<list.length;index+=32)await Promise.all(list.slice(index,index+32).map(async name=>{
+      const stat=await fs.promises.stat(path.join(directory,name)).catch(()=>null);
+      if(this.taskFiles===files&&stat?.mtimeMs!==files.get(name)?.mtime)this.changedTaskFiles.add(name);
+    }));
+    if(this.taskFiles===files)for(const name of files.keys())if(!names.has(name))this.changedTaskFiles.add(name);
   }
   taskStates(limit=100):Record<string,EmotionState>{
-    const result:Record<string,EmotionState>={};
+    const result:Record<string,EmotionState>={},directory=this.taskStateDirectory();
     try{
-      const entries=fs.readdirSync(this.taskStateDirectory()).map(name=>({name,mtime:fs.statSync(path.join(this.taskStateDirectory(),name)).mtimeMs})).sort((a,b)=>b.mtime-a.mtime).slice(0,limit);
-      for(const entry of entries)try{const state=this.normalized(JSON.parse(fs.readFileSync(path.join(this.taskStateDirectory(),entry.name),"utf8")));if(state.taskId)result[state.taskId]=state;}catch{}
-    }catch{}
+      for(const{name,file}of this.newestTaskFiles(directory,limit))try{
+        file.raw??=JSON.parse(fs.readFileSync(path.join(directory,name),"utf8"));
+        const state=this.normalized(file.raw);if(state.taskId)result[state.taskId]=state;
+      }catch{}
+    }catch{this.stopTaskFileWatch();}
     return result;
   }
 

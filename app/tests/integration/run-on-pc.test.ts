@@ -94,15 +94,51 @@ describe("work that finds its own way",()=>{
     for(const [name,size] of [["영상/원본.mp4",300*MB],["영상/짧은.mp4",7*MB]] as const){fs.writeFileSync(at(name),"");fs.truncateSync(at(name),size);}
     expect(await api("POST","/api/run-on-pc/suggest",{workspaceId,prompt:"큰 게임의 버그를 고쳐 줘"})).toMatchObject({folder:"큰 게임",candidates:expect.arrayContaining([{folder:"큰 게임",reason:"request"}])});
     expect((await api("POST","/api/run-on-pc/suggest",{workspaceId,prompt:"버그를 고쳐 줘"})).folder).toBeNull();
+    // The owner's own name for it leads there too.
+    const list=`/api/run-on-pc/projects/${workspaceId}`,project={id:crypto.randomUUID(),name:"용의 성",aliases:["dragon"],folders:["큰 게임"],reads:[],copies:[],ask:false,joins:false,fresh:null};expect(await api("GET",list)).toEqual({revision:0,projects:[],serverWords:[],always:false});
+    expect(await api("PUT",list,{revision:0,projects:[project],serverWords:["라이브 반영"]})).toMatchObject({revision:1,projects:[project]});await api("PUT",list,{revision:0,projects:[],serverWords:[]},409);await api("PUT",list,{revision:1,projects:[{...project,folders:["../x"]}],serverWords:[]},400);
+    expect(await api("POST","/api/run-on-pc/suggest",{workspaceId,prompt:"용의 성 버그를 고쳐 줘"})).toMatchObject({folder:"큰 게임",project:"용의 성"});expect(await api("POST","/api/run-on-pc/suggest",{workspaceId,prompt:"용의 성 라이브 반영"})).toMatchObject({folder:null,server:true});
     expect(await api("POST","/api/run-on-pc/preview",{workspaceId,folder:"큰 게임"})).toMatchObject({files:4,held:{files:2,bytes:307*MB}});
+    // The start itself asks when the folder is not clear, and leaves work for the server there.
+    const count=async()=>(await api("GET","/api/run-on-pc")).runs.length,before=await count(),{folder:_,...plain}=body("","");
+    expect(await api("POST","/api/run-on-pc/tasks",{...plain,prompt:"버그를 고쳐 줘",auto:true},409)).toMatchObject({code:"RUN_ON_PC_ASK"});expect(await api("POST","/api/run-on-pc/tasks",{...plain,prompt:"용의 성 라이브 반영",auto:true},409)).toMatchObject({code:"RUN_ON_PC_ASK"});
+    expect((await api("PUT",`/api/run-on-pc/always/${workspaceId}`,{always:true})).always).toEqual([workspaceId]);expect((await api("GET",list)).always).toBe(true);
+    expect(await api("POST","/api/run-on-pc/tasks",{...plain,prompt:"용의 성 라이브 반영",auto:true},409)).toMatchObject({code:"RUN_ON_PC_STAYS"});expect(await count()).toBe(before);
+    expect((await api("PUT",`/api/run-on-pc/always/${workspaceId}`,{always:false})).always).toEqual([]);
+    // Without a list of projects a folder has a workspace of its own, as before.
+    await api("PUT",list,{revision:1,projects:[],serverWords:[]});
     const tools=[["pc_left_out_files_list",{}],["pc_left_out_files_fetch",{paths:["영상/짧은.mp4"]}],["pc_workspace_files_list",{folder:"공용"}],["pc_workspace_file_get",{path:"공용/규칙.md"}],["pc_workspace_file_get",{path:"공용/.env"}],["pc_workspace_file_get",{path:"../../etc/hostname"}]].map(([name,input])=>`TOOL ${name} ${JSON.stringify(input)} END`).join(" ");
-    const{run}=await api("POST","/api/run-on-pc/tasks",body("큰 게임",`${tools} WRITE done.txt`)),done=await runEnds(run.id);await thread("claude",done.taskId);await returned("큰 게임");
+    const{run}=await api("POST","/api/run-on-pc/tasks",{...body("큰 게임",`${tools} WRITE done.txt`),folderPicked:true}),done=await runEnds(run.id);await thread("claude",done.taskId);await returned("큰 게임");
     const prompt=calls(pcBin).at(-1).prompt;expect(prompt).toContain("Large files stayed on the server for now: 2 files, 307 MB");expect(prompt).toContain("pc_workspace_file_get");
     const answers=JSON.parse(fs.readFileSync(path.join(pcBin,"answers.json"),"utf8"));
     expect(answers[0]).toMatchObject({total:2});expect(answers[1]).toMatchObject({fetched:["영상/짧은.mp4"]});expect(answers[2]).toMatchObject({entries:[{name:"규칙.md"}],leftOut:1});expect(answers[3]).toMatchObject({path:".workhouse/reference/공용/규칙.md",readOnly:true});expect(answers[4].error).toContain("cannot be read");expect(answers[5].error).toContain("cannot be read");
     const device=(await link("큰 게임")).devicePath;expect(fs.statSync(path.join(device,"영상/짧은.mp4")).size).toBe(7*MB);expect(fs.existsSync(path.join(device,"영상/원본.mp4"))).toBe(false);expect(fs.readFileSync(path.join(device,".workhouse/reference/공용/규칙.md"),"utf8")).toBe("rules");
     expect(fs.existsSync(at("done.txt"))).toBe(true);expect(fs.statSync(at("영상/원본.mp4")).size).toBe(300*MB);expect((await link("큰 게임")).problem).toBeNull();
   },90_000);
+  it("takes several folders at the places they have on the server, keeps to the newest server files, and moves both ways",async()=>{
+    const list=`/api/run-on-pc/projects/${workspaceId}`,at=(name:string)=>path.join(nas,name),put=(name:string,text:string)=>{fs.mkdirSync(path.dirname(at(name)),{recursive:true});fs.writeFileSync(at(name),text);},revision=(await api("GET",list)).revision;
+    put("봇/상점/a.txt","a");put("봇/상점ui/b.txt","b");put("표지/c.txt","c");put("AGENTS.md","rules");put("공용/규칙.md","rules");put("도구/pull.cjs","require('fs').writeFileSync('live.json',process.argv[2])");
+    const row=(name:string,change:object)=>({id:crypto.randomUUID(),name,aliases:[],folders:[],reads:["공용"],copies:[],ask:false,joins:false,fresh:null,...change}),tale=row("달빛",{folders:["봇/상점"],ask:true,fresh:{label:"새로 받기",prefix:"봇/달빛",command:"도구/pull.cjs card-1"}});
+    await api("PUT",list,{revision,serverWords:[],projects:[row("별빛상점",{folders:["봇/상점","봇/상점ui"]}),row("표지 그림",{aliases:["표지"],folders:["표지"],joins:true}),tale]});
+    expect(await api("POST","/api/run-on-pc/preview",{workspaceId,folder:"봇/상점",prompt:"별빛상점 고쳐 줘"})).toMatchObject({files:2,together:["봇/상점","봇/상점ui"],reads:["공용"]});
+    const begin=async(prompt:string,change:object={})=>{const{run}=await api("POST","/api/run-on-pc/tasks",{...body("봇/상점",prompt),...change}),done=await runEnds(run.id);await thread("claude",done.taskId);return done;};
+    // Nobody chose a folder: the name in the request is enough.
+    await begin("별빛상점 진열을 고쳐 줘",{folder:"",auto:true});expect(calls(pcBin).at(-1).prompt).toContain('Work only in: "봇/상점", "봇/상점ui"');for(const name of ["봇/상점","봇/상점ui"])await returned(name);
+    const first=await begin("별빛상점 WRITE 봇/상점ui/new.txt"),call=calls(pcBin).at(-1),tree=call.cwd,pc=(name:string)=>path.join(tree,name);for(const name of ["봇/상점","봇/상점ui"])await returned(name);
+    expect(path.dirname(tree)).toBe(space);expect(call.prompt).toContain('Work only in: "봇/상점", "봇/상점ui"');expect(call.prompt).toContain('For reading only: "공용"');expect(fs.readFileSync(at("봇/상점ui/new.txt"),"utf8")).toContain("wrote");for(const name of ["AGENTS.md","공용/규칙.md","봇/상점/a.txt"])expect(fs.existsSync(pc(name)),name).toBe(true);expect(fs.existsSync(pc("표지"))).toBe(false);
+    // The next request: newest files of the server, and what was left on the PC is set aside.
+    fs.writeFileSync(pc("봇/상점/a.txt"),"left on the pc");put("봇/상점ui/b.txt","newest");put("공용/규칙.md","newest rules");const url=`/api/tasks/claude/${encodeURIComponent(first.taskId)}`;await api("POST",`${url}/messages`,{prompt:"WRITE 봇/상점/second.txt"});await until(()=>fs.existsSync(at("봇/상점/second.txt")),"the second turn comes back");
+    expect(fs.readFileSync(at("봇/상점/a.txt"),"utf8")).toBe("a");expect(fs.readFileSync(pc("봇/상점ui/b.txt"),"utf8")).toBe("newest");expect(fs.readFileSync(pc("공용/규칙.md"),"utf8")).toBe("newest rules");const shop=await returned("봇/상점");expect(shop.aside).toMatchObject([{count:1,files:["a.txt"]}]);expect(fs.readFileSync(path.join(shop.aside[0].place,"a.txt"),"utf8")).toBe("left on the pc");
+    expect((await api("POST",`/api/run-on-pc/folders/${shop.id}/seen`,{})).folders.find((item:any)=>item.id===shop.id).aside).toEqual([]);expect(fs.existsSync(path.join(shop.aside[0].place,"a.txt"))).toBe(true);
+    // Pictures for this project: their folder is worked in, the project goes along.
+    await thread("claude",first.taskId);await begin("별빛상점 표지 WRITE 표지/cover.txt");await returned("표지");expect(calls(pcBin).at(-1)).toMatchObject({cwd:tree});expect(calls(pcBin).at(-1).prompt).toContain('Work only in: "표지"');expect(fs.existsSync(at("표지/cover.txt"))).toBe(true);
+    // Back to the server and to the PC again.
+    let taskId=first.taskId;for(const[onDevice,where]of [[false,serverBin],[true,pcBin]] as const){const task=`/api/tasks/claude/${encodeURIComponent(taskId)}`;expect(await api("PUT",`${task}/device`,{onDevice,folder:"봇/상점"})).toMatchObject({onDevice});const{run}=await api("POST",`${task}/messages`,{prompt:`WRITE 봇/상점/${onDevice}.txt`}),done=await runEnds(run.id);taskId=done.taskId;await thread("claude",taskId);expect(calls(where).at(-1).cwd).toBe(onDevice?tree:nas);if(onDevice)await returned("봇/상점");expect(fs.existsSync(at(`봇/상점/${onDevice}.txt`))).toBe(true);}
+    // The newest version in a folder of its own.
+    expect(await api("POST","/api/run-on-pc/suggest",{workspaceId,prompt:"달빛 새 장면"})).toMatchObject({folder:null,fresh:{project:tale.id,label:"새로 받기"}});await begin("달빛 새 장면",{folder:"",fresh:tale.id});
+    const made=fs.readdirSync(at("봇")).find(name=>name.startsWith("달빛-"))!;expect(fs.readFileSync(at(`봇/${made}/live.json`),"utf8")).toBe("card-1");expect(fs.readFileSync(pc(`봇/${made}/live.json`),"utf8")).toBe("card-1");await returned(`봇/${made}`);
+    await api("PUT",list,{revision:(await api("GET",list)).revision,projects:[],serverWords:[]});
+  },150_000);
   it("runs in two folders at once while the server works in a third",async()=>{
     for(const name of ["둘-가","둘-나"]){fs.mkdirSync(path.join(nas,name));fs.writeFileSync(path.join(nas,name,"a.txt"),name);}
     const runs=await Promise.all(["둘-가","둘-나"].map(async name=>(await api("POST","/api/run-on-pc/tasks",body(name,"WAIT WRITE own.txt"))).run));const done=await Promise.all(runs.map(item=>runEnds(item.id)));

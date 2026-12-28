@@ -4,7 +4,9 @@ import type { AgentEvent, DeckTask } from "./types.js";
 // A Worker keeps one task row for a whole session, so a follow-up has no row of
 // its own to carry its request and start time. They are kept here, in the row's
 // metadata, together with the stream position the turn starts from.
-export type RemoteTurn={prompt:string;startedAt:string;afterSequence:number;previousUpdatedAt?:string|null};
+export type RemoteTurn={prompt:string;startedAt:string;afterSequence:number;previousUpdatedAt?:string|null;
+  /** Set when this turn replaced earlier ones: their output starts after this position. */
+  hidesAfter?:number};
 type TurnRow=Pick<DeckTask,"id"|"prompt"|"createdAt"|"metadata">;
 
 const MAX_TURNS=40;
@@ -33,9 +35,20 @@ function bounded(turns:RemoteTurn[]){
 // the newest turn is also remembered here and laid over such a row.
 const latest=new Map<string,{prompt:string;turns:RemoteTurn[]}>();
 
-export function recordRemoteTurn<T extends TurnRow>(task:T,turn:RemoteTurn):T{
+/** Every request of the session, the opening one included. */
+export function sessionTurns(task:TurnRow):RemoteTurn[]{
   const known=remoteTurns(task);
-  const previous=(known.length?known:[{prompt:task.prompt??"",startedAt:task.createdAt??turn.startedAt,afterSequence:0}])
+  return known.length?known:[{prompt:task.prompt??"",startedAt:task.createdAt??"",afterSequence:0}];
+}
+
+/** `replaces` is the start time of the turn this one takes the place of; it and every later turn go. */
+export function recordRemoteTurn<T extends TurnRow>(task:T,turn:RemoteTurn,replaces?:string):T{
+  const all=sessionTurns(task).map(item=>item.startedAt?item:{...item,startedAt:turn.startedAt}),from=replaces?all.findIndex(item=>item.startedAt===replaces):-1;
+  if(from>=0){
+    const start=Math.min(...all.slice(from).map(item=>Math.min(item.afterSequence,item.hidesAfter??item.afterSequence)));
+    turn={...turn,hidesAfter:start<=turn.afterSequence?start:0};
+  }
+  const previous=(from>=0?all.slice(0,from):all)
     // The stream file expires and then counts from one again.
     .map(item=>item.afterSequence>turn.afterSequence?{...item,afterSequence:0}:item);
   const turns=bounded([...previous,turn]);
@@ -58,16 +71,20 @@ export function staleRemoteReport(task:Pick<DeckTask,"metadata">,report:{status?
   return Boolean(turn?.previousUpdatedAt&&TERMINAL.has(String(report?.status))&&report?.updatedAt===turn.previousUpdatedAt&&now-Date.parse(turn.startedAt)<STALE_REPORT_MS);
 }
 
+const remoteRequests=(task:DeckTask,turns:RemoteTurn[])=>turns.map(turn=>({...normalizeAgentEvent({type:"message",content:turn.prompt,timestamp:turn.startedAt,metadata:{role:"user",section:"request",remoteTurn:turn.startedAt}},task.provider),taskId:task.id}) as AgentEvent);
+
 // Puts each request in front of the output it started. Null means no follow-up
 // was recorded, so the caller keeps its usual view.
-export function remoteTurnEvents(task:DeckTask,events:AgentEvent[]):AgentEvent[]|null{
-  const turns=remoteTurns(task);
+export function remoteTurnEvents(task:DeckTask,events:AgentEvent[],turns=remoteTurns(task)):AgentEvent[]|null{
   if(!turns.length||!events.length)return null;
   const sequence=(event:AgentEvent)=>Number((event as AgentEvent&{sequence?:number}).sequence??0);
+  const replaced=turns.filter(turn=>turn.hidesAfter!==undefined);
+  if(replaced.length)events=events.filter(event=>!replaced.some(turn=>sequence(event)>turn.hidesAfter!&&sequence(event)<=turn.afterSequence));
+  if(!events.length)return remoteRequests(task,turns);
   const first=sequence(events[0]!);
   const inserts=new Map<number,AgentEvent[]>();
   turns.forEach((turn,index)=>{
-    const end=turns[index+1]?.afterSequence??Number.POSITIVE_INFINITY;
+    const next=turns[index+1],end=next?.hidesAfter??next?.afterSequence??Number.POSITIVE_INFINITY;
     // Everything this turn printed has left the stream file.
     if(end<first)return;
     let at=events.findIndex(event=>sequence(event)>turn.afterSequence);
@@ -75,8 +92,7 @@ export function remoteTurnEvents(task:DeckTask,events:AgentEvent[]):AgentEvent[]
     // Output of the previous turn can still arrive after the follow-up was sent.
     // Every worker process opens with task_started, which marks the real border.
     for(let cursor=at;cursor<events.length&&sequence(events[cursor]!)<=end;cursor++)if(events[cursor]!.type==="task_started"){at=cursor;break;}
-    const request=normalizeAgentEvent({type:"message",content:turn.prompt,timestamp:turn.startedAt,metadata:{role:"user",section:"request",remoteTurn:turn.startedAt}},task.provider);
-    inserts.set(at,[...(inserts.get(at)??[]),{...request,taskId:task.id} as AgentEvent]);
+    inserts.set(at,[...(inserts.get(at)??[]),...remoteRequests(task,[turn])]);
   });
   const result:AgentEvent[]=[];
   for(let index=0;index<=events.length;index++){

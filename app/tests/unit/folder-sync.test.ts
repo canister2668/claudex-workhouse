@@ -134,6 +134,31 @@ describe("deletions and undo",()=>{
     await sync({deleted:"restore"});expect(list(pc)).toHaveLength(40);
     for(let index=0;index<25;index++)fs.rmSync(path.join(pc,`${index}.txt`));await sync({deleted:"apply"});expect(list(nas)).toHaveLength(15);
   });
+  it("restores deleted files even when the surviving side changed mtime or mode with identical content",async()=>{
+    // Populate base.hash by syncing from PC to NAS first.
+    all(pc);await sync();expect(base.get("0.txt")?.hash).toBeTruthy();
+    const later=new Date(Date.now()+10_000);
+    for(let index=0;index<25;index++){
+      fs.rmSync(path.join(pc,`${index}.txt`));
+      fs.utimesSync(path.join(nas,`${index}.txt`),later,later);
+      if(index%2===0)fs.chmodSync(path.join(nas,`${index}.txt`),0o640);
+    }
+    const stopPc=await stopped(sync());expect(stopPc).toMatchObject({code:"MANY_DELETED",deleted:{side:"device",count:25}});
+    const restoredPc=await sync({deleted:"restore"});
+    expect(restoredPc.toDevice.copied).toBe(25);expect(restoredPc.toServer.removed).toBe(0);
+    expect(list(nas)).toHaveLength(40);expect(list(pc)).toHaveLength(40);
+    // Reverse direction: deleted on NAS while PC changed mtime/mode with identical content.
+    all(pc);await sync();expect(base.get("0.txt")?.hash).toBeTruthy();
+    const evenLater=new Date(Date.now()+20_000);
+    for(let index=0;index<25;index++){
+      fs.rmSync(path.join(nas,`${index}.txt`));
+      fs.utimesSync(path.join(pc,`${index}.txt`),evenLater,evenLater);
+    }
+    const stopNas=await stopped(sync());expect(stopNas).toMatchObject({code:"MANY_DELETED",deleted:{side:"server",count:25}});
+    const restoredNas=await sync({deleted:"restore"});
+    expect(restoredNas.toServer.copied).toBe(25);expect(restoredNas.toDevice.removed).toBe(0);
+    expect(list(nas)).toHaveLength(40);expect(list(pc)).toHaveLength(40);
+  },20_000);
   it("keeps replaced files for seven days",async()=>{
     all(nas);await sync();put(pc,"1.txt","new");const runId=newRunId();await sync({runId});const kept=path.join(nas,".workhouse/sync/link/kept",runId);
     server.purge(Date.now()+KEPT_MS-60_000);expect(fs.existsSync(kept)).toBe(true);server.purge(Date.now()+KEPT_MS+60_000);expect(fs.existsSync(kept)).toBe(false);
